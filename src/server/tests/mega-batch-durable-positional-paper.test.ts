@@ -1,0 +1,96 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import Database from 'better-sqlite3';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {initDurablePositionalPaperScenario,createPositionalPaperScenario,appendPositionalPaperScenario,readPositionalPaperScenario,listPositionalPaperScenarios} from '../engine/ema15m/durablePositionalPaperScenario.js';
+const principal={userId:'owner-a',sessionVersion:2},other={userId:'owner-b',sessionVersion:2};
+const id='scenario-a',key='NSE_FO|123';
+const at=(min:number)=>new Date(Date.UTC(2026,10,25,4,min)).toISOString();
+const now=Date.parse(at(55));
+const policy={maxSnapshotAgeMinutes:10,maxQuoteAgeMinutes:10,minDeclaredSessionsBeforeExpiry:2,maximumStressedLossINR:10000,overnightGapStressPercent:25,maxSimulatedFillDelaySeconds:60};
+function input(expiry='2026-12-02',horizon='1W'){
+ const sessions=[...new Set(['2026-11-25','2026-11-26','2026-11-27',expiry])].sort().map(d=>({sessionDate:d,openAt:d+'T09:15:00+05:30',closeAt:d+'T15:30:00+05:30',sourceRecordId:'SIMULATED_'+d}));
+ return {horizon,optionType:'CE',maxPaidDebitPaise:1400000,policy,sessions,opening:{at:at(0),instrumentKey:key,expiry,lotSize:65,quantity:130,entryAsk:100,initialStop:80}};
+}
+function init(db:Database.Database){
+ db.exec("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,is_active INTEGER,session_version INTEGER);INSERT OR IGNORE INTO users VALUES('owner-a',1,2),('owner-b',1,2)");
+ initDurablePositionalPaperScenario(db);
+}
+const create=(db:Database.Database,i=input())=>createPositionalPaperScenario(db,principal,id,i,now);
+function ok(r:any){assert.equal(r.status,'OK');assert.equal(r.orderAuthorized,false);assert.equal(r.liveExecutionAuthorized,false);assert.equal(r.brokerAuthenticated,false);return r;}
+function append(db:Database.Database,previous:any,eventId:string,event:unknown){
+ return appendPositionalPaperScenario(db,principal,id,{expectedRevision:previous.revision,expectedTailHash:previous.tailHash,eventId,event},now);
+}
+function snapshot(scope:string,min:number,qty=130){
+ return {kind:'MOCK_BROKER_SNAPSHOT',at:at(min),snapshot:{source:'SIMULATED_BROKER_FIXTURE',checkedAt:at(min),accountScopeId:scope,instrumentKey:key,productType:'NRML',accountView:'COMPLETE',netLongQuantity:qty,netShortQuantity:0,protectionStatus:'ACTIVE_NATIVE_SELL',protectedQuantity:qty,protectionOrderId:'SIMULATED_STOP',stopTrigger:85,unresolvedOtherSellOrders:0}};
+}
+function quote(min:number,bid=105,qty=130){return {kind:'OPTION_L1_OBSERVED',at:at(min),quote:{observedAt:at(min),instrumentKey:key,bid,ask:bid+1,bidQty:qty,askQty:qty}};}
+test('four horizons are separate owner-scoped simulated scenarios with fixed debit and calendar',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  for(const [h,expiry] of [['1W','2026-12-02'],['2W','2026-12-09'],['4W','2026-12-23'],['8W','2027-01-20']]){
+   const result=ok(createPositionalPaperScenario(db,principal,'fixture-'+h,input(expiry,h),now));
+   assert.equal(result.horizon,h);assert.equal(result.revision,1);assert.equal(result.assumedPaidDebitPaise,1300000);
+   assert.equal(result.calendarAuthenticated,false);assert.equal(result.report.status,'WAITING_FOR_RECONCILIATION');
+  }
+  assert.equal((listPositionalPaperScenarios(db,principal,now) as any).items.length,4);
+  assert.equal((listPositionalPaperScenarios(db,other,now) as any).items.length,0);
+ }finally{db.close();}
+});
+test('reject wrong horizon, budget, impossible time, missing expiry session and extra credential-shaped fields',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const good=input();
+  for(const bad of [{...good,horizon:'8W'},{...good,maxPaidDebitPaise:1},{...good,sessions:good.sessions.slice(0,-1)},
+   {...good,opening:{...good.opening,at:'2026-11-31T09:15:00+05:30'}},{...good,opening:{...good.opening,quantity:131}},
+   {...good,opening:{...good.opening,accessToken:'fixture'}}])assert.equal(create(db,bad as any).status,'INVALID');
+  assert.equal((listPositionalPaperScenarios(db,principal,now) as any).items.length,0);
+ }finally{db.close();}
+});
+test('owner isolation and revision/tail conflict survive restart and revoked session cannot append',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'paper-scenario-'));const path=join(dir,'db.sqlite');let db=new Database(path);
+ try{
+  init(db);const original=ok(create(db));
+  const a=ok(append(db,original,'broker',snapshot(original.simulatedScope,10)));
+  db.close();db=new Database(path);init(db);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(10),now)).tailHash,a.tailHash);
+  assert.equal(readPositionalPaperScenario(db,other,id,at(10),now).status,'DENIED');
+  assert.equal(append(db,original,'stale',quote(11)).status,'CONFLICT');
+  assert.equal(append(db,a,'broker',quote(11)).status,'CONFLICT');
+  db.prepare("UPDATE users SET session_version=3 WHERE id='owner-a'").run();
+  assert.equal(append(db,a,'revoked',quote(11)).status,'DENIED');
+  assert.equal(readPositionalPaperScenario(db,principal,id,at(10),now).status,'DENIED');
+ }finally{db.close();rmSync(dir,{recursive:true,force:true});}
+});
+test('partial exit requires new simulated reconciliation and post-request depth; no automatic close',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const scope=r.simulatedScope;
+  r=ok(append(db,r,'broker',snapshot(scope,10)));r=ok(append(db,r,'quote',quote(11)));
+  assert.equal(r.report.status,'RECONCILED_PAPER_HOLD');
+  r=ok(append(db,r,'review',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:130,reason:'MANUAL_REVIEW'}));
+  const fill=(min:number,qmin:number)=>({kind:'SIMULATED_EXIT_FILL',at:at(min),requestId:'exit-a',quantity:65,quoteObservedAt:at(qmin),bid:105});
+  assert.equal(append(db,r,'bad',fill(13,11)).status,'INVALID');
+  r=ok(append(db,r,'post',quote(13)));r=ok(append(db,r,'fill1',fill(13,13)));
+  assert.equal(r.report.paperRemainingQuantity,65);assert.equal(r.report.status,'WAITING_FOR_RECONCILIATION');
+  r=ok(append(db,r,'post2',quote(14,105,65)));
+  assert.equal(append(db,r,'fill2',fill(14,14)).status,'INVALID');
+  r=ok(append(db,r,'broker2',snapshot(scope,15,65)));
+  // First unconsumed quote remains the 04:14 observation; still within latency.
+  r=ok(append(db,r,'fill2',fill(15,14)));
+  assert.equal(r.report.status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+  assert.equal(r.report.paperRemainingQuantity,0);
+ }finally{db.close();}
+});
+test('out-of-session quotes and tampered stored hash cannot be read as paper evidence',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const r=ok(create(db));
+  const q=quote(11);q.at='2026-11-25T16:00:00+05:30';q.quote.observedAt=q.at;
+  assert.equal(append(db,r,'after-session',q).status,'INVALID');
+  db.prepare("UPDATE positional_paper_scenario_v1 SET tail_hash='bad' WHERE owner_id=? AND scenario_id=?").run(principal.userId,id);
+  assert.equal(readPositionalPaperScenario(db,principal,id,at(12),now).status,'UNAVAILABLE');
+ }finally{db.close();}
+});
