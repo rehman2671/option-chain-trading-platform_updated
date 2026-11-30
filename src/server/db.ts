@@ -4,6 +4,7 @@
  */
 
 import Database from 'better-sqlite3';
+import {initNotificationDeliveryLedger} from './engine/notificationDeliveryLedger.js';
 import {initOwnerCapitalReview,reviewOwnerCapital,type OwnerCapitalReviewProvider,type OwnerCapitalReview} from './release/ownerCapitalReview.js';
 import {reconcileOwnerPreparedOrder,type OwnerRecoveryProvider} from './release/ownerOrderRecovery.js';
 import {inspectPreparedEntries} from './release/entryPreparationJournal.js';
@@ -87,6 +88,7 @@ class DatabaseEngine {
       this.ensureSessionVersionColumn();
       initAuthenticatedCandidateJournal(this.db);
       initOwnerCapitalReview(this.db);
+      initNotificationDeliveryLedger(this.db);
       this.ensureAutoIndexes();
       this.seedQuantFeatureHistoryIfEmpty();
       this.syncConfiguredUsersFromEnv();
@@ -3615,6 +3617,20 @@ class DatabaseEngine {
       console.error('[DB] Error getting notification logs:', err);
       return [];
     }
+  }
+
+  /** Private-user alert routing must not inherit global destinations or tokens. */
+  public getExplicitAlertDestinations(userId:string){
+    if(!this.db||!userId||userId==='GLOBAL')return null;
+    try{
+      const r=this.db.prepare(`SELECT s.telegram_enabled,s.email_enabled,s.telegram_chat_id,s.telegram_bot_token,s.email_address
+        FROM ema_notification_settings s JOIN users u ON u.id=s.user_id AND u.is_active=1 WHERE s.user_id=?`).get(userId) as any;
+      if(!r)return null;
+      return {telegramEnabled:r.telegram_enabled===1,emailEnabled:r.email_enabled===1,
+        telegramChatId:typeof r.telegram_chat_id==='string'?r.telegram_chat_id:'',
+        telegramBotToken:typeof r.telegram_bot_token==='string'?r.telegram_bot_token:'',
+        emailAddress:typeof r.email_address==='string'?r.email_address:''};
+    }catch{return null;}
   }
 
   public getEmaNotificationSettings(userId?: string | null): EmaNotificationSettings {
