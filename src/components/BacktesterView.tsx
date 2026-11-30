@@ -479,7 +479,7 @@ export const BacktesterView: React.FC = () => {
         <div className="flex items-center justify-between border-t border-slate-800 pt-4">
           <div className="text-[11px] text-slate-400 flex items-center space-x-2">
             <ShieldCheck className="w-4 h-4 text-emerald-400" />
-            <span>Zero Look-Ahead Bias • Historical SQLite Archive & Real Market Quotes</span>
+            <span>Descriptive one-unit scenarios • Exact stored book observations • No validated strategy returns</span>
           </div>
 
           <button
@@ -504,7 +504,8 @@ export const BacktesterView: React.FC = () => {
       </div>
 
       {/* Backtest Results Section */}
-      {result && (
+      {result && result.failureReason && <div className="rounded-xl border border-amber-700 bg-slate-900 p-4 text-sm text-amber-200">{result.failureReason}<p>Underlying observations: {result.sourceCount??0} · Censored intervals: {result.censoredIntervals??0}</p></div>}
+      {result && result.evidenceStatus!=='INSUFFICIENT_DATA' && (
         <div id="backtest-results-container" className="space-y-6">
           {/* Summary Metric Cards */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -522,7 +523,7 @@ export const BacktesterView: React.FC = () => {
             <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-md">
               <div className="text-slate-400 text-[10px] uppercase font-semibold">Total Return %</div>
               <div className={`text-2xl font-black mt-1 ${result.totalReturnPercent >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                {result.totalReturnPercent >= 0 ? '+' : ''}{result.totalReturnPercent}%
+                {result.evidenceStatus==='DESCRIPTIVE_UNIT_SCENARIO'?'N/A':(result.totalReturnPercent>=0?'+':'')+result.totalReturnPercent+'%'}
               </div>
               <div className="text-[10px] text-slate-400 mt-0.5">
                 Net Profit: <strong className={result.totalProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
@@ -539,8 +540,8 @@ export const BacktesterView: React.FC = () => {
 
             <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-md">
               <div className="text-slate-400 text-[10px] uppercase font-semibold">Sharpe Ratio / Profit Factor</div>
-              <div className="text-2xl font-black text-cyan-300 mt-1">{result.sharpeRatio} / {result.profitFactor}</div>
-              <div className="text-[10px] text-slate-500 mt-0.5">Risk-adjusted metric</div>
+              <div className="text-2xl font-black text-cyan-300 mt-1">{result.evidenceStatus==='DESCRIPTIVE_UNIT_SCENARIO'?'N/A':result.sharpeRatio} / {result.profitFactor||'N/A'}</div>
+              <div className="text-[10px] text-slate-500 mt-0.5">Unverified scenario; annualized Sharpe unavailable</div>
             </div>
           </div>
 
