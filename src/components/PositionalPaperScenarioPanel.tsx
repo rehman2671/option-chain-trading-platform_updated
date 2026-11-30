@@ -13,7 +13,7 @@ export function parsePositionalPaperList(raw:unknown):Item[]|null{
   if(!object(row)||!identifier(row.scenarioId)||seen.has(row.scenarioId)||!['STORED_SIMULATION','UNAVAILABLE'].includes(row.status))return null;
   seen.add(row.scenarioId);
   if(row.status==='STORED_SIMULATION'&&(!qty(row.revision)||row.revision<1||row.revision>256||!['1W','2W','4W','8W'].includes(row.horizon)||!['CE','PE'].includes(row.optionType)))return null;
-  items.push({scenarioId:row.scenarioId,status:row.status,revision:row.revision,horizon:row.horizon,optionType:row.optionType});
+  items.push(row.status==='UNAVAILABLE'?{scenarioId:row.scenarioId,status:'UNAVAILABLE'}:{scenarioId:row.scenarioId,status:row.status,revision:row.revision,horizon:row.horizon,optionType:row.optionType});
  }
  return items;
 }
