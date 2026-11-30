@@ -289,3 +289,14 @@ describe('Adaptive Phase 9 offline NRML paper journal invariants',()=>{
     assert.ok(audit(j,t,policy,[]).reasons.includes('EXCHANGE_SESSION_WINDOWS_REQUIRED'));
   });
 });
+
+it('shallow residual bid depth cannot certify a full-position paper hold or stressed mark',()=>{
+ let j=journalBase();
+ j=add(j,'b',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,10),snapshot:snap(iso(16,10),130)});
+ j=add(j,'q',{kind:'OPTION_L1_OBSERVED',at:iso(16,11),quote:bid(iso(16,11),105,65)});
+ const r=audit(j);
+ assert.equal(r.status,'WAITING_FOR_RECONCILIATION');
+ assert.equal(r.simulatedStressedLossINR,null);
+ assert.ok(r.reasons.includes('FULL_REMAINING_BID_DEPTH_UNAVAILABLE'));
+ assert.equal(r.executionAuthorized,false);
+});
