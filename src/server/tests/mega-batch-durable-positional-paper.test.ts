@@ -94,3 +94,16 @@ test('out-of-session quotes and tampered stored hash cannot be read as paper evi
   assert.equal(readPositionalPaperScenario(db,principal,id,at(12),now).status,'UNAVAILABLE');
  }finally{db.close();}
 });
+
+test('browser parser accepts actual owner journal report and rejects positive authority or mismatched identity',async()=>{
+ const {parsePositionalPaperList,parsePositionalPaperReport}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  const r=ok(create(db));const list=listPositionalPaperScenarios(db,principal,now);
+  assert.equal(parsePositionalPaperList(list)?.length,1);
+  assert.equal(parsePositionalPaperReport(r,id)?.status,'WAITING_FOR_RECONCILIATION');
+  assert.equal(parsePositionalPaperReport({...r,liveExecutionAuthorized:true},id),null);
+  assert.equal(parsePositionalPaperReport({...r,report:{...r.report,brokerStopInstalled:true}},id),null);
+  assert.equal(parsePositionalPaperReport(r,'other'),null);
+ }finally{db.close();}
+});
