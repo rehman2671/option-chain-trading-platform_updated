@@ -4,6 +4,7 @@
  */
 
 import Database from 'better-sqlite3';
+import {initOwnerCapitalReview,reviewOwnerCapital,type OwnerCapitalReviewProvider,type OwnerCapitalReview} from './release/ownerCapitalReview.js';
 import {reconcileOwnerPreparedOrder,type OwnerRecoveryProvider} from './release/ownerOrderRecovery.js';
 import {inspectPreparedEntries} from './release/entryPreparationJournal.js';
 import {initAuthenticatedCandidateJournal,prepareAuthenticatedCandidate,type AuthenticatedCandidateInput} from './release/authenticatedCandidateJournal.js';
@@ -85,6 +86,7 @@ class DatabaseEngine {
       this.runMigrations();
       this.ensureSessionVersionColumn();
       initAuthenticatedCandidateJournal(this.db);
+      initOwnerCapitalReview(this.db);
       this.ensureAutoIndexes();
       this.seedQuantFeatureHistoryIfEmpty();
       this.syncConfiguredUsersFromEnv();
@@ -2937,6 +2939,12 @@ class DatabaseEngine {
     if(!this.db)return {status:'UNKNOWN' as const,reason:'RECOVERY_UNAVAILABLE_CAPITAL_RETAINED',orderAuthorized:false as const,
       capitalReleaseAuthorized:false as const,retryAuthorized:false as const,accountFlatCertified:false as const};
     return reconcileOwnerPreparedOrder(this.db,principal,provider,intentId);
+  }
+
+  public async reviewAuthorizedBrokerCapital(principal:VerifiedPrincipal,provider:OwnerCapitalReviewProvider,intentId:string):Promise<OwnerCapitalReview>{
+    if(!this.db)return {status:'UNKNOWN',reason:'REVIEW_UNAVAILABLE_CAPITAL_RETAINED',recordedAt:null,
+      orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false};
+    return reviewOwnerCapital(this.db,principal,provider,intentId);
   }
 
   public getUserSessionVersion(userId:string): number|null {
