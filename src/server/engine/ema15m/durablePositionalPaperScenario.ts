@@ -154,6 +154,12 @@ export function appendPositionalPaperScenario(db:Database.Database,p:VerifiedPri
   const s=decode(row,p.userId,scenarioId,now);if(!s)return fail('UNAVAILABLE','STORED_SCENARIO_INVALID');
   if(row.revision!==input.expectedRevision||row.tail_hash!==input.expectedTailHash)return fail('CONFLICT','SCENARIO_REVISION_CHANGED');
   if(s.journal.entries.some(e=>e.eventId===input.eventId)||row.revision>=256)return fail('CONFLICT','DUPLICATE_EVENT_OR_LIMIT');
+  if(input.event.kind==='SIMULATED_EXIT_FILL'){
+   // A prior partial simulated fill must be reconciled again. A request or
+   // a quote alone cannot promote an unreconciled scenario to a fill.
+   const prior=replayAdaptivePositionalPaperJournal(s.journal,input.event.at,s.policy,s.sessions);
+   if(!['PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'].includes(prior.status))return fail('INVALID','SIMULATED_FILL_REQUIRES_RECONCILED_REVIEW');
+  }
   s.journal=appendAdaptivePositionalPaperEvent(s.journal,input.eventId,input.event);
   const v=check(s,p.userId,scenarioId,now);if(!v)return fail('INVALID','EVENT_REPLAY_REJECTED');
   const payload=JSON.stringify(s);if(payload.length>262144)return fail('INVALID','SCENARIO_TOO_LARGE');
@@ -172,4 +178,19 @@ export function readPositionalPaperScenario(db:Database.Database,p:VerifiedPrinc
   const s=decode(row,p.userId,scenarioId,now);
   return s?view(s,p.userId,scenarioId,now,asOf):fail('UNAVAILABLE','STORED_SCENARIO_INVALID');
  })();}catch{return fail('UNAVAILABLE','SCENARIO_READ_UNAVAILABLE');}
+}
+
+export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrincipal,now=Date.now()){
+ if(!Number.isSafeInteger(now)||now<=0)return fail('INVALID','INVALID_CLOCK');
+ try{return db.transaction(()=>{
+  if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
+  const rows=db.prepare('SELECT scenario_id,revision,tail_hash,payload_json FROM positional_paper_scenario_v1 WHERE owner_id=? ORDER BY scenario_id LIMIT 101').all(p.userId) as (Row&{scenario_id:string})[];
+  if(rows.length>100)return fail('UNAVAILABLE','SCENARIO_LIMIT_INVALID');
+  const items=rows.map(r=>{
+   const s=decode(r,p.userId,r.scenario_id,now);
+   return s?{scenarioId:r.scenario_id,revision:r.revision,tailHash:r.tail_hash,horizon:s.horizon,optionType:s.optionType,
+    status:'STORED_SIMULATION'}:{scenarioId:r.scenario_id,status:'UNAVAILABLE'};
+  });
+  return {...AUTH,status:'OK' as const,items};
+ })();}catch{return fail('UNAVAILABLE','SCENARIO_LIST_UNAVAILABLE');}
 }
