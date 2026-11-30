@@ -13,7 +13,7 @@ export function initNotificationDeliveryLedger(db:Database.Database){
 }
 export function claimNotificationDelivery(db:Database.Database,k:DeliveryKey,now:number):'CLAIMED'|'ACCEPTED'|'BLOCKED'{
  if(!valid(k)||!Number.isSafeInteger(now)||now<=0)return 'BLOCKED';
- try{return db.transaction(()=>{
+ try{return db.transaction(():'CLAIMED'|'ACCEPTED'|'BLOCKED'=>{
   const prior=db.prepare('SELECT state FROM notification_delivery_v1 WHERE scope=? AND signal_id=? AND channel=?').get(k.scope,k.signalId,k.channel) as {state:DeliveryState}|undefined;
   if(prior)return prior.state==='ACCEPTED'?'ACCEPTED':'BLOCKED';
   // Legacy logs have no owner scope; any attempted transport is ambiguous
@@ -46,4 +46,14 @@ export async function dispatchClaimedNotification(db:Database.Database,k:Deliver
  let accepted=false;
  try{accepted=(await send())===true;}catch{}
  return finishNotificationDelivery(db,k,accepted,clock())&&accepted?'SUCCESS':'FAILED';
+}
+
+/** Read current durable state for the existing summary, not the result of a
+ * competing call that merely observed an in-flight claim. */
+export function readNotificationDeliveryState(db:Database.Database,k:DeliveryKey):DeliveryState|null{
+ if(!valid(k))return null;
+ try{
+  const r=db.prepare('SELECT state FROM notification_delivery_v1 WHERE scope=? AND signal_id=? AND channel=?').get(k.scope,k.signalId,k.channel) as {state:DeliveryState}|undefined;
+  return r&&['CLAIMED_UNKNOWN','ACCEPTED','UNCONFIRMED'].includes(r.state)?r.state:null;
+ }catch{return null;}
 }
