@@ -1,0 +1,175 @@
+import type Database from 'better-sqlite3';
+import {createHash} from 'node:crypto';
+import type {VerifiedPrincipal} from '../../release/serverBrokerOwnerBinding.js';
+import {emptyAdaptivePositionalPaperJournal,appendAdaptivePositionalPaperEvent,replayAdaptivePositionalPaperJournal,
+ type PaperPositionalJournal,type PositionalPaperEvent,type PositionalPaperPolicy} from './adaptivePositionalPaperJournal.js';
+import type {DeclaredTradingSession} from './adaptiveSessionIntegrity.js';
+
+const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9:_-]{1,128}$/.test(v);
+const exact=(v:unknown,keys:string[]):v is Record<string,any>=>!!v&&typeof v==='object'&&!Array.isArray(v)&&
+ Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
+const positive=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>0;
+const units=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>0;
+const iso=(v:unknown):number=>{
+ if(typeof v!=='string')return NaN;
+ const m=/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,3}))?(Z|([+-])(\d\d):(\d\d))$/.exec(v);
+ if(!m)return NaN;
+ const t=Date.parse(v),h=Number(m[5]??0),min=Number(m[6]??0);
+ if(!Number.isFinite(t)||t<946684800000||t>=4102444800000||h>14||min>59||(h===14&&min!==0))return NaN;
+ const offset=m[3]==='Z'?0:(m[4]==='+'?1:-1)*(h*60+min);
+ return new Date(t+offset*60000).toISOString().slice(0,23)===m[1]+'.'+(m[2]??'').padEnd(3,'0')?t:NaN;
+};
+const day=(t:number)=>new Date(t+19800000).toISOString().slice(0,10);
+const civil=(s:unknown):s is string=>typeof s==='string'&&/^\d{4}-\d\d-\d\d$/.test(s)&&Number.isFinite(Date.parse(s+'T00:00:00Z'))&&new Date(s+'T00:00:00Z').toISOString().slice(0,10)===s;
+const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
+const scope=(owner:string,scenarioId:string)=>'SIMULATED_'+sha(JSON.stringify([owner,scenarioId]));
+const AUTH={mode:'OFFLINE_PAPER_ONLY' as const,orderAuthorized:false as const,liveExecutionAuthorized:false as const,brokerAuthenticated:false as const};
+const fail=(status:'DENIED'|'INVALID'|'CONFLICT'|'UNAVAILABLE',reason:string)=>({...AUTH,status,reason});
+type Scenario={horizon:'1W'|'2W'|'4W'|'8W';optionType:'CE'|'PE';maxPaidDebitPaise:number;policy:PositionalPaperPolicy;sessions:DeclaredTradingSession[];journal:PaperPositionalJournal};
+type Row={payload_json:string;revision:number;tail_hash:string};
+const policyKeys=['maxSnapshotAgeMinutes','maxQuoteAgeMinutes','minDeclaredSessionsBeforeExpiry','maximumStressedLossINR','overnightGapStressPercent','maxSimulatedFillDelaySeconds'];
+function validPolicy(p:unknown):p is PositionalPaperPolicy{
+ return exact(p,policyKeys)&&policyKeys.every(k=>typeof p[k]==='number'&&Number.isFinite(p[k]))&&
+ p.maxSnapshotAgeMinutes>0&&p.maxSnapshotAgeMinutes<=60&&p.maxQuoteAgeMinutes>0&&p.maxQuoteAgeMinutes<=60&&
+ units(p.minDeclaredSessionsBeforeExpiry)&&p.minDeclaredSessionsBeforeExpiry<=20&&p.maximumStressedLossINR>0&&p.maximumStressedLossINR<=1e10&&
+ p.overnightGapStressPercent>=0&&p.overnightGapStressPercent<=100&&p.maxSimulatedFillDelaySeconds>0&&p.maxSimulatedFillDelaySeconds<=60;
+}
+function validSessions(s:unknown,entry:string,expiry:string):s is DeclaredTradingSession[]{
+ if(!Array.isArray(s)||!s.length||s.length>120)return false;
+ let prior='';
+ for(const x of s){
+  if(!exact(x,['sessionDate','openAt','closeAt','sourceRecordId'])||!civil(x.sessionDate)||!id(x.sourceRecordId))return false;
+  const a=iso(x.openAt),b=iso(x.closeAt);
+  if(!Number.isFinite(a)||!Number.isFinite(b)||a>=b||day(a)!==x.sessionDate||day(b)!==x.sessionDate||x.sessionDate<=prior)return false;
+  prior=x.sessionDate;
+ }
+ const first=s.find(x=>x.sessionDate===day(iso(entry)));
+ return !!first&&iso(entry)>=iso(first.openAt)&&iso(entry)<=iso(first.closeAt)&&s.some(x=>x.sessionDate===expiry);
+}
+function validEvent(e:unknown):e is PositionalPaperEvent{
+ if(!e||typeof e!=='object'||Array.isArray(e))return false;
+ const v=e as Record<string,any>;
+ if(!Number.isFinite(iso(v.at)))return false;
+ switch(v.kind){
+ case 'OPEN_PAPER_NRML':return exact(v,['kind','at','positionId','accountScopeId','instrumentKey','expiry','lotSize','quantity','entryAsk','initialStop'])&&
+  id(v.positionId)&&id(v.accountScopeId)&&typeof v.instrumentKey==='string'&&/^(NSE_FO|BSE_FO)\|[0-9]{1,20}$/.test(v.instrumentKey)&&civil(v.expiry)&&
+  units(v.lotSize)&&v.lotSize<=10000&&units(v.quantity)&&v.quantity<=1000000&&v.quantity%v.lotSize===0&&
+  positive(v.entryAsk)&&v.entryAsk<=100000&&positive(v.initialStop)&&v.initialStop<v.entryAsk;
+ case 'RECOVERY_STARTED':return exact(v,['kind','at']);
+ case 'MOCK_BROKER_SNAPSHOT':{
+  if(!exact(v,['kind','at','snapshot'])||!exact(v.snapshot,['source','checkedAt','accountScopeId','instrumentKey','productType','accountView','netLongQuantity','netShortQuantity','protectionStatus','protectedQuantity','protectionOrderId','stopTrigger','unresolvedOtherSellOrders']))return false;
+  const s=v.snapshot;
+  return s.source==='SIMULATED_BROKER_FIXTURE'&&Number.isFinite(iso(s.checkedAt))&&id(s.accountScopeId)&&typeof s.instrumentKey==='string'&&/^(NSE_FO|BSE_FO)\|[0-9]{1,20}$/.test(s.instrumentKey)&&
+   ['netLongQuantity','netShortQuantity','protectedQuantity','unresolvedOtherSellOrders'].every(k=>Number.isSafeInteger(s[k])&&s[k]>=0&&s[k]<=1000000)&&
+   s.productType==='NRML'&&s.accountView==='COMPLETE'&&['ACTIVE_NATIVE_SELL','ABSENT','UNKNOWN','CANCEL_PENDING','CANCELLED','FILLED','REJECTED'].includes(s.protectionStatus)&&
+   (s.protectionOrderId===null||id(s.protectionOrderId))&&(s.stopTrigger===null||positive(s.stopTrigger)&&s.stopTrigger<=100000);
+ }
+ case 'OPTION_L1_OBSERVED':{
+  if(!exact(v,['kind','at','quote'])||!exact(v.quote,['observedAt','instrumentKey','bid','ask','bidQty','askQty']))return false;
+  const q=v.quote;return Number.isFinite(iso(q.observedAt))&&typeof q.instrumentKey==='string'&&/^(NSE_FO|BSE_FO)\|[0-9]{1,20}$/.test(q.instrumentKey)&&
+    positive(q.bid)&&positive(q.ask)&&q.ask<=100000&&q.ask>q.bid&&units(q.bidQty)&&units(q.askQty)&&q.bidQty<=10000000&&q.askQty<=10000000;
+ }
+ case 'OPERATOR_EXIT_REVIEW_REQUESTED':return exact(v,['kind','at','requestId','quantity','reason'])&&id(v.requestId)&&units(v.quantity)&&id(v.reason);
+ case 'SIMULATED_EXIT_FILL':return exact(v,['kind','at','requestId','quantity','quoteObservedAt','bid'])&&id(v.requestId)&&units(v.quantity)&&Number.isFinite(iso(v.quoteObservedAt))&&positive(v.bid)&&v.bid<=100000;
+ default:return false;
+ }
+}
+function active(db:Database.Database,p:VerifiedPrincipal){
+ if(!p||!id(p.userId)||p.userId==='GLOBAL'||!Number.isSafeInteger(p.sessionVersion)||p.sessionVersion<0)return false;
+ const r=db.prepare('SELECT session_version FROM users WHERE id=? AND is_active=1').get(p.userId) as {session_version:number}|undefined;
+ return r?.session_version===p.sessionVersion;
+}
+export function initDurablePositionalPaperScenario(db:Database.Database){
+ db.exec(`CREATE TABLE IF NOT EXISTS positional_paper_scenario_v1(
+ owner_id TEXT NOT NULL,scenario_id TEXT NOT NULL,revision INTEGER NOT NULL,
+ tail_hash TEXT NOT NULL,payload_json TEXT NOT NULL,PRIMARY KEY(owner_id,scenario_id))`);
+}
+const find=(db:Database.Database,owner:string,scenarioId:string)=>db.prepare('SELECT revision,tail_hash,payload_json FROM positional_paper_scenario_v1 WHERE owner_id=? AND scenario_id=?').get(owner,scenarioId) as Row|undefined;
+function check(s:Scenario,owner:string,scenarioId:string,now:number){
+ if(!s||!['1W','2W','4W','8W'].includes(s.horizon)||!['CE','PE'].includes(s.optionType)||!units(s.maxPaidDebitPaise)||s.maxPaidDebitPaise>1e12||
+  !validPolicy(s.policy)||!Array.isArray(s.journal?.entries)||!s.journal.entries.length||s.journal.entries.length>256)return null;
+ const opening=s.journal.entries[0].event;
+ if(!validEvent(opening)||opening.kind!=='OPEN_PAPER_NRML'||opening.positionId!==scenarioId||opening.accountScopeId!==scope(owner,scenarioId)||
+  !validSessions(s.sessions,opening.at,opening.expiry))return null;
+ const d=(Date.parse(opening.expiry+'T00:00:00Z')-Date.parse(day(iso(opening.at))+'T00:00:00Z'))/86400000;
+ const horizon=d>=1&&d<8?'1W':d>=8&&d<18?'2W':d>=18&&d<36?'4W':d>=36&&d<=80?'8W':null;
+ const debit=Math.ceil(opening.entryAsk*100)*opening.quantity;
+ if(horizon!==s.horizon||!Number.isSafeInteger(debit)||debit>s.maxPaidDebitPaise)return null;
+ for(const row of s.journal.entries){
+  if(!row||!id(row.eventId)||!validEvent(row.event)||iso(row.event.at)>now)return null;
+  const e=row.event;
+  // A simulated L1/exit must be in the supplied session and before expiry.
+  if(e.kind==='OPTION_L1_OBSERVED'||e.kind==='SIMULATED_EXIT_FILL'){
+   const t=iso(e.kind==='OPTION_L1_OBSERVED'?e.quote.observedAt:e.quoteObservedAt);
+   const session=s.sessions.find(x=>x.sessionDate===day(t));
+   if(!session||day(t)>opening.expiry||iso(e.at)>iso(session.closeAt)||t<iso(session.openAt)||t>iso(session.closeAt))return null;
+  }
+ }
+ const last=s.journal.entries.at(-1)!;
+ const report=replayAdaptivePositionalPaperJournal(s.journal,last.event.at,s.policy,s.sessions);
+ if(report.status==='INVALID_JOURNAL'||report.journalTailHash!==last.hash)return null;
+ return {report,debit,tail:last.hash,revision:s.journal.entries.length};
+}
+function view(s:Scenario,owner:string,scenarioId:string,now:number,asOf?:string){
+ const v=check(s,owner,scenarioId,now);
+ if(!v)return fail('UNAVAILABLE','STORED_SCENARIO_INVALID');
+ const evalAt=asOf===undefined?new Date(now).toISOString():asOf;
+ if(!Number.isFinite(iso(evalAt))||iso(evalAt)>now||iso(evalAt)<iso(s.journal.entries.at(-1)!.event.at))return fail('INVALID','EVALUATION_CLOCK_INVALID');
+ return {...AUTH,status:'OK' as const,scenarioId,revision:v.revision,tailHash:v.tail,horizon:s.horizon,optionType:s.optionType,
+  simulatedScope:scope(owner,scenarioId),assumedPaidDebitPaise:v.debit,maxPaidDebitPaise:s.maxPaidDebitPaise,
+  feesVerified:false,calendarAuthenticated:false,report:replayAdaptivePositionalPaperJournal(s.journal,evalAt,s.policy,s.sessions),journal:s.journal};
+}
+function decode(r:Row,owner:string,scenarioId:string,now:number):Scenario|null{
+ if(!r||typeof r.payload_json!=='string'||r.payload_json.length>262144)return null;
+ const s=JSON.parse(r.payload_json) as Scenario,v=check(s,owner,scenarioId,now);
+ return v&&v.revision===r.revision&&v.tail===r.tail_hash?s:null;
+}
+export function createPositionalPaperScenario(db:Database.Database,p:VerifiedPrincipal,scenarioId:string,input:unknown,now=Date.now()){
+ if(!id(scenarioId)||!Number.isSafeInteger(now)||now<=0||!exact(input,['horizon','optionType','maxPaidDebitPaise','policy','sessions','opening'])||
+  !exact(input.opening,['at','instrumentKey','expiry','lotSize','quantity','entryAsk','initialStop']))return fail('INVALID','INVALID_SCENARIO_INPUT');
+ try{return db.transaction(()=>{
+  if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
+  if(find(db,p.userId,scenarioId))return fail('CONFLICT','SCENARIO_ALREADY_EXISTS');
+  const count=db.prepare('SELECT COUNT(*) AS n FROM positional_paper_scenario_v1 WHERE owner_id=?').get(p.userId) as {n:number};
+  if(count.n>=100)return fail('CONFLICT','SCENARIO_LIMIT_REACHED');
+  const open={...input.opening,kind:'OPEN_PAPER_NRML',positionId:scenarioId,accountScopeId:scope(p.userId,scenarioId)} as PositionalPaperEvent;
+  if(!validEvent(open))return fail('INVALID','OPENING_INVALID');
+  const s:Scenario={horizon:input.horizon,optionType:input.optionType,maxPaidDebitPaise:input.maxPaidDebitPaise,policy:input.policy,sessions:input.sessions,
+   journal:appendAdaptivePositionalPaperEvent(emptyAdaptivePositionalPaperJournal(),'OPEN',open)};
+  const v=check(s,p.userId,scenarioId,now);if(!v)return fail('INVALID','HORIZON_BUDGET_CALENDAR_OR_OPEN_INVALID');
+  const payload=JSON.stringify(s);if(payload.length>262144)return fail('INVALID','SCENARIO_TOO_LARGE');
+  const w=db.prepare('INSERT INTO positional_paper_scenario_v1 VALUES(?,?,?,?,?)').run(p.userId,scenarioId,v.revision,v.tail,payload);
+  const saved=find(db,p.userId,scenarioId);
+  if(w.changes!==1||saved?.payload_json!==payload||saved.revision!==v.revision||saved.tail_hash!==v.tail)throw Error('WRITE_UNCONFIRMED');
+  return view(s,p.userId,scenarioId,now,open.at);
+ }).immediate();}catch{return fail('UNAVAILABLE','SCENARIO_WRITE_UNAVAILABLE');}
+}
+export function appendPositionalPaperScenario(db:Database.Database,p:VerifiedPrincipal,scenarioId:string,input:unknown,now=Date.now()){
+ if(!id(scenarioId)||!Number.isSafeInteger(now)||now<=0||!exact(input,['expectedRevision','expectedTailHash','eventId','event'])||
+  !units(input.expectedRevision)||typeof input.expectedTailHash!=='string'||!/^[a-f0-9]{64}$/.test(input.expectedTailHash)||!id(input.eventId)||
+  !validEvent(input.event)||input.event.kind==='OPEN_PAPER_NRML')return fail('INVALID','INVALID_EVENT_INPUT');
+ try{return db.transaction(()=>{
+  if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
+  const row=find(db,p.userId,scenarioId);if(!row)return fail('DENIED','SCENARIO_UNAVAILABLE');
+  const s=decode(row,p.userId,scenarioId,now);if(!s)return fail('UNAVAILABLE','STORED_SCENARIO_INVALID');
+  if(row.revision!==input.expectedRevision||row.tail_hash!==input.expectedTailHash)return fail('CONFLICT','SCENARIO_REVISION_CHANGED');
+  if(s.journal.entries.some(e=>e.eventId===input.eventId)||row.revision>=256)return fail('CONFLICT','DUPLICATE_EVENT_OR_LIMIT');
+  s.journal=appendAdaptivePositionalPaperEvent(s.journal,input.eventId,input.event);
+  const v=check(s,p.userId,scenarioId,now);if(!v)return fail('INVALID','EVENT_REPLAY_REJECTED');
+  const payload=JSON.stringify(s);if(payload.length>262144)return fail('INVALID','SCENARIO_TOO_LARGE');
+  const w=db.prepare('UPDATE positional_paper_scenario_v1 SET revision=?,tail_hash=?,payload_json=? WHERE owner_id=? AND scenario_id=? AND revision=? AND tail_hash=?')
+   .run(v.revision,v.tail,payload,p.userId,scenarioId,row.revision,row.tail_hash);
+  const saved=find(db,p.userId,scenarioId);
+  if(w.changes!==1||saved?.payload_json!==payload||saved.revision!==v.revision||saved.tail_hash!==v.tail)throw Error('WRITE_UNCONFIRMED');
+  return view(s,p.userId,scenarioId,now,input.event.at);
+ }).immediate();}catch{return fail('UNAVAILABLE','SCENARIO_WRITE_UNAVAILABLE');}
+}
+export function readPositionalPaperScenario(db:Database.Database,p:VerifiedPrincipal,scenarioId:string,asOf?:string,now=Date.now()){
+ if(!id(scenarioId)||!Number.isSafeInteger(now)||now<=0)return fail('INVALID','INVALID_SCENARIO_ID');
+ try{return db.transaction(()=>{
+  if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
+  const row=find(db,p.userId,scenarioId);if(!row)return fail('DENIED','SCENARIO_UNAVAILABLE');
+  const s=decode(row,p.userId,scenarioId,now);
+  return s?view(s,p.userId,scenarioId,now,asOf):fail('UNAVAILABLE','STORED_SCENARIO_INVALID');
+ })();}catch{return fail('UNAVAILABLE','SCENARIO_READ_UNAVAILABLE');}
+}
