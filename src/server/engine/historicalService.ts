@@ -252,7 +252,7 @@ export async function fetchUpstoxHistoricalCandles(
     if(!bars?.length)return [];
     const saved=archiveNativeBars(dbEngine.getRawDatabase(),instKey,exactInterval,bars);
     if(!saved)return [];
-    return bars.map(b=>({timestamp:b.timestamp,spotPrice:b.close}));
+    return bars.map(b=>({timestamp:new Date(Date.parse(b.timestamp)+(exactInterval==='day'?86400000:parseInt(exactInterval)*60000)).toISOString(),spotPrice:b.close}));
   }catch{return [];}
 }
 
@@ -415,6 +415,6 @@ export async function getOrFetchHistoricalTicks(
   const fetched=await fetchUpstoxHistoricalCandles(symbol,fromDate,toDate,interval);
   if(fetched.length)return fetched;
   try{
-    return readNativeBars(dbEngine.getRawDatabase(),key,interval,fromDate,toDate).map(b=>({timestamp:b.timestamp,spotPrice:b.close}));
+    return readNativeBars(dbEngine.getRawDatabase(),key,interval,fromDate,toDate).map(b=>({timestamp:new Date(Date.parse(b.timestamp)+(interval==='day'?86400000:parseInt(interval)*60000)).toISOString(),spotPrice:b.close}));
   }catch{return [];}
 }
