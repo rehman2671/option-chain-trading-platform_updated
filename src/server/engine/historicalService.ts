@@ -285,9 +285,9 @@ export function getSyncStatus(): SyncStatus {
  * Trigger batch sync of historical candle data from Upstox API v2
  */
 export async function startFullHistoricalSync(): Promise<SyncStatus> {
-  if (globalSyncStatus.isSyncing||!(process.env.UPSTOX_ACCESS_TOKEN||process.env.UPSTOX_TOKEN)) {
-    return globalSyncStatus;
-  }
+  if(globalSyncStatus.isSyncing)return {...globalSyncStatus};
+  const pinnedToken=process.env.UPSTOX_ACCESS_TOKEN||process.env.UPSTOX_TOKEN;
+  if(!pinnedToken)return {...globalSyncStatus,statusMessage:'Historical sync unavailable: broker credentials missing'};
 
   globalSyncStatus = {
     isSyncing: true,
@@ -322,7 +322,10 @@ export async function startFullHistoricalSync(): Promise<SyncStatus> {
           const end = new Date(toDateStr);
           let currStart = new Date(start);
 
-          while (currStart < end) {
+          while (currStart <= end) {
+            if(pinnedToken!==(process.env.UPSTOX_ACCESS_TOKEN||process.env.UPSTOX_TOKEN)){
+              globalSyncStatus.isSyncing=false;globalSyncStatus.statusMessage='Historical sync interrupted: credentials changed; coverage not certified';return;
+            }
             let currEnd = new Date(currStart);
             currEnd.setDate(currEnd.getDate() + 60);
             if (currEnd > end) currEnd = end;
@@ -377,6 +380,7 @@ export async function getOrFetchHistoricalTicks(
   let upstoxInterval = '15minute';
 
   if (candleInterval) {
+    if(!['1m','1minute','5m','5minute','15m','15minute','30m','30minute','60m','60minute','1d','day'].includes(candleInterval))return [];
     if (candleInterval === '1m' || candleInterval === '1minute') {
       upstoxInterval = '1minute';
     } else if (candleInterval === '5m' || candleInterval === '5minute') {
