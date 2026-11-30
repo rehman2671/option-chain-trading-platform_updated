@@ -320,6 +320,10 @@ export interface BacktestTrade {
 }
 
 export interface BacktestResult {
+  evidenceStatus?: 'INSUFFICIENT_DATA' | 'DESCRIPTIVE_UNIT_SCENARIO';
+  failureReason?: string;
+  sourceCount?: number;
+  censoredIntervals?: number;
   config: BacktestConfig;
   totalTrades: number;
   winningTrades: number;
