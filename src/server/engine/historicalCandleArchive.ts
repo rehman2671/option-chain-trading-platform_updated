@@ -40,7 +40,8 @@ export function parseNativeHistoricalBars(raw:unknown,interval:HistoricalInterva
  for(const item of r.data.candles){
   const b=validateBar(item);if(!b)return null;
   const ms=Date.parse(b.timestamp);
-  if(ms<bounds.start||ms>=bounds.end||ms+duration>now)return null;
+  if(ms<bounds.start||ms>=bounds.end)return null;
+  if(ms+duration>now)continue; // currently forming bar, never archive as closed
   const prior=rows.get(b.timestamp);
   if(prior&&JSON.stringify(prior)!==JSON.stringify(b))return null;
   rows.set(b.timestamp,b);
