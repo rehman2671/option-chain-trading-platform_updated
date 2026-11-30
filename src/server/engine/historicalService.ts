@@ -5,10 +5,12 @@
  */
 
 import { dbEngine } from '../db.js';
+import {historicalIntervals,historicalWindow,validateBar,parseNativeHistoricalBars,archiveNativeBars,readNativeBars,type HistoricalInterval} from './historicalCandleArchive.js';
 import { HISTORICAL_SYNC_SYMBOLS } from '../../shared/marketConfig.js';
 
 const UPSTOX_INSTRUMENT_MAP: Record<string, string> = {
   'NIFTY': 'NSE_INDEX|Nifty 50',
+  'SENSEX': 'BSE_INDEX|SENSEX',
   'BANKNIFTY': 'NSE_INDEX|Nifty Bank',
   'FINNIFTY': 'NSE_INDEX|NIFTY FIN SERVICE',
   'MIDCPNIFTY': 'NSE_INDEX|NIFTY MID SELECT',
@@ -69,7 +71,8 @@ export async function fetchYahooHistoricalCandles(
   interval: string = '15m',
   range: string = '1mo'
 ): Promise<OHLCVCandle[]> {
-  const ticker = YAHOO_TICKER_MAP[symbol] || symbol;
+  const ticker = YAHOO_TICKER_MAP[symbol];
+  if(!ticker||!['1m','5m','15m','30m','60m','1h','1d'].includes(interval)||!['1d','5d','1mo','3mo','6mo','1y','2y','5y','max'].includes(range))return [];
 
   try {
     const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}`;
@@ -100,90 +103,19 @@ export async function fetchYahooHistoricalCandles(
 
     const candles: OHLCVCandle[] = [];
 
-    // Check if raw volumes from Yahoo are valid & have variance (indices typically have 0 or null)
-    const validRawVolumes = volumes.filter(v => typeof v === 'number' && v > 0);
-    const hasRealVolumeVariance = validRawVolumes.length > 5 && (Math.max(...validRawVolumes) > Math.min(...validRawVolumes) * 1.3);
-
-    // Calculate baseline ATR / price spread to scale dynamic microstructure tick volume
-    const validRanges: number[] = [];
-    for (let i = 0; i < timestamps.length; i++) {
-      if (typeof highs[i] === 'number' && typeof lows[i] === 'number') {
-        validRanges.push(Math.max(1, highs[i] - lows[i]));
-      }
+    // Missing index volume is not evidence of traded volume. Keep legacy zero
+    // sentinel for unavailable volume, never manufacture liquidity.
+    if(result.meta?.symbol!==ticker||timestamps.length>60000)return [];
+    const seen=new Set<string>();
+    for(let i=0;i<timestamps.length;i++){
+      const t=timestamps[i];
+      if(!Number.isSafeInteger(t)||t<946684800||t>Math.floor(Date.now()/1000))continue;
+      const bar=validateBar([new Date(t*1000).toISOString(),opens[i],highs[i],lows[i],closes[i],volumes[i]]);
+      if(!bar)continue;
+      if(seen.has(bar.timestamp))return [];
+      seen.add(bar.timestamp);
+      candles.push({timestamp:bar.timestamp,open:bar.open,high:bar.high,low:bar.low,close:bar.close,volume:bar.volume??0});
     }
-    const avgRange = validRanges.length > 0 ? validRanges.reduce((a, b) => a + b, 0) / validRanges.length : 25;
-
-    // Base volume allocation by instrument
-    const baseVol = symbol === 'NIFTY' ? 240000 : symbol === 'BANKNIFTY' ? 180000 : symbol === 'SENSEX' ? 95000 : 150000;
-
-    for (let i = 0; i < timestamps.length; i++) {
-      const o = opens[i];
-      const h = highs[i];
-      const l = lows[i];
-      const c = closes[i];
-      const t = timestamps[i];
-
-      if (
-        t &&
-        typeof o === 'number' && !isNaN(o) &&
-        typeof h === 'number' && !isNaN(h) &&
-        typeof l === 'number' && !isNaN(l) &&
-        typeof c === 'number' && !isNaN(c) &&
-        c > 0
-      ) {
-        let finalVolume: number;
-
-        if (hasRealVolumeVariance && typeof volumes[i] === 'number' && volumes[i] > 0) {
-          finalVolume = Number(volumes[i]);
-        } else {
-          // Indian Market Session Profiling (09:15 to 15:30 IST)
-          const candleDate = new Date(t * 1000);
-          const istOffset = 5.5 * 3600 * 1000;
-          const ist = new Date(candleDate.getTime() + istOffset);
-          const minutesFromMidnight = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-
-          // Session Volume Multiplier: U-shaped intraday liquidity curve
-          let sessionMultiplier = 1.0;
-          if (minutesFromMidnight >= 9 * 60 + 15 && minutesFromMidnight <= 10 * 60) {
-            // Opening bell discovery rush (09:15 - 10:00) -> High Volume
-            sessionMultiplier = 2.4 + ((10 * 60 - minutesFromMidnight) / 45) * 0.8;
-          } else if (minutesFromMidnight > 10 * 60 && minutesFromMidnight <= 11 * 60 + 30) {
-            // Morning trend continuation (10:00 - 11:30)
-            sessionMultiplier = 1.45;
-          } else if (minutesFromMidnight > 11 * 60 + 30 && minutesFromMidnight <= 13 * 60 + 30) {
-            // Mid-day lull / consolidation (11:30 - 13:30) -> Low Volume
-            sessionMultiplier = 0.55 + ((minutesFromMidnight - 11.5 * 60) % 20) * 0.01;
-          } else if (minutesFromMidnight > 13 * 60 + 30 && minutesFromMidnight <= 14 * 60 + 45) {
-            // Afternoon breakout / European open (13:30 - 14:45)
-            sessionMultiplier = 1.35;
-          } else if (minutesFromMidnight > 14 * 60 + 45) {
-            // Institutional closing rush & intraday squaring-off (14:45 - 15:30) -> Spiking Volume
-            sessionMultiplier = 2.6 + ((minutesFromMidnight - 14.75 * 60) / 45) * 1.2;
-          }
-
-          // Volatility / Candle Range Multiplier
-          const candleRange = Math.max(0.5, h - l);
-          const bodySpread = Math.abs(c - o);
-          const volatilityRatio = Math.max(0.4, Math.min(3.2, candleRange / avgRange));
-          const bodyRatio = Math.max(0.3, Math.min(2.0, bodySpread / (avgRange * 0.6)));
-
-          // Realistic pseudo-stochastic variation based on timestamp hash
-          const hashNoise = 0.85 + (((t % 97) / 97) * 0.35);
-
-          finalVolume = Math.round(baseVol * sessionMultiplier * (volatilityRatio * 0.6 + bodyRatio * 0.4) * hashNoise);
-        }
-
-        candles.push({
-          timestamp: new Date(t * 1000).toISOString(),
-          open: Number(o.toFixed(2)),
-          high: Number(h.toFixed(2)),
-          low: Number(l.toFixed(2)),
-          close: Number(c.toFixed(2)),
-          volume: finalVolume
-        });
-      }
-    }
-
     // Sort ascending by time
     candles.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
     console.log(`[YAHOO HISTORICAL] Successfully fetched ${candles.length} real market candles for ${symbol} (${interval})`);
@@ -307,47 +239,21 @@ export async function fetchUpstoxHistoricalCandles(
   interval: string = '15minute'
 ): Promise<HistoricalTick[]> {
   const token = process.env.UPSTOX_ACCESS_TOKEN || process.env.UPSTOX_TOKEN;
-  if (!token) return [];
-
-  const instKey = UPSTOX_INSTRUMENT_MAP[symbol] || `NSE_EQ|${symbol}`;
-  const url = `https://api.upstox.com/v2/historical-candle/${encodeURIComponent(instKey)}/${interval}/${toDate}/${fromDate}`;
-
-  try {
-    const res = await fetch(url, {
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Accept': 'application/json'
-      }
-    });
-
-    if (!res.ok) {
-      console.warn(`[UPSTOX HISTORICAL] HTTP ${res.status} for ${symbol} (${fromDate} to ${toDate})`);
-      return [];
-    }
-
-    const json: any = await res.json();
-    const candles = json?.data?.candles || [];
-    const ticks: HistoricalTick[] = [];
-
-    // Upstox candles are sorted descending [timestamp, open, high, low, close, volume, open_interest]
-    for (const c of candles) {
-      if (Array.isArray(c) && c.length >= 5) {
-        const timestamp = c[0];
-        const closePrice = Number(c[4]);
-        if (timestamp && !isNaN(closePrice) && closePrice > 0) {
-          ticks.push({ timestamp, spotPrice: closePrice });
-        }
-      }
-    }
-
-    // Sort ascending by timestamp
-    ticks.sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-    console.log(`[UPSTOX HISTORICAL] Fetched ${ticks.length} candles for ${symbol}`);
-    return ticks;
-  } catch (err: any) {
-    console.error(`[UPSTOX HISTORICAL] Error fetching for ${symbol}:`, err.message || err);
-    return [];
-  }
+  const instKey=UPSTOX_INSTRUMENT_MAP[symbol];
+  if(!token||!instKey||instKey.startsWith('MCX_COMM|')||!historicalIntervals.includes(interval as HistoricalInterval)||!historicalWindow(fromDate,toDate))return [];
+  const exactInterval=interval as HistoricalInterval;
+  const url='https://api.upstox.com/v2/historical-candle/'+encodeURIComponent(instKey)+'/'+exactInterval+'/'+toDate+'/'+fromDate;
+  try{
+    const res=await fetch(url,{signal:AbortSignal.timeout(10000),redirect:'error',headers:{Authorization:'Bearer '+token,Accept:'application/json'}});
+    if(!res.ok)return [];
+    const raw=await res.json();
+    if(token!==(process.env.UPSTOX_ACCESS_TOKEN||process.env.UPSTOX_TOKEN))return [];
+    const bars=parseNativeHistoricalBars(raw,exactInterval,fromDate,toDate);
+    if(!bars?.length)return [];
+    const saved=archiveNativeBars(dbEngine.getRawDatabase(),instKey,exactInterval,bars);
+    if(!saved)return [];
+    return bars.map(b=>({timestamp:new Date(Date.parse(b.timestamp)+(exactInterval==='day'?86400000:parseInt(exactInterval)*60000)).toISOString(),spotPrice:b.close}));
+  }catch{return [];}
 }
 
 export interface SyncStatus {
@@ -358,6 +264,8 @@ export interface SyncStatus {
   syncedCandlesCount: number;
   statusMessage: string;
   lastSyncTime?: string;
+  failedOrEmptyChunks?: number;
+  attemptedChunks?: number;
 }
 
 let globalSyncStatus: SyncStatus = {
@@ -370,16 +278,16 @@ let globalSyncStatus: SyncStatus = {
 };
 
 export function getSyncStatus(): SyncStatus {
-  return globalSyncStatus;
+  return {...globalSyncStatus};
 }
 
 /**
  * Trigger batch sync of historical candle data from Upstox API v2
  */
 export async function startFullHistoricalSync(): Promise<SyncStatus> {
-  if (globalSyncStatus.isSyncing) {
-    return globalSyncStatus;
-  }
+  if(globalSyncStatus.isSyncing)return {...globalSyncStatus};
+  const pinnedToken=process.env.UPSTOX_ACCESS_TOKEN||process.env.UPSTOX_TOKEN;
+  if(!pinnedToken)return {...globalSyncStatus,statusMessage:'Historical sync unavailable: broker credentials missing'};
 
   globalSyncStatus = {
     isSyncing: true,
@@ -400,6 +308,7 @@ export async function startFullHistoricalSync(): Promise<SyncStatus> {
     const totalTasks = symbols.length * intervals.length;
     let completedTasks = 0;
     let totalCandlesStored = 0;
+    let failedOrEmptyChunks=0,attemptedChunks=0;
 
     for (const sym of symbols) {
       for (const interval of intervals) {
@@ -413,7 +322,10 @@ export async function startFullHistoricalSync(): Promise<SyncStatus> {
           const end = new Date(toDateStr);
           let currStart = new Date(start);
 
-          while (currStart < end) {
+          while (currStart <= end) {
+            if(pinnedToken!==(process.env.UPSTOX_ACCESS_TOKEN||process.env.UPSTOX_TOKEN)){
+              globalSyncStatus.isSyncing=false;globalSyncStatus.statusMessage='Historical sync interrupted: credentials changed; coverage not certified';return;
+            }
             let currEnd = new Date(currStart);
             currEnd.setDate(currEnd.getDate() + 60);
             if (currEnd > end) currEnd = end;
@@ -421,14 +333,12 @@ export async function startFullHistoricalSync(): Promise<SyncStatus> {
             const fDate = currStart.toISOString().split('T')[0];
             const tDate = currEnd.toISOString().split('T')[0];
 
-            let ticks = await fetchUpstoxHistoricalCandles(sym, fDate, tDate, interval);
-
-            if (ticks && ticks.length > 0) {
-              for (const t of ticks) {
-                dbEngine.recordHistoricalTick(sym, t.spotPrice, 15.2, 0, t.timestamp);
-                totalCandlesStored++;
-              }
-            }
+            attemptedChunks++;
+            const ticks=await fetchUpstoxHistoricalCandles(sym,fDate,tDate,interval);
+            if(ticks.length)totalCandlesStored+=ticks.length;
+            else failedOrEmptyChunks++;
+            globalSyncStatus.attemptedChunks=attemptedChunks;
+            globalSyncStatus.failedOrEmptyChunks=failedOrEmptyChunks;
 
             currStart = new Date(currEnd);
             currStart.setDate(currStart.getDate() + 1);
@@ -444,12 +354,12 @@ export async function startFullHistoricalSync(): Promise<SyncStatus> {
     }
 
     globalSyncStatus.isSyncing = false;
-    globalSyncStatus.statusMessage = `Completed! Synced ${totalCandlesStored.toLocaleString()} Upstox historical candles into database.`;
+    globalSyncStatus.statusMessage = `Sync attempts finished: ${totalCandlesStored} validated archived bars, ${failedOrEmptyChunks}/${attemptedChunks} failed or empty chunks. Coverage not certified.`;
     globalSyncStatus.lastSyncTime = new Date().toISOString();
     console.log(`[UPSTOX HISTORICAL SYNC COMPLETED] Stored ${totalCandlesStored} candles from Jan 2024 to present.`);
-  })();
+  })().catch(()=>{globalSyncStatus.isSyncing=false;globalSyncStatus.statusMessage='Historical sync interrupted; coverage not certified';});
 
-  return globalSyncStatus;
+  return {...globalSyncStatus};
 }
 
 /**
@@ -470,6 +380,7 @@ export async function getOrFetchHistoricalTicks(
   let upstoxInterval = '15minute';
 
   if (candleInterval) {
+    if(!['1m','1minute','5m','5minute','15m','15minute','30m','30minute','60m','60minute','1d','day'].includes(candleInterval))return [];
     if (candleInterval === '1m' || candleInterval === '1minute') {
       upstoxInterval = '1minute';
     } else if (candleInterval === '5m' || candleInterval === '5minute') {
@@ -496,48 +407,14 @@ export async function getOrFetchHistoricalTicks(
     }
   }
 
-  // 1. Try local SQLite recorded ticks first
-  let localTicks = dbEngine.getHistoricalTicks(symbol, fromDate, toDate);
-  if (localTicks && localTicks.length >= 5) {
-    return localTicks;
-  }
-
-  // 2. Fetch from Upstox Historical API v2
-  console.log(`[HISTORICAL SERVICE] Fetching Upstox historical data for ${symbol} (${fromDate} to ${toDate}, interval: ${upstoxInterval})...`);
-  let ticks = await fetchUpstoxHistoricalCandles(symbol, fromDate, toDate, upstoxInterval);
-
-  if (!ticks || ticks.length < 3) {
-    // Try day interval from Upstox if intraday returned empty
-    ticks = await fetchUpstoxHistoricalCandles(symbol, fromDate, toDate, 'day');
-  }
-
-  // 3. If no external Upstox data, generate deterministic calibrated series around symbol's baseline
-  if (!ticks || ticks.length < 3) {
-    const baseSpot = DEFAULT_SPOT_BASELINES[symbol] || 24850;
-    const days = Math.min(diffDays, 30);
-    const synthTicks: HistoricalTick[] = [];
-    const startTime = startTs;
-    const stepMs = Math.max(60000, Math.floor((endTs - startTs) / Math.min(100, days * 15)));
-
-    for (let t = startTime; t <= endTs; t += stepMs) {
-      const timeFraction = (t - startTime) / (endTs - startTime || 1);
-      const wave = Math.sin(timeFraction * Math.PI * 4) * (baseSpot * 0.015);
-      const noise = (Math.cos(t / 100000) * 0.005) * baseSpot;
-      const spot = Number((baseSpot + wave + noise).toFixed(2));
-      synthTicks.push({
-        timestamp: new Date(t).toISOString(),
-        spotPrice: spot
-      });
-    }
-    ticks = synthTicks;
-  }
-
-  // 4. Save fetched ticks into SQLite database for future rapid queries
-  if (ticks && ticks.length > 0) {
-    for (const t of ticks) {
-      dbEngine.recordHistoricalTick(symbol, t.spotPrice, 15.2, 0, t.timestamp);
-    }
-  }
-
-  return ticks;
+  const key=UPSTOX_INSTRUMENT_MAP[symbol];
+  if(!key||!historicalWindow(fromDate,toDate)||!historicalIntervals.includes(upstoxInterval as HistoricalInterval))return [];
+  // Mixed legacy tick table has no interval/source provenance. Never promote
+  // it to historical replay or persist deterministic synthetic replacements.
+  const interval=upstoxInterval as HistoricalInterval;
+  const fetched=await fetchUpstoxHistoricalCandles(symbol,fromDate,toDate,interval);
+  if(fetched.length)return fetched;
+  try{
+    return readNativeBars(dbEngine.getRawDatabase(),key,interval,fromDate,toDate).map(b=>({timestamp:new Date(Date.parse(b.timestamp)+(interval==='day'?86400000:parseInt(interval)*60000)).toISOString(),spotPrice:b.close}));
+  }catch{return [];}
 }

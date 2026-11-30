@@ -10,6 +10,7 @@
 
 import { BacktestResult, StrategyDefinition } from '../types.js';
 import {replayStatistics} from './replayStatistics.js';
+import {simulateDepthRoundTrip} from '../../server/engine/paperDepthFill.js';
 import { dbEngine } from '../../server/db.js';
 import {
   evaluateStrategyEntry,
@@ -311,7 +312,7 @@ export class BacktestEngine {
             inPosition=false;longLeg=null;shortLeg=null;continue;
           }
           entryCost=(longLeg.ask-shortLeg.bid)*lotSize;
-          if(!Number.isFinite(entryCost)||entryCost<=0){inPosition=false;longLeg=null;shortLeg=null;continue;}
+          if(!Number.isFinite(entryCost)||entryCost<=0||entryCost+80>currentCapital){inPosition=false;longLeg=null;shortLeg=null;continue;}
         }
       } else {
         currentHoldingBars++;
@@ -338,11 +339,16 @@ export class BacktestEngine {
         });
 
         if (exitDecision.shouldExit || currentHoldingBars >= 20) {
-          const grossPnl = Number(unrealizedPnl.toFixed(2));
-          // Indian statutory costs: ₹40 Brokerage + 0.125% STT on sell + GST + turnover
-          const turnover = (entryCost + currentValue);
-          const costs = Number((40 + (turnover * 0.00125) + 15).toFixed(2));
-          const netPnl = Number((grossPnl - costs).toFixed(2));
+          // Explicit paper scenario: displayed full-size bid/ask and assumed
+          // Rs20 per leg-side, NOT actual contract-note or statutory charges.
+          const simulated=simulateDepthRoundTrip([
+            {action:'BUY',quantity:lotSize,entry:longLeg,exit:curLong},
+            {action:'SELL',quantity:lotSize,entry:shortLeg,exit:curShort}
+          ],0,2000);
+          if(!simulated)return this.buildInsufficientDataResult(backtestId,strategy,periodStart,periodEnd,'Paper round-trip depth or cost evidence invalid',availability.minDate,availability.maxDate);
+          const grossPnl=simulated.grossPaise/100;
+          const costs=simulated.feePaise/100;
+          const netPnl=simulated.netPaise/100;
 
           totalGrossPnl += grossPnl;
           totalCosts += costs;
@@ -542,9 +548,8 @@ export class BacktestEngine {
 
         if (exitDecision.shouldExit || currentHoldingBars >= 50) {
           const grossPnl = Number(unrealizedPnl.toFixed(2));
-          // Realistic friction: ₹40 Brokerage + 0.125% STT + GST + turnover
-          const turnover = (entryCost + Math.abs(currentValue));
-          const costs = Number((40 + (turnover * 0.00125) + 12).toFixed(2));
+          // Explicit modeled scenario: four leg-side fills at assumed Rs20 each; no verified statutory fees.
+          const costs = 80;
           const netPnl = Number((grossPnl - costs).toFixed(2));
 
           totalGrossPnl += grossPnl;
@@ -593,8 +598,7 @@ export class BacktestEngine {
       const currentValue = (curLongPrice - curShortPrice) * lotSize;
       const unrealizedPnl = currentValue - entryCost;
       const grossPnl = Number(unrealizedPnl.toFixed(2));
-      const turnover = (entryCost + Math.abs(currentValue));
-      const costs = Number((40 + (turnover * 0.00125) + 12).toFixed(2));
+      const costs = 80; // same unverified four-fill scenario
       const netPnl = Number((grossPnl - costs).toFixed(2));
 
       totalGrossPnl += grossPnl;
@@ -710,8 +714,8 @@ export class BacktestEngine {
       overfitWarning: true,
       deflatedSharpeScore: 0,
       passedGates,
-      failureReason: 'Descriptive replay only; independent OOS, validated costs, provenance and annualized metrics not established. Undefined ratios use legacy zero sentinel.',
-      trades: trades.slice(-50)
+      failureReason: 'Descriptive replay only; assumed contract units and Rs20 per leg-side fill (statutory costs excluded). Independent OOS, provenance and annualized metrics not established. Undefined ratios use legacy zero sentinel.',
+      trades: trades.length<=10000?trades:trades.slice(-50)
     };
 
     // Save to database
