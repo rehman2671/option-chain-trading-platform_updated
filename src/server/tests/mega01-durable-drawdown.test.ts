@@ -35,3 +35,19 @@ test('invalid, stale or conflicting observations fail closed without overwriting
     assert.equal(readDurableDrawdown(db,'a',now+1).orderAuthorized,false);
   }finally{db.close();}
 });
+
+test('corrupt cleared critical halt and inconsistent historical equity cannot be overwritten by recovery',()=>{
+ const db=new Database(':memory:');
+ try{
+  initDurableDrawdownLedger(db);
+  const write=db.prepare('INSERT INTO account_drawdown_v1 VALUES(?,?,?,?,?)');
+  write.run('a',100000,85000,now,0);
+  write.run('b',100000,110000,now,1);
+  for(const scope of ['a','b']){
+   assert.equal(readDurableDrawdown(db,scope,now).status,'UNKNOWN');
+   assert.equal(readDurableDrawdown(db,scope,now).halted,true);
+   assert.equal(observeDurableDrawdown(db,{accountScope:scope,equityPaise:120000,observedAt:now+1},now+1).status,'UNKNOWN');
+  }
+  assert.equal((db.prepare("SELECT equity_paise FROM account_drawdown_v1 WHERE account_scope='a'").get() as any).equity_paise,85000);
+ }finally{db.close();}
+});
