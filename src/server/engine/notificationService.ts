@@ -7,7 +7,7 @@ import nodemailer from 'nodemailer';
 import { randomUUID } from 'node:crypto';
 import { formatTelegramSignal, sendTelegram, signalAlertTiming, type TelegramSignalSource } from './telegramAlertTransport.js';
 import { dbEngine } from '../db.js';
-import {dispatchClaimedNotification} from './notificationDeliveryLedger.js';
+import {dispatchClaimedNotification,readNotificationDeliveryState} from './notificationDeliveryLedger.js';
 import { Ema15mSignal, EmaNotificationLog, EmaNotificationSettings } from '../../types.js';
 
 export class NotificationService {
@@ -76,6 +76,10 @@ export class NotificationService {
           ()=>this.sendEmailAlert(signal,settings.emailAddress!,source));
       })()
     ]);
+    // Re-read persisted acknowledgement rather than allowing a duplicate
+    // blocked call to downgrade an already accepted channel.
+    if(settings.telegramEnabled&&readNotificationDeliveryState(db,{scope,signalId:signal.id,channel:'TELEGRAM'})==='ACCEPTED')results.telegram='SUCCESS';
+    if(settings.emailEnabled&&readNotificationDeliveryState(db,{scope,signalId:signal.id,channel:'EMAIL'})==='ACCEPTED')results.email='SUCCESS';
     const overallStatus=(results.telegram==='SUCCESS'||results.email==='SUCCESS')&&
       (!settings.telegramEnabled||results.telegram==='SUCCESS')&&(!settings.emailEnabled||results.email==='SUCCESS')?'DELIVERED':
       results.telegram==='SUCCESS'||results.email==='SUCCESS'?'PARTIAL':
