@@ -414,8 +414,12 @@ export class UpstoxProvider implements IMarketDataProvider {
     if (process.env.NODE_ENV === 'test') {
       throw new Error('REAL_UPSTOX_ORDER_DISABLED_IN_TEST');
     }
-    if (!this.isConnected || !this.accessToken) {
-      throw new Error('Upstox API is not connected. Cannot execute live order.');
+    const session=this.captureRiskReadIdentity();
+    if(!session)throw Error('BROKER_ORDER_IDENTITY_UNAVAILABLE');
+    if(params?.expectedBrokerIdentity!==undefined){
+      const expected=params.expectedBrokerIdentity;
+      if(!expected||expected.accountId!==session.accountId||expected.authEpoch!==session.authEpoch)
+        throw Error('BROKER_ORDER_IDENTITY_CHANGED_BEFORE_DISPATCH');
     }
 
     try {
@@ -435,8 +439,9 @@ export class UpstoxProvider implements IMarketDataProvider {
 
       const res = await fetch('https://api.upstox.com/v2/order/place', {
         method: 'POST',
+        signal:AbortSignal.timeout(12000),redirect:'error',
         headers: {
-          'Authorization': `Bearer ${this.accessToken}`,
+          'Authorization': `Bearer ${session.bearerToken}`,
           'Content-Type': 'application/json',
           'Accept': 'application/json'
         },
@@ -444,10 +449,13 @@ export class UpstoxProvider implements IMarketDataProvider {
       });
 
       const json: any = await res.json();
-      if (json.status === 'success') {
+      // A rotated identity or unexpected HTTP status after POST is UNKNOWN.
+      // Do not interpret a response from the previous session as a new fill.
+      if(!this.currentRiskReadIdentity(session))throw Error('BROKER_SESSION_CHANGED_ORDER_OUTCOME_UNKNOWN');
+      if (res.ok&&json.status === 'success') {
         return json.data;
       } else {
-        const err: any = new Error(json.errors?.[0]?.message || 'Upstox order placement failed');
+        const err: any = new Error('BROKER_ORDER_RESPONSE_NOT_CONFIRMED');
         // Only an explicit broker-side terminal error is evidence of rejection.
         // Timeouts, rate limits and unexpected gateway failures have UNKNOWN outcome.
         err.isBrokerRejection = res.status >= 400 && res.status < 500 &&
@@ -457,7 +465,7 @@ export class UpstoxProvider implements IMarketDataProvider {
         throw err;
       }
     } catch (err: any) {
-      console.error('[UPSTOX PROVIDER] placeOrder error:', err.message || err);
+      console.error('[UPSTOX PROVIDER] Order acknowledgement unconfirmed or rejected.');
       throw err;
     }
   }
