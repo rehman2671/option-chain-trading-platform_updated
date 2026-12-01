@@ -32,3 +32,20 @@ export function updateOwnedPaperRisk(db:Database.Database,owner:string,id:string
   return {status:'OK' as const,stopLoss:stop,targetPrice:target};
  }).immediate();}catch{return {status:'UNAVAILABLE' as const};}
 }
+
+/** Compatibility with existing form number strings, not general JS coercion. */
+function formNumber(v:unknown):number|null{
+ if(typeof v==='number')return Number.isFinite(v)?v:null;
+ if(typeof v!=='string'||v.length>32||!/^[0-9]+(?:\.[0-9]+)?$/.test(v))return null;
+ const n=Number(v);return Number.isFinite(n)?n:null;
+}
+export function validManualPaperLeg(v:unknown):boolean{
+ if(!v||typeof v!=='object'||Array.isArray(v))return false;
+ const l=v as Record<string,unknown>;
+ const strike=formNumber(l.strikePrice),lots=formNumber(l.quantity),size=formNumber(l.lotSize),premium=formNumber(l.currentLtp);
+ if(strike===null||strike<=0||strike>10000000||lots===null||!Number.isSafeInteger(lots)||lots<=0||lots>1000||
+ size===null||!Number.isSafeInteger(size)||size<=0||size>10000||lots*size>1000000||premium===null||!paperPremium(premium)||premium===0||
+ !['BUY','SELL'].includes(l.action as string)||!['CE','PE'].includes(l.type as string)||
+ (l.product!==undefined&&!['MIS','NRML'].includes(l.product as string)))return false;
+ return ['legLabel','customLabel','expiry'].every(k=>l[k]===undefined||typeof l[k]==='string'&&l[k].length<=256&&!/[\u0000-\u001f\u007f]/.test(l[k]));
+}
