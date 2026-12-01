@@ -17,7 +17,7 @@ import { activeProvider } from './src/server/engine/providers/index.js';
 import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.js';
 import { globalBasketEngine } from './src/server/engine/basketEngine.js';
 import { runOptionBacktest } from './src/server/engine/backtestEngine.js';
-import { startFullHistoricalSync, getSyncStatus } from './src/server/engine/historicalService.js';
+import { startFullHistoricalSync, getSyncStatus, recoverObservedHistoricalGaps } from './src/server/engine/historicalService.js';
 import { generateAiNarration } from './src/server/ai/narrator.js';
 import { globalAutonomousEngine } from './src/server/engine/autonomousEngine.js';
 import { globalStrategyPlatformEngine } from './src/server/engine/strategyPlatformEngine.js';
@@ -961,6 +961,19 @@ async function startServer() {
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
+  });
+
+  // Explicit operator review only; no inferred full-session coverage or synthetic repairs.
+  app.post('/api/historical/recover-gaps', requireSuperAdmin as any, expensiveApiLimiter, async (req,res)=>{
+    res.setHeader('Cache-Control','no-store');
+    const {symbol,fromDate,toDate}=req.body??{};
+    if(typeof symbol!=='string'||typeof fromDate!=='string'||typeof toDate!=='string')
+      return res.status(400).json({error:'Exact symbol and civil date range required'});
+    const result=await recoverObservedHistoricalGaps(symbol,fromDate,toDate);
+    if(result.status==='INVALID_REQUEST')return res.status(400).json(result);
+    if(result.status==='BUSY')return res.status(409).json(result);
+    if(result.status==='UNAVAILABLE')return res.status(503).json(result);
+    return res.json(result);
   });
 
   app.get('/api/historical/sync-status', (req, res) => {

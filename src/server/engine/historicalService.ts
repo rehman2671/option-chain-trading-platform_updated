@@ -5,6 +5,7 @@
  */
 
 import { dbEngine } from '../db.js';
+import {inspectInterior15mGaps} from './historicalGapReview.js';
 import {historicalIntervals,historicalWindow,validateBar,parseNativeHistoricalBars,archiveNativeBars,readNativeBars,type HistoricalInterval} from './historicalCandleArchive.js';
 import { HISTORICAL_SYNC_SYMBOLS } from '../../shared/marketConfig.js';
 
@@ -285,7 +286,7 @@ export function getSyncStatus(): SyncStatus {
  * Trigger batch sync of historical candle data from Upstox API v2
  */
 export async function startFullHistoricalSync(): Promise<SyncStatus> {
-  if(globalSyncStatus.isSyncing)return {...globalSyncStatus};
+  if(globalSyncStatus.isSyncing||gapRepairActive)return {...globalSyncStatus,statusMessage:'Historical sync or targeted gap repair already active'};
   const pinnedToken=process.env.UPSTOX_ACCESS_TOKEN||process.env.UPSTOX_TOKEN;
   if(!pinnedToken)return {...globalSyncStatus,statusMessage:'Historical sync unavailable: broker credentials missing'};
 
@@ -417,4 +418,31 @@ export async function getOrFetchHistoricalTicks(
   try{
     return readNativeBars(dbEngine.getRawDatabase(),key,interval,fromDate,toDate).map(b=>({timestamp:new Date(Date.parse(b.timestamp)+(interval==='day'?86400000:parseInt(interval)*60000)).toISOString(),spotPrice:b.close}));
   }catch{return [];}
+}
+
+
+let gapRepairActive=false;
+/** One explicit bounded native recovery pass, no periodic retries or calendar inference.
+ * Only observed interior gaps are candidates; a missing whole day is unknown. */
+export async function recoverObservedHistoricalGaps(symbol:string,from:string,to:string){
+ const key=UPSTOX_INSTRUMENT_MAP[symbol],bounds=historicalWindow(from,to);
+ if(!key||!['NIFTY','BANKNIFTY','SENSEX','FINNIFTY','MIDCPNIFTY'].includes(symbol)||!bounds||
+  bounds.end-bounds.start>31*86400000)return {status:'INVALID_REQUEST',coverageCertified:false};
+ if(gapRepairActive||globalSyncStatus.isSyncing)return {status:'BUSY',coverageCertified:false};
+ const token=process.env.UPSTOX_ACCESS_TOKEN||process.env.UPSTOX_TOKEN;
+ if(!token)return {status:'UNAVAILABLE',coverageCertified:false};
+ gapRepairActive=true;
+ try{
+  const db=dbEngine.getRawDatabase();
+  const before=inspectInterior15mGaps(readNativeBars(db,key,'15minute',from,to));
+  const attemptedDays:string[]=[];let returnedBars=0;
+  for(const day of before.gapDays.slice(0,3)){
+   if(token!==(process.env.UPSTOX_ACCESS_TOKEN||process.env.UPSTOX_TOKEN))break;
+   attemptedDays.push(day);
+   returnedBars+=(await fetchUpstoxHistoricalCandles(symbol,day,day,'15minute')).length;
+  }
+  const after=inspectInterior15mGaps(readNativeBars(db,key,'15minute',from,to));
+  return {status:'REVIEWED',before,after,attemptedDays,returnedBars,coverageCertified:false};
+ }catch{return {status:'UNAVAILABLE',coverageCertified:false};}
+ finally{gapRepairActive=false;}
 }
