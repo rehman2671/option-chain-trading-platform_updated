@@ -14,6 +14,8 @@ import { createServer as createViteServer } from 'vite';
 import { dbEngine } from './src/server/db.js';
 import { globalMarketFeed } from './src/server/engine/marketFeed.js';
 import { activeProvider } from './src/server/engine/providers/index.js';
+import {installNativePaperObservationWorker} from './src/server/engine/ema15m/nativePaperObservationWorker.js';
+import type {NativePaperQuoteProvider} from './src/server/engine/ema15m/nativePaperObservationArchive.js';
 import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.js';
 import { globalBasketEngine } from './src/server/engine/basketEngine.js';
 import { runOptionBacktest } from './src/server/engine/backtestEngine.js';
@@ -3370,6 +3372,14 @@ async function startServer() {
     }
 
     if (!paperStaging) startTelegramMonitor();
+    // Disabled by default and never installed in locked paper staging.
+    if(!paperStaging&&process.env.NATIVE_PAPER_OBSERVATION_WORKER_ENABLED==='true'){
+      try{
+        const provider=activeProvider as unknown as NativePaperQuoteProvider;
+        if(['getLiveConnectionStatus','getBrokerAuthEpoch','getLiveOptionQuote'].every(k=>typeof (provider as unknown as Record<string,unknown>)[k]==='function'))
+          installNativePaperObservationWorker(dbEngine.getRawDatabase(),provider,()=>process.env.NATIVE_PAPER_OBSERVATION_WORKER_ENABLED==='true'&&process.env.PAPER_STAGING_MODE!=='1'&&process.env.PAPER_RC_LOCKED!=='1');
+      }catch{console.warn('[NATIVE PAPER OBSERVATIONS] Worker unavailable.');}
+    }
 
     // Initialize background engines asynchronously without blocking port 3000 startup probe
     globalEma15mEngine.initialize().catch(err => {
