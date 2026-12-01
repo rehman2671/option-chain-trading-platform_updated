@@ -60,7 +60,8 @@ function paper():Phase76PaperInput{
 }
 test('NRML paper monitor never confirms delayed marks or undersized depth as full-position trail',()=>{
  const input=paper();const good=reviewPhase76NrmlPaperRisk(input);
- assert.equal(good.confirmedPeakPremiumGainPoints,32);assert.equal(good.liveExecutionAuthorized,false);
+ // Both observations corroborate only 80, not the isolated 82 high.
+ assert.equal(good.confirmedPeakPremiumGainPoints,30);assert.equal(good.hypotheticalTrailAlertPremiumPoints,70);assert.equal(good.liveExecutionAuthorized,false);
  const shallow=paper();shallow.quotes[1].displayedBestBidDepthLots=1;
  const blocked=reviewPhase76NrmlPaperRisk(shallow);assert.equal(blocked.confirmedPeakPremiumGainPoints,null);
  assert.equal(blocked.latestIndicativeBidMarkINR,null);assert.ok(blocked.alerts.includes('BID_DEPTH_UNAVAILABLE_REVIEW'));
