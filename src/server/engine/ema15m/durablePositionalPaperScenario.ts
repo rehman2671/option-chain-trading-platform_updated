@@ -1,4 +1,4 @@
-import {reviewPhase76NrmlPaperRisk,type Phase76PaperQuote} from './adaptivePhase76NrmlPaperRiskMonitor.js';
+import {reviewPhase76NrmlPaperRisk,type Phase76PaperQuote,type Phase76PaperPolicy} from './adaptivePhase76NrmlPaperRiskMonitor.js';
 import type Database from 'better-sqlite3';
 import {createHash} from 'node:crypto';
 import type {VerifiedPrincipal} from '../../release/serverBrokerOwnerBinding.js';
@@ -295,7 +295,7 @@ export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:Verifie
   const risk=reviewPhase76NrmlPaperRisk({mode:'OFFLINE_NRML_PAPER_RISK_REVIEW_V1',evaluationAt:input.asOf,
    position:{source:'HYPOTHETICAL_LONG_OPTION_NOT_BROKER_POSITION',instrumentKey:opening.instrumentKey,horizon:s.horizon,optionType:s.optionType,
     enteredAt:opening.at,assumedExchangeExpiryDateIST:opening.expiry,lotSize:opening.lotSize,lots:lifecycle.paperRemainingQuantity/opening.lotSize,
-    assumedEntryAskPremiumPoints:opening.entryAsk,assumedNonRecoverableFeesINR:0},policy:input.policy,quotes});
+    assumedEntryAskPremiumPoints:opening.entryAsk,assumedNonRecoverableFeesINR:0},policy:input.policy as unknown as Phase76PaperPolicy,quotes});
   if(risk.status==='INVALID_INPUT')return fail('INVALID','PREMIUM_REVIEW_POLICY_OR_QUOTE_INVALID');
   return {...AUTH,status:'OK' as const,scenarioId,revision:row.revision,tailHash:row.tail_hash,lifecycleStatus:lifecycle.status,
    feesExcluded:true,calendarAuthenticated:false,confirmationWindowResetAfterPartialOrRecovery:true,review:risk};
