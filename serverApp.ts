@@ -17,7 +17,7 @@ import { activeProvider } from './src/server/engine/providers/index.js';
 import {installNativePaperObservationWorker} from './src/server/engine/ema15m/nativePaperObservationWorker.js';
 import type {NativePaperQuoteProvider} from './src/server/engine/ema15m/nativePaperObservationArchive.js';
 import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.js';
-import {paperId,paperPremium,paperReason,updateOwnedPaperRisk} from './src/server/engine/paperManualMutation.js';
+import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLeg} from './src/server/engine/paperManualMutation.js';
 import {randomUUID} from 'node:crypto';
 import { globalBasketEngine } from './src/server/engine/basketEngine.js';
 import { runOptionBacktest } from './src/server/engine/backtestEngine.js';
@@ -1043,18 +1043,25 @@ async function startServer() {
   });
 
   // BUG 6 & BUG 5: /start endpoint replaces /order with margin gate and multi-leg group placement
+  const manualPaperAdmission=new Set<string>();
   app.post('/api/paper-trading/start', async (req, res) => {
+    let heldOwner:string|undefined;
     try {
       const user = getUserFromRequest(req);
       const userId = user?.id;
       if (!userId) return res.status(401).json({error:'Authentication required'});
-      const { strategyName, symbol, legs } = req.body;
-      if (!Array.isArray(legs) || legs.length === 0 || legs.length > 20 || legs.some(l=>!l || !['BUY','SELL'].includes(l.action) || !['CE','PE'].includes(l.type) || !Number.isFinite(Number(l.strikePrice)) || Number(l.strikePrice)<=0 || !Number.isSafeInteger(Number(l.quantity)) || Number(l.quantity)<=0 || !Number.isSafeInteger(Number(l.lotSize)) || Number(l.lotSize)<=0 || !Number.isSafeInteger(Number(l.quantity)*Number(l.lotSize)) || !Number.isFinite(Number(l.currentLtp)) || Number(l.currentLtp)<=0)) {
-        return res.status(400).json({ error: '1–20 valid paper legs with positive quantity, lot, strike and premium required' });
-      }
+      const { strategyName, symbol, legs } = req.body??{};
+      if(!Array.isArray(legs)||legs.length<1||legs.length>20||legs.some(l=>!validManualPaperLeg(l))||
+       (strategyName!==undefined&&(!paperReason(strategyName)))||(symbol!==undefined&&(typeof symbol!=='string'||!/^[A-Z0-9:_-]{1,40}$/.test(symbol))))
+        return res.status(400).json({error:'Invalid paper strategy, product, quantity, lot, strike or premium'});
+      if(manualPaperAdmission.has(userId))return res.status(409).json({error:'Paper admission already active; refresh before retrying'});
+      if(manualPaperAdmission.size>=32)return res.status(503).json({error:'Paper admission capacity reached'});
+      manualPaperAdmission.add(userId);heldOwner=userId;
+
 
       const currentPortfolio = await getPaperPortfolioData(userId);
       const userAvailableMargin = currentPortfolio.ledger.availableMargin;
+      if(!Number.isFinite(userAvailableMargin)||userAvailableMargin<0)return res.status(409).json({error:'Virtual margin unavailable'});
 
       // Margin Check (BUG 5)
       const marginReq = {
@@ -1073,7 +1080,7 @@ async function startServer() {
       };
 
       const marginResult = await calculateOrderAndBasketMargin(marginReq);
-      if (!marginResult.hasSufficientMargin) {
+      if (marginResult.hasSufficientMargin!==true||!Number.isFinite(marginResult.requiredMarginWithCushion)||marginResult.requiredMarginWithCushion<0||marginResult.requiredMarginWithCushion>userAvailableMargin) {
         return res.status(400).json({
           error: `Insufficient virtual margin for paper trade. Required: ₹${marginResult.requiredMarginWithCushion.toLocaleString('en-IN')}, Available: ₹${userAvailableMargin.toLocaleString('en-IN')}`,
           marginResult
@@ -1115,6 +1122,7 @@ async function startServer() {
         createdPositions.push(pos);
       }
 
+      if(getUserFromRequest(req)?.id!==userId)return res.status(401).json({error:'Session changed before paper admission'});
       dbEngine.createPaperPositionsAtomically(createdPositions,userId);
       updatePaperPositionsMTM(userId);
       res.json({
@@ -1124,9 +1132,9 @@ async function startServer() {
         marginResult
       });
     } catch (err: any) {
-      console.error('Error in /api/paper-trading/start:', err);
-      res.status(500).json({ error: err.message });
-    }
+      console.error('Error in /api/paper-trading/start');
+      res.status(503).json({error:'Paper admission unavailable; refresh portfolio'});
+    }finally{if(heldOwner)manualPaperAdmission.delete(heldOwner);}
   });
 
   // POST /api/paper-trading/close/:id - closes single leg
