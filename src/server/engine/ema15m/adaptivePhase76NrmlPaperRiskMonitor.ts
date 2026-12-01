@@ -187,7 +187,7 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
   else if(days===0)alerts.add('EXPIRY_DAY_REVIEW');
   else if(days<=k.expiryReviewCalendarDays)
     alerts.add('EXPIRY_APPROACHING_REVIEW');
-  let pending:{at:number;bid:number}|null=null;
+  let pending:{at:number;bid:number;day:string}|null=null;
   let armed=false,peak:number|null=null,trail:number|null=null,confirmed=0;
   let previousUsable:{bid:number;day:string}|null=null;
   let lastGap=false;
@@ -199,14 +199,17 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
       at-Date.parse(q.observedAt)<=k.maximumQuoteAgeSeconds*1000;
     if(!usable){ pending=null;continue; }
     const previous=previousUsable;
-    previousUsable={bid:bid!,day:istDay(Date.parse(q.observedAt))};
+    const quoteDay=istDay(Date.parse(q.observedAt));
+    previousUsable={bid:bid!,day:quoteDay};
+    if(pending&&(pending.day!==quoteDay||at-pending.at>k.maximumQuoteAgeSeconds*1000))pending=null;
+    if(armed&&trail!==null&&bid!>trail)lastGap=false;
     if(!armed){
       if(bid!<p.assumedEntryAskPremiumPoints+k.armGainPremiumPoints){
         pending=null;continue;
       }
-      if(!pending){pending={at,bid:bid!};continue;}
+      if(!pending){pending={at,bid:bid!,day:quoteDay};continue;}
       if(at-pending.at>=k.minimumConfirmGapSeconds*1000){
-        armed=true;confirmed+=2;peak=bid!;
+        armed=true;confirmed+=2;peak=bid!;pending=null;
         trail=Math.max(p.assumedEntryAskPremiumPoints,
           peak-k.givebackAlertPremiumPoints);
         // Do not promote the first unconfirmed spike to a peak.
@@ -219,8 +222,7 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
       }
     }
     if(armed&&trail!==null&&bid!<=trail&&
-      previous&&previous.day!==istDay(Date.parse(q.observedAt))&&
-      bid!<p.assumedEntryAskPremiumPoints)
+      previous&&previous.day!==quoteDay&&previous.bid>trail)
       lastGap=true;
   }
   const last=input.quotes.at(-1);

@@ -374,9 +374,11 @@ export function replayAdaptivePositionalPaperJournal(
     policy.maxSnapshotAgeMinutes*MS_MIN;
   const quoteFresh=!!q&&evalAt-ts(q.observedAt)<=
     policy.maxQuoteAgeMinutes*MS_MIN;
+  const fullBidDepth=!!q&&q.bidQty>=p.remaining;
   const recovered=!!s&&ts(s.checkedAt)>lastRestart&&brokerFresh;
   if(!brokerFresh)reasons.push('MOCK_BROKER_RECONCILIATION_MISSING_OR_STALE');
   if(!quoteFresh&&p.remaining>0)reasons.push('OPTION_BID_MISSING_OR_STALE');
+  if(!fullBidDepth&&p.remaining>0)reasons.push('FULL_REMAINING_BID_DEPTH_UNAVAILABLE');
   if(s&&(s.netLongQuantity!==p.remaining||s.netShortQuantity!==0))
     reasons.push('MOCK_BROKER_POSITION_QUANTITY_MISMATCH');
   if(s&&s.unresolvedOtherSellOrders>0)
@@ -387,7 +389,7 @@ export function replayAdaptivePositionalPaperJournal(
     s.unresolvedOtherSellOrders===0;
   if(p.remaining>0&&!protectionActive)
     reasons.push('SIMULATED_NATIVE_PROTECTION_UNCONFIRMED_OR_CANCEL_PENDING');
-  const stressed=q?Math.max(0,(p.entryAsk-
+  const stressed=q&&quoteFresh&&fullBidDepth?Math.max(0,(p.entryAsk-
     Math.max(0,q.bid*(1-policy.overnightGapStressPercent/100)))*p.remaining):null;
   if(stressed!==null&&stressed>policy.maximumStressedLossINR)
     reasons.push('SIMULATED_OVERNIGHT_STRESSED_LOSS_LIMIT_EXCEEDED');
@@ -415,7 +417,7 @@ export function replayAdaptivePositionalPaperJournal(
       'PAPER_CLOSED_PENDING_RECONCILIATION',
       reasons:clean?[]:[...reasons,'POST_EXIT_SIMULATED_BROKER_CLEARANCE_REQUIRED']};
   }
-  if(!brokerFresh||!quoteFresh||!calendar.valid||
+  if(!brokerFresh||!quoteFresh||!fullBidDepth||!calendar.valid||
      (lastRestart!==-Infinity&&!recovered)||
      !!s&&(s.netLongQuantity!==p.remaining||s.netShortQuantity!==0))
     return{...result,status:'WAITING_FOR_RECONCILIATION'};

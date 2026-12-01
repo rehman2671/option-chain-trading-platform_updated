@@ -184,3 +184,20 @@ describe('Phase76 offline NRML paper-only holding and premium mark safeguards',(
     assert.ok(r.alerts.includes('BID_DEPTH_UNAVAILABLE_REVIEW'));
   });
 });
+
+it('does not arm from observations split across civil days or an excessive gap',()=>{
+ const f=setup();f.evaluationAt=stamp(600,'2026-11-21');
+ f.quotes=[quote(170,900),quote(170,600,'2026-11-21')];
+ assert.equal(review(f).hypotheticalTrailAlertPremiumPoints,null);
+ const g=setup();g.quotes=[quote(170,890),quote(170,900)];
+ assert.equal(review(g).hypotheticalTrailAlertPremiumPoints,null);
+});
+it('recognizes overnight breach of a profitable trail above the original entry',()=>{
+ const f=setup();f.evaluationAt=stamp(600,'2026-11-21');
+ f.quotes=[quote(170,898),quote(170,899),quote(140,600,'2026-11-21')];
+ const r=review(f);safe(r);
+ assert.equal(r.hypotheticalTrailAlertPremiumPoints,150);
+ assert.ok(r.alerts.includes('OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW'));
+ assert.ok(r.alerts.includes('TRAIL_BREACH_REVIEW'));
+ assert.equal(r.latestIndicativePnLAfterFeesINR,1950);
+});

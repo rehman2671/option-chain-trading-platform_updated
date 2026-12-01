@@ -52,6 +52,7 @@ import {
 } from '../types.js';
 import { ExpertTraderChart } from './ExpertTraderChart.js';
 import {BrokerPreparationRecoveryPanel} from './BrokerPreparationRecoveryPanel.js';
+import {PositionalPaperScenarioPanel} from './PositionalPaperScenarioPanel.js';
 import { usePollingInterval } from '../lib/usePollingInterval.js';
 
 export const Ema15mDashboardView: React.FC = () => {
@@ -1035,6 +1036,7 @@ export const Ema15mDashboardView: React.FC = () => {
       {/* 4.5 Tab: Auto Paper Positions & Trade History */}
       {activeSubTab === 'PAPER_TRADES' && (
         <div className="space-y-5">
+          {user?.id&&<PositionalPaperScenarioPanel key={user.id} ownerId={user.id}/>}
           {/* Active Open Positions Section */}
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
