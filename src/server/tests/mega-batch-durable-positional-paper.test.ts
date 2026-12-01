@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {initDurablePositionalPaperScenario,createPositionalPaperScenario,appendPositionalPaperScenario,readPositionalPaperScenario,listPositionalPaperScenarios} from '../engine/ema15m/durablePositionalPaperScenario.js';
+import {initDurablePositionalPaperScenario,createPositionalPaperScenario,appendPositionalPaperScenario,appendPositionalPaperBatch,simulatePendingPositionalExit,readPositionalPaperScenario,listPositionalPaperScenarios} from '../engine/ema15m/durablePositionalPaperScenario.js';
 const principal={userId:'owner-a',sessionVersion:2},other={userId:'owner-b',sessionVersion:2};
 const id='scenario-a',key='NSE_FO|123';
 const at=(min:number)=>new Date(Date.UTC(2026,10,25,4,min)).toISOString();
@@ -105,5 +105,45 @@ test('browser parser accepts actual owner journal report and rejects positive au
   assert.equal(parsePositionalPaperReport({...r,liveExecutionAuthorized:true},id),null);
   assert.equal(parsePositionalPaperReport({...r,report:{...r.report,brokerStopInstalled:true}},id),null);
   assert.equal(parsePositionalPaperReport(r,'other'),null);
+ }finally{db.close();}
+});
+
+test('atomic event batch rolls back every accepted prefix on invalid later event',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const r=ok(create(db));
+  const batch:{expectedRevision:number;expectedTailHash:string;events:{eventId:string;event:unknown}[]}={expectedRevision:r.revision,expectedTailHash:r.tailHash,events:[
+   {eventId:'broker',event:snapshot(r.simulatedScope,10)},
+   {eventId:'quote',event:quote(9)}]};
+  assert.equal(appendPositionalPaperBatch(db,principal,id,batch,now).status,'INVALID');
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(12),now)).revision,1);
+  batch.events[1].event=quote(11);
+  const a=ok(appendPositionalPaperBatch(db,principal,id,batch,now));
+  assert.equal(a.appliedEvents,2);assert.equal(a.revision,3);
+  assert.equal(a.report.status,'RECONCILED_PAPER_HOLD');
+  assert.equal(appendPositionalPaperBatch(db,principal,id,batch,now).status,'CONFLICT');
+  assert.equal(appendPositionalPaperBatch(db,other,id,batch,now).status,'DENIED');
+ }finally{db.close();}
+});
+test('derived simulated exit uses stored causal bid and pending quantity; cash flow never claims actual realized PnL',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));
+  r=ok(appendPositionalPaperBatch(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,events:[
+   {eventId:'broker',event:snapshot(r.simulatedScope,10)},
+   {eventId:'quote',event:quote(11)},
+   {eventId:'request',event:{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:65,reason:'MANUAL_REVIEW'}}]},now));
+  const execute=(eventId:string,t:number)=>({expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId,at:at(t)});
+  assert.equal(simulatePendingPositionalExit(db,principal,id,execute('fill',12),now).status,'INVALID');
+  r=ok(append(db,r,'post',quote(13,105)));
+  assert.equal(simulatePendingPositionalExit(db,principal,id,{...execute('fill',13),bid:999},now).status,'INVALID');
+  const x=ok(simulatePendingPositionalExit(db,principal,id,execute('fill',13),now));
+  assert.equal(x.report.paperRemainingQuantity,65);
+  assert.equal(x.simulatedCashFlow.simulatedExitProceedsPaise,682500);
+  assert.equal(x.simulatedCashFlow.simulatedGrossClosedPnlPaise,32500);
+  assert.equal(x.simulatedCashFlow.remainingPremiumCostPaise,650000);
+  assert.equal(x.simulatedCashFlow.actualRealizedPnlPaise,null);
+  assert.equal(x.simulatedCashFlow.feesVerified,false);
+  assert.equal(simulatePendingPositionalExit(db,principal,id,execute('duplicate',13),now).status,'CONFLICT');
  }finally{db.close();}
 });
