@@ -42,6 +42,10 @@ const buckets: Array<{ label: HorizonBucket; days: number; min: number; max: num
   { label: '4W', days: 28, min: 21, max: 39 },
   { label: '8W', days: 56, min: 42, max: 77 }
 ];
+export const positionalHorizonBuckets:typeof buckets=[
+  {label:'1W',days:7,min:1,max:7},{label:'2W',days:14,min:8,max:17},
+  {label:'4W',days:28,min:18,max:35},{label:'8W',days:56,min:36,max:80}
+];
 const round = (x: number, decimals: number = 3): number =>
   Number(x.toFixed(decimals));
 
@@ -62,7 +66,7 @@ const validContractKey = (key: unknown, segment: string): key is string =>
 
 export function chooseAdaptiveExpiries(
   contracts: unknown, underlyingKey: string, instrument: string,
-  optionType: DirectionalOptionType, asOf: Date = new Date()
+  optionType: DirectionalOptionType, asOf: Date = new Date(), policy:'LEGACY_RESEARCH'|'POSITIONAL_V1'='LEGACY_RESEARCH'
 ): Array<{ horizon: HorizonBucket; targetDays: number; expiry: string | null; dte: number | null }> {
   const segment = instrument === 'SENSEX' ? 'BSE_FO' : 'NSE_FO';
   const rows = Array.isArray(contracts) ? contracts : [];
@@ -73,11 +77,11 @@ export function chooseAdaptiveExpiries(
     if (row?.underlying_symbol !== instrument || row?.underlying_key !== underlyingKey ||
         row?.instrument_type !== optionType || row?.segment !== segment ||
         !validContractKey(row?.instrument_key, segment) || keyCounts.get(row.instrument_key)!==1||
-        !Number.isInteger(Number(row.lot_size)) || Number(row.lot_size) <= 0) continue;
+        !Number.isSafeInteger(row.lot_size) || row.lot_size <= 0 || row.lot_size>10000) continue;
     const days = daysBetween(row.expiry, asOf);
     if (Number.isInteger(days) && days >= 0) expiryDays.set(row.expiry, days);
   }
-  return buckets.map(bucket => {
+  return (policy==='POSITIONAL_V1'?positionalHorizonBuckets:buckets).map(bucket => {
     const eligible = [...expiryDays.entries()]
       .filter(([, d]) => d >= bucket.min && d <= bucket.max)
       .sort((a, b) => Math.abs(a[1] - bucket.days) - Math.abs(b[1] - bucket.days) || a[1] - b[1]);
@@ -97,10 +101,11 @@ export function rankAdaptiveOptions(input: {
   spot: number;
   asOf?: Date;
   maxPremiumOutlay?: number;
+  horizonPolicy?:'LEGACY_RESEARCH'|'POSITIONAL_V1';
 }): AdaptiveOptionResearch {
   const asOf = input.asOf ?? new Date();
   const selection = chooseAdaptiveExpiries(
-    input.brokerContracts, input.underlyingKey, input.instrument, input.optionType, asOf
+    input.brokerContracts, input.underlyingKey, input.instrument, input.optionType, asOf,input.horizonPolicy
   );
   const segment = input.instrument === 'SENSEX' ? 'BSE_FO' : 'NSE_FO';
   const validInput = Number.isFinite(input.spot) && input.spot > 0 &&
@@ -120,7 +125,7 @@ export function rankAdaptiveOptions(input: {
         c?.segment === segment &&
         c?.instrument_type === input.optionType &&
         validContractKey(c.instrument_key, segment) && !duplicateKeys.has(c.instrument_key)&&
-        Number.isInteger(Number(c.lot_size)) && Number(c.lot_size) > 0) {
+        Number.isSafeInteger(c.lot_size) && c.lot_size > 0 && c.lot_size<=10000) {
       contractMap.set(c.instrument_key, c);
     }
   }
@@ -188,7 +193,7 @@ export function rankAdaptiveOptions(input: {
       });
     }
     ranked.sort((a, b) => b.researchScore - a.researchScore ||
-      Math.abs(a.strike - input.spot) - Math.abs(b.strike - input.spot));
+      Math.abs(a.strike - input.spot) - Math.abs(b.strike - input.spot) || a.instrumentKey.localeCompare(b.instrumentKey));
     if (!ranked.length) return { ...base, status: 'NO_LIQUID_CONTRACT',
       reason: 'NO_VERIFIED_BID_ASK_GREEKS_LIQUIDITY_OR_BUDGET_MATCH' };
     return { ...base, candidates: ranked.slice(0, 3), status: 'RANKED',

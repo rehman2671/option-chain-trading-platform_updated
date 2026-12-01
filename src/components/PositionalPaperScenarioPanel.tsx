@@ -35,6 +35,7 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
  const mutation=useRef<AbortController|null>(null);
  const [busy,setBusy]=useState(false),[newId,setNewId]=useState(''),[createJson,setCreateJson]=useState(''),[eventJson,setEventJson]=useState(''),[fillAt,setFillAt]=useState(''),[fillId,setFillId]=useState('');
  const [notice,setNotice]=useState('');
+ const [entryMode,setEntryMode]=useState<'manual'|'adaptive'>('manual');
  const request=async(id?:string)=>{
   if(mutation.current)return;
   setEventJson('');setFillAt('');setFillId('');
@@ -56,7 +57,7 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
   let payload:unknown;
   try{
    if(action==='create'){
-    if(createJson.length>262144)throw Error('too large');
+    if(createJson.length>(entryMode==='adaptive'?524288:262144))throw Error('too large');
     payload=JSON.parse(createJson);
     if(!object(payload))throw Error('invalid object');
    }else if(action==='batch'){
@@ -72,7 +73,7 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
   pending.current?.abort();
   const controller=new AbortController();mutation.current=controller;setBusy(true);setError('');setNotice('');
   try{
-   const suffix=action==='batch'?'/event-batch':action==='simulate'?'/simulate-exit':'';
+   const suffix=action==='batch'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
    const res=await apiFetch('/api/auth/positional-paper/'+encodeURIComponent(id)+suffix,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:controller.signal});
    if(!res.ok)throw Error(res.status===409?'Conflict':'Unconfirmed');
    const parsed=parsePositionalPaperReport(await res.json(),id);
@@ -85,7 +86,7 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
   }catch{if(!controller.signal.aborted){setDetail(null);setError('Update rejected or outcome unconfirmed. Refresh before retrying; never assume a fill.');}}
   finally{if(mutation.current===controller){mutation.current=null;setBusy(false);}}
  };
- useEffect(()=>{setBusy(false);setNotice('');setNewId('');setCreateJson('');void request();return ()=>{pending.current?.abort();mutation.current?.abort();mutation.current=null;};},[ownerId]);
+ useEffect(()=>{setBusy(false);setNotice('');setNewId('');setCreateJson('');setEntryMode('manual');void request();return ()=>{pending.current?.abort();mutation.current?.abort();mutation.current=null;};},[ownerId]);
  return <section className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
   <div className="flex items-center justify-between"><h2 className="font-semibold text-slate-100">Positional NRML paper scenarios</h2><button type="button" disabled={busy} onClick={()=>void request()} className="border rounded px-3 py-1 text-xs">Refresh</button></div>
   <p className="text-xs text-amber-300">Owner-operated hypothetical 1/2/4/8-week research only. Not broker positions, verified exchange calendar, actual fills, or live stops. Existing MIS trading is separate.</p>
@@ -95,9 +96,11 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
   {items?.length===0&&<p className="text-xs text-slate-400">No stored scenarios. Create a hypothetical scenario below.</p>}
   {items?.map(x=><div key={x.scenarioId} className="flex items-center justify-between gap-2 border-b border-slate-800 py-2 text-xs"><span>{x.scenarioId} · {x.horizon||'Unknown'} {x.optionType||''} · revision {x.revision??'—'}</span><button type="button" disabled={busy||x.status!=='STORED_SIMULATION'} className="border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void request(x.scenarioId)}>Review</button></div>)}
   <details className="border border-slate-700 rounded p-3 text-xs space-y-2"><summary>Create hypothetical scenario (advanced JSON)</summary>
-   <p>Supply horizon, optionType, maxPaidDebitPaise, policy, sessions and opening (at, instrumentKey, expiry, lotSize, quantity, entryAsk, initialStop). No calendar or quotes are generated automatically.</p>
+   <label className="block">Scenario source <select value={entryMode} disabled={busy} onChange={e=>{setEntryMode(e.target.value==='adaptive'?'adaptive':'manual');setCreateJson('');}} className="bg-slate-950 border rounded p-2"><option value="manual">Manual hypothetical opening</option><option value="adaptive">Adaptive replay fixture (derive opening)</option></select></label>
+   {entryMode==='manual'?<p>Supply horizon, optionType, maxPaidDebitPaise, policy, sessions and opening (at, instrumentKey, expiry, lotSize, quantity, entryAsk, initialStop).</p>:<p>Supply SIMULATED_ADAPTIVE_REPLAY source, instrument, horizon, decisionAt, candles, chainObservedAt, chainAvailableAt, brokerContracts, chainByExpiry, nextQuote, lots, maxPaidDebitPaise, initialStopPercent, policy and sessions. Entry is derived only from the supplied causal fixture. No live market source authenticated.</p>}
+   <p>No calendar or quotes are generated automatically.</p>
    <input aria-label="Scenario ID" value={newId} maxLength={128} disabled={busy} onChange={e=>setNewId(e.target.value)} placeholder="Scenario ID" className="w-full bg-slate-950 border rounded p-2"/>
-   <textarea aria-label="Scenario JSON" value={createJson} maxLength={262144} disabled={busy} onChange={e=>setCreateJson(e.target.value)} rows={5} placeholder="Paste explicit hypothetical scenario JSON" className="w-full bg-slate-950 border rounded p-2 font-mono"/>
+   <textarea aria-label="Scenario JSON" value={createJson} maxLength={entryMode==='adaptive'?524288:262144} disabled={busy} onChange={e=>setCreateJson(e.target.value)} rows={5} placeholder="Paste explicit hypothetical scenario JSON" className="w-full bg-slate-950 border rounded p-2 font-mono"/>
    <button type="button" disabled={busy||!newId||!createJson} onClick={()=>void mutate('create')} className="border rounded p-2 disabled:opacity-50">Create simulated scenario</button>
   </details>
   {detail&&<div className="border border-slate-700 rounded p-3 text-xs space-y-2"><p className="font-semibold">{selected}: {detail.status}</p><p>Remaining simulated units: {detail.paperRemainingQuantity} · pending review units: {detail.openExitRequestQuantity}</p><p>Stressed scenario loss: {detail.simulatedStressedLossINR===null?'Unavailable':'₹'+detail.simulatedStressedLossINR.toLocaleString('en-IN')}</p>{detail.reasons.map(reason=><p key={reason} className="text-amber-300">{reason}</p>)}

@@ -194,7 +194,7 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
   for(const q of input.quotes){
     const bid=q.bestBidPremiumPoints;
     const at=Date.parse(q.receivedAt);
-    const usable=bid!==null&&q.displayedBestBidDepthLots>=
+    const usable=istDay(Date.parse(q.observedAt))<=p.assumedExchangeExpiryDateIST&&bid!==null&&q.displayedBestBidDepthLots>=
       Math.max(k.minimumBidDepthLotsForIndicativeMark,p.lots)&&
       at-Date.parse(q.observedAt)<=k.maximumQuoteAgeSeconds*1000;
     if(!usable){ pending=null;continue; }
@@ -209,16 +209,23 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
       }
       if(!pending){pending={at,bid:bid!,day:quoteDay};continue;}
       if(at-pending.at>=k.minimumConfirmGapSeconds*1000){
-        armed=true;confirmed+=2;peak=bid!;pending=null;
+        armed=true;confirmed+=2;peak=Math.min(pending.bid,bid!);pending=null;
         trail=Math.max(p.assumedEntryAskPremiumPoints,
           peak-k.givebackAlertPremiumPoints);
-        // Do not promote the first unconfirmed spike to a peak.
+        // Neither isolated high can become the confirmed peak.
       }
     }else{
-      confirmed++;
-      if(bid!>peak!){
-        peak=bid!;
-        trail=Math.max(trail!,peak-k.givebackAlertPremiumPoints);
+      // Every new high-water mark must also survive two distinct observations.
+      // Never move a paper trail upward from a single thin or transient spike.
+      if(bid!<=peak!){pending=null;}
+      else if(!pending){pending={at,bid:bid!,day:quoteDay};}
+      else if(at-pending.at>=k.minimumConfirmGapSeconds*1000){
+        const confirmedHigh=Math.min(pending.bid,bid!);
+        if(confirmedHigh>peak!){
+          confirmed+=2;peak=confirmedHigh;
+          trail=Math.max(trail!,peak-k.givebackAlertPremiumPoints);
+        }
+        pending=null;
       }
     }
     if(armed&&trail!==null&&bid!<=trail&&
@@ -233,7 +240,7 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
   const validCurrent=quoteFresh&&sufficientDepth;
   if(!quoteFresh)alerts.add('STALE_OR_MISSING_QUOTE_REVIEW');
   else if(!sufficientDepth)alerts.add('BID_DEPTH_UNAVAILABLE_REVIEW');
-  if(!armed&&pending)alerts.add('UNCONFIRMED_PREMIUM_SPIKE_IGNORED');
+  if(pending)alerts.add('UNCONFIRMED_PREMIUM_SPIKE_IGNORED');
   let mark:null|number=null,pnl:null|number=null;
   if(validCurrent&&days>=0){
     const bid=last!.bestBidPremiumPoints!;

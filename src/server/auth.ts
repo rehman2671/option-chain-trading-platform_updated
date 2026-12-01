@@ -1,4 +1,5 @@
-import {createPositionalPaperScenario,appendPositionalPaperScenario,appendPositionalPaperBatch,simulatePendingPositionalExit,readPositionalPaperScenario,listPositionalPaperScenarios} from './engine/ema15m/durablePositionalPaperScenario.js';
+import {createAdaptivePaperSignalEntry,readAdaptivePaperSignalEntry} from './engine/ema15m/adaptivePaperSignalEntry.js';
+import {createPositionalPaperScenario,appendPositionalPaperScenario,appendPositionalPaperBatch,simulatePendingPositionalExit,reviewStoredPositionalPremiumRisk,readPositionalPaperScenario,listPositionalPaperScenarios} from './engine/ema15m/durablePositionalPaperScenario.js';
 import { Request, Response, NextFunction, Router } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
@@ -707,7 +708,7 @@ authRouter.post('/broker-preparation/recovery/:intentId/capital-review',recovery
 // Explicit owner-operated hypothetical research journal. No provider imports,
 // real account identity, automated execution, or broker writes.
 const paperScenarioLimiter=rateLimit({windowMs:60000,max:30,standardHeaders:true,legacyHeaders:false});
-function positionalPaperRoute(req:Request,res:Response,action:'list'|'create'|'append'|'batch'|'simulate'|'read'){
+function positionalPaperRoute(req:Request,res:Response,action:'list'|'create'|'append'|'batch'|'simulate'|'premium'|'read'){
  res.setHeader('Cache-Control','no-store');
  const session=getVerifiedSessionPrincipal(req);
  if(!session)return res.status(401).json({error:'Authentication required.'});
@@ -722,6 +723,7 @@ function positionalPaperRoute(req:Request,res:Response,action:'list'|'create'|'a
    action==='append'?appendPositionalPaperScenario(db,principal,id as string,req.body):
    action==='batch'?appendPositionalPaperBatch(db,principal,id as string,req.body):
    action==='simulate'?simulatePendingPositionalExit(db,principal,id as string,req.body):
+   action==='premium'?reviewStoredPositionalPremiumRisk(db,principal,id as string,req.body):
    readPositionalPaperScenario(db,principal,id as string,req.query.asOf as string|undefined);
   return res.status(result.status==='OK'?(action==='create'?201:200):result.status==='DENIED'?403:result.status==='INVALID'?400:result.status==='CONFLICT'?409:503).json(result);
  }catch{return res.status(503).json({error:'Offline scenario storage unavailable',orderAuthorized:false,liveExecutionAuthorized:false});}
@@ -733,3 +735,20 @@ authRouter.post('/positional-paper/:scenarioId/events',paperScenarioLimiter,(req
 
 authRouter.post('/positional-paper/:scenarioId/event-batch',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'batch'));
 authRouter.post('/positional-paper/:scenarioId/simulate-exit',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'simulate'));
+
+function adaptivePaperSignalRoute(req:Request,res:Response,create:boolean){
+ res.setHeader('Cache-Control','no-store');
+ const session=getVerifiedSessionPrincipal(req);
+ if(!session)return res.status(401).json({error:'Authentication required.'});
+ const id=req.params.scenarioId;
+ if(typeof id!=='string'||!/^[A-Za-z0-9:_-]{1,128}$/.test(id))return res.status(400).json({error:'Invalid scenario identity'});
+ try{
+  const db=dbEngine.getRawDatabase(),p={userId:session.user.id,sessionVersion:session.sessionVersion};
+  const result=create?createAdaptivePaperSignalEntry(db,p,id,req.body):readAdaptivePaperSignalEntry(db,p,id);
+  return res.status(result.status==='OK'?(create?201:200):result.status==='NO_TRADE'?422:result.status==='INVALID'?400:result.status==='DENIED'?403:result.status==='CONFLICT'?409:503).json(result);
+ }catch{return res.status(503).json({error:'Simulated replay unavailable',orderAuthorized:false,liveExecutionAuthorized:false});}
+}
+authRouter.post('/positional-paper/:scenarioId/from-signal',paperScenarioLimiter,(req,res)=>adaptivePaperSignalRoute(req,res,true));
+authRouter.get('/positional-paper/:scenarioId/signal-evidence',paperScenarioLimiter,(req,res)=>adaptivePaperSignalRoute(req,res,false));
+
+authRouter.post('/positional-paper/:scenarioId/premium-review',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'premium'));
