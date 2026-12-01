@@ -1,7 +1,7 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {apiFetch} from '../lib/api.js';
 type Item={scenarioId:string;revision?:number;horizon?:string;optionType?:string;status:string};
-type Report={revision:number;tailHash:string;simulatedScope:string;cashFlow:{gross:number;proceeds:number;remainingCost:number}|null;status:string;paperRemainingQuantity:number;openExitRequestQuantity:number;simulatedStressedLossINR:number|null;reasons:string[]};
+type Report={horizon:string;optionType:string;revision:number;tailHash:string;simulatedScope:string;cashFlow:{gross:number;proceeds:number;remainingCost:number}|null;status:string;paperRemainingQuantity:number;openExitRequestQuantity:number;simulatedStressedLossINR:number|null;reasons:string[]};
 const object=(x:unknown):x is Record<string,any>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const safe=(x:unknown)=>object(x)&&x.mode==='OFFLINE_PAPER_ONLY'&&x.orderAuthorized===false&&x.liveExecutionAuthorized===false&&x.brokerAuthenticated===false&&x.status==='OK';
 const identifier=(x:unknown):x is string=>typeof x==='string'&&/^[A-Za-z0-9:_-]{1,128}$/.test(x);
@@ -18,7 +18,7 @@ export function parsePositionalPaperList(raw:unknown):Item[]|null{
  return items;
 }
 export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
- if(!safe(raw)||!object(raw)||raw.scenarioId!==id||!object(raw.report)||!qty(raw.revision)||raw.revision<1||raw.revision>256||typeof raw.tailHash!=='string'||!/^[a-f0-9]{64}$/.test(raw.tailHash)||typeof raw.simulatedScope!=='string'||!/^SIMULATED_[a-f0-9]{64}$/.test(raw.simulatedScope))return null;
+ if(!safe(raw)||!object(raw)||raw.scenarioId!==id||!['1W','2W','4W','8W'].includes(raw.horizon)||!['CE','PE'].includes(raw.optionType)||!object(raw.report)||!qty(raw.revision)||raw.revision<1||raw.revision>256||typeof raw.tailHash!=='string'||!/^[a-f0-9]{64}$/.test(raw.tailHash)||typeof raw.simulatedScope!=='string'||!/^SIMULATED_[a-f0-9]{64}$/.test(raw.simulatedScope))return null;
  const cash=raw.simulatedCashFlow;
  if(cash!=null&&(!object(cash)||!Number.isSafeInteger(cash.simulatedGrossClosedPnlPaise)||!qty(cash.simulatedExitProceedsPaise)||!qty(cash.remainingPremiumCostPaise)||cash.actualRealizedPnlPaise!==null||cash.feesVerified!==false||cash.brokerFillVerified!==false))return null;
  const r=raw.report;
@@ -27,7 +27,7 @@ export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
   !qty(r.paperRemainingQuantity)||!qty(r.openExitRequestQuantity)||
   !(r.simulatedStressedLossINR===null||typeof r.simulatedStressedLossINR==='number'&&Number.isFinite(r.simulatedStressedLossINR)&&r.simulatedStressedLossINR>=0)||
   !Array.isArray(r.reasons)||r.reasons.length>30||r.reasons.some((v:unknown)=>!identifier(v)))return null;
- return {revision:raw.revision,tailHash:raw.tailHash,simulatedScope:raw.simulatedScope,cashFlow:cash?{gross:cash.simulatedGrossClosedPnlPaise,proceeds:cash.simulatedExitProceedsPaise,remainingCost:cash.remainingPremiumCostPaise}:null,status:r.status,paperRemainingQuantity:r.paperRemainingQuantity,openExitRequestQuantity:r.openExitRequestQuantity,simulatedStressedLossINR:r.simulatedStressedLossINR,reasons:r.reasons};
+ return {horizon:raw.horizon,optionType:raw.optionType,revision:raw.revision,tailHash:raw.tailHash,simulatedScope:raw.simulatedScope,cashFlow:cash?{gross:cash.simulatedGrossClosedPnlPaise,proceeds:cash.simulatedExitProceedsPaise,remainingCost:cash.remainingPremiumCostPaise}:null,status:r.status,paperRemainingQuantity:r.paperRemainingQuantity,openExitRequestQuantity:r.openExitRequestQuantity,simulatedStressedLossINR:r.simulatedStressedLossINR,reasons:r.reasons};
 }
 export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>{
  const [items,setItems]=useState<Item[]|null>(null),[detail,setDetail]=useState<Report|null>(null),[error,setError]=useState(''),[selected,setSelected]=useState('');
@@ -79,13 +79,13 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
    if(!parsed)throw Error('Unconfirmed');
    if(!controller.signal.aborted){
     setSelected(id);setDetail(parsed);setNotice('Simulated journal updated. No broker order or actual fill.');
-    setItems(old=>old?.map(x=>x.scenarioId===id?{...x,revision:parsed.revision}:x)??null);
+    setItems(old=>{const item={scenarioId:id,revision:parsed.revision,horizon:parsed.horizon,optionType:parsed.optionType,status:'STORED_SIMULATION'};return [...(old??[]).filter(x=>x.scenarioId!==id),item].sort((a,b)=>a.scenarioId.localeCompare(b.scenarioId));});
     setCreateJson('');setEventJson('');setFillAt('');setFillId('');
    }
   }catch{if(!controller.signal.aborted){setDetail(null);setError('Update rejected or outcome unconfirmed. Refresh before retrying; never assume a fill.');}}
   finally{if(mutation.current===controller){mutation.current=null;setBusy(false);}}
  };
- useEffect(()=>{void request();return ()=>{pending.current?.abort();mutation.current?.abort();mutation.current=null;};},[ownerId]);
+ useEffect(()=>{setBusy(false);setNotice('');setNewId('');setCreateJson('');void request();return ()=>{pending.current?.abort();mutation.current?.abort();mutation.current=null;};},[ownerId]);
  return <section className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
   <div className="flex items-center justify-between"><h2 className="font-semibold text-slate-100">Positional NRML paper scenarios</h2><button type="button" disabled={busy} onClick={()=>void request()} className="border rounded px-3 py-1 text-xs">Refresh</button></div>
   <p className="text-xs text-amber-300">Owner-operated hypothetical 1/2/4/8-week research only. Not broker positions, verified exchange calendar, actual fills, or live stops. Existing MIS trading is separate.</p>
