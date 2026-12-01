@@ -1,4 +1,4 @@
-import {createPositionalPaperScenario,appendPositionalPaperScenario,readPositionalPaperScenario,listPositionalPaperScenarios} from './engine/ema15m/durablePositionalPaperScenario.js';
+import {createPositionalPaperScenario,appendPositionalPaperScenario,appendPositionalPaperBatch,simulatePendingPositionalExit,readPositionalPaperScenario,listPositionalPaperScenarios} from './engine/ema15m/durablePositionalPaperScenario.js';
 import { Request, Response, NextFunction, Router } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
@@ -707,7 +707,7 @@ authRouter.post('/broker-preparation/recovery/:intentId/capital-review',recovery
 // Explicit owner-operated hypothetical research journal. No provider imports,
 // real account identity, automated execution, or broker writes.
 const paperScenarioLimiter=rateLimit({windowMs:60000,max:30,standardHeaders:true,legacyHeaders:false});
-function positionalPaperRoute(req:Request,res:Response,action:'list'|'create'|'append'|'read'){
+function positionalPaperRoute(req:Request,res:Response,action:'list'|'create'|'append'|'batch'|'simulate'|'read'){
  res.setHeader('Cache-Control','no-store');
  const session=getVerifiedSessionPrincipal(req);
  if(!session)return res.status(401).json({error:'Authentication required.'});
@@ -720,6 +720,8 @@ function positionalPaperRoute(req:Request,res:Response,action:'list'|'create'|'a
   const result=action==='list'?listPositionalPaperScenarios(db,principal):
    action==='create'?createPositionalPaperScenario(db,principal,id as string,req.body):
    action==='append'?appendPositionalPaperScenario(db,principal,id as string,req.body):
+   action==='batch'?appendPositionalPaperBatch(db,principal,id as string,req.body):
+   action==='simulate'?simulatePendingPositionalExit(db,principal,id as string,req.body):
    readPositionalPaperScenario(db,principal,id as string,req.query.asOf as string|undefined);
   return res.status(result.status==='OK'?(action==='create'?201:200):result.status==='DENIED'?403:result.status==='INVALID'?400:result.status==='CONFLICT'?409:503).json(result);
  }catch{return res.status(503).json({error:'Offline scenario storage unavailable',orderAuthorized:false,liveExecutionAuthorized:false});}
@@ -728,3 +730,6 @@ authRouter.get('/positional-paper',paperScenarioLimiter,(req,res)=>positionalPap
 authRouter.get('/positional-paper/:scenarioId',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'read'));
 authRouter.post('/positional-paper/:scenarioId',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'create'));
 authRouter.post('/positional-paper/:scenarioId/events',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'append'));
+
+authRouter.post('/positional-paper/:scenarioId/event-batch',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'batch'));
+authRouter.post('/positional-paper/:scenarioId/simulate-exit',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'simulate'));
