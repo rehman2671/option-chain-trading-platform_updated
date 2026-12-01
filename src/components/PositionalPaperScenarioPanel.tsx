@@ -1,5 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {apiFetch} from '../lib/api.js';
+import {NativePaperObservationPanel} from './NativePaperObservationPanel.js';
 type Item={scenarioId:string;revision?:number;horizon?:string;optionType?:string;status:string};
 type Report={horizon:string;optionType:string;revision:number;tailHash:string;simulatedScope:string;cashFlow:{gross:number;proceeds:number;remainingCost:number}|null;status:string;paperRemainingQuantity:number;openExitRequestQuantity:number;simulatedStressedLossINR:number|null;reasons:string[]};
 const object=(x:unknown):x is Record<string,any>=>!!x&&typeof x==='object'&&!Array.isArray(x);
@@ -104,6 +105,7 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
    <button type="button" disabled={busy||!newId||!createJson} onClick={()=>void mutate('create')} className="border rounded p-2 disabled:opacity-50">Create simulated scenario</button>
   </details>
   {detail&&<div className="border border-slate-700 rounded p-3 text-xs space-y-2"><p className="font-semibold">{selected}: {detail.status}</p><p>Remaining simulated units: {detail.paperRemainingQuantity} · pending review units: {detail.openExitRequestQuantity}</p><p>Stressed scenario loss: {detail.simulatedStressedLossINR===null?'Unavailable':'₹'+detail.simulatedStressedLossINR.toLocaleString('en-IN')}</p>{detail.reasons.map(reason=><p key={reason} className="text-amber-300">{reason}</p>)}
+   <NativePaperObservationPanel key={ownerId+':'+selected} scenarioId={selected} ownerId={ownerId} captureAllowed={!busy&&detail.paperRemainingQuantity>0}/>
    <p>Revision {detail.revision} · simulated scope <span className="break-all">{detail.simulatedScope}</span></p>
    {detail.cashFlow&&<p>Simulated gross closed P&amp;L: ₹{(detail.cashFlow.gross/100).toLocaleString('en-IN')} · remaining premium cost ₹{(detail.cashFlow.remainingCost/100).toLocaleString('en-IN')} (fees excluded)</p>}
    <details className="space-y-2"><summary>Append explicit simulated events (up to 16)</summary><p>JSON array of eventId/event objects. All accepted or all rolled back.</p><textarea aria-label="Paper events JSON" disabled={busy} rows={4} maxLength={131072} value={eventJson} onChange={e=>setEventJson(e.target.value)} className="w-full bg-slate-950 border rounded p-2 font-mono"/><button type="button" disabled={busy||!eventJson} onClick={()=>void mutate('batch')} className="border rounded p-2 disabled:opacity-50">Append simulated event batch</button></details>

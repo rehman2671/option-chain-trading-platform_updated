@@ -1,0 +1,86 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import Database from 'better-sqlite3';
+import {initDurablePositionalPaperScenario,createPositionalPaperScenario,readPositionalPaperScenario,appendPositionalPaperScenario} from '../engine/ema15m/durablePositionalPaperScenario.js';
+import {initNativePaperObservationArchive,captureNativePaperObservation,readNativePaperObservations,parseNativePaperObservation,type NativePaperQuoteProvider} from '../engine/ema15m/nativePaperObservationArchive.js';
+const now=Date.parse('2026-11-25T04:30:00Z'),key='NSE_FO|123',principal={userId:'owner-a',sessionVersion:2},other={userId:'owner-b',sessionVersion:2};
+const stamp=(offset=0)=>new Date(now+offset).toISOString();
+const raw=()=>({instrumentKey:key,source:'UPSTOX_FULL_MARKET_QUOTE_V3_LTP',bookSource:'UPSTOX_FULL_MARKET_QUOTE_V3_DEPTH_D5',
+ price:102,exchangeTimestamp:stamp(-3000),snapshotTimestamp:stamp(-1000),bestBidPrice:101,bestAskPrice:103,bestBidQuantity:130,bestAskQuantity:130});
+async function fixture(fn:(db:Database.Database,p:NativePaperQuoteProvider,scenario:any)=>Promise<void>){
+ const db=new Database(':memory:'),old=process.env.BROKER_PREPARATION_OWNER_MAP;
+ try{
+  process.env.BROKER_PREPARATION_OWNER_MAP=JSON.stringify([{ownerId:'owner-a',accountId:'account-a'},{ownerId:'owner-b',accountId:'account-b'}]);
+  db.exec("CREATE TABLE users(id TEXT PRIMARY KEY,is_active INTEGER,session_version INTEGER);INSERT INTO users VALUES('owner-a',1,2),('owner-b',1,2)");
+  initDurablePositionalPaperScenario(db);initNativePaperObservationArchive(db);
+  const scenario=createPositionalPaperScenario(db,principal,'scenario-a',{horizon:'1W',optionType:'CE',maxPaidDebitPaise:1400000,
+   policy:{maxSnapshotAgeMinutes:10,maxQuoteAgeMinutes:10,minDeclaredSessionsBeforeExpiry:2,maximumStressedLossINR:10000,overnightGapStressPercent:25,maxSimulatedFillDelaySeconds:60},
+   sessions:['2026-11-25','2026-11-26','2026-12-02'].map(d=>({sessionDate:d,openAt:d+'T09:15:00+05:30',closeAt:d+'T15:30:00+05:30',sourceRecordId:'SIMULATED_'+d})),
+   opening:{at:stamp(-1800000),instrumentKey:key,expiry:'2026-12-02',lotSize:65,quantity:130,entryAsk:100,initialStop:80}},now);
+  assert.equal(scenario.status,'OK');
+  const p:NativePaperQuoteProvider={getLiveConnectionStatus:()=>({isConnected:true,userId:'account-a'}),getBrokerAuthEpoch:()=>2,getLiveOptionQuote:async k=>{assert.equal(k,key);return raw();}};
+  await fn(db,p,scenario);
+ }finally{db.close();if(old===undefined)delete process.env.BROKER_PREPARATION_OWNER_MAP;else process.env.BROKER_PREPARATION_OWNER_MAP=old;}
+}
+test('native depth and trade clocks validated independently; thin depth recorded as unavailable for full residual',()=>{
+ const q=parseNativePaperObservation(raw(),key,130,now);assert.ok(q);assert.equal(q.fullResidualBidDepth,true);
+ assert.equal(parseNativePaperObservation({...raw(),bestBidQuantity:65},key,130,now)?.fullResidualBidDepth,false);
+ for(const r of [{...raw(),bookSource:'PRACTICE'},{...raw(),instrumentKey:'NSE_FO|999'},
+ {...raw(),snapshotTimestamp:stamp(-10001)},{...raw(),snapshotTimestamp:stamp(1)},
+ {...raw(),exchangeTimestamp:stamp(-500)},{...raw(),exchangeTimestamp:stamp(-30001)},
+ {...raw(),bestBidPrice:104},{...raw(),bestAskQuantity:0},{...raw(),bestBidQuantity:'130'}])
+  assert.equal(parseNativePaperObservation(r,key,130,now),null);
+});
+test('capture exact stored key and archive separately; duplicate snapshot cannot mutate journal',()=>fixture(async(db,p,scenario)=>{
+ const v=await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now);
+ assert.equal(v.status,'OK');if(v.status!=='OK')throw Error('capture failed');
+ assert.equal(v.journalMutated,false);assert.equal(v.orderAuthorized,false);assert.equal(v.brokerFillVerified,false);
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now)).status,'CONFLICT');
+ const r=readNativePaperObservations(db,principal,'scenario-a',now);assert.equal(r.status,'OK');
+ if(r.status!=='OK')throw Error('read failed');
+ assert.equal(r.observations.length,1);assert.equal(r.historicalOnly,true);
+ assert.equal(JSON.stringify(r).includes('account-a'),false);
+ const s=readPositionalPaperScenario(db,principal,'scenario-a',undefined,now);
+ assert.equal(s.status,'OK');if(s.status!=='OK')throw Error('journal unavailable');
+ assert.equal(s.revision,scenario.revision);assert.equal(s.tailHash,scenario.tailHash);
+ assert.equal(readNativePaperObservations(db,other,'scenario-a',now).status,'DENIED');
+}));
+test('unmapped owner, revoked session and missing scenario cannot trigger provider read',()=>fixture(async(db,p)=>{
+ let calls=0;p.getLiveOptionQuote=async()=>{calls++;return raw();};
+ for(const who of [other,{...principal,sessionVersion:1}])assert.equal((await captureNativePaperObservation(db,who,p,'scenario-a',()=>now)).status,'DENIED');
+ assert.equal((await captureNativePaperObservation(db,principal,p,'missing',()=>now)).status,'DENIED');assert.equal(calls,0);
+}));
+test('generation change or scenario revision change during native read prevents persistence',()=>fixture(async(db,p,s)=>{
+ let epoch=2;p.getBrokerAuthEpoch=()=>epoch;
+ p.getLiveOptionQuote=async()=>{epoch++;return raw();};
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now)).status,'CONFLICT');
+ epoch=2;p.getLiveOptionQuote=async()=>{
+  assert.equal(appendPositionalPaperScenario(db,principal,'scenario-a',{expectedRevision:s.revision,expectedTailHash:s.tailHash,eventId:'recovery',event:{kind:'RECOVERY_STARTED',at:stamp(-100)}},now).status,'OK');
+  return raw();
+ };
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now)).status,'CONFLICT');
+ assert.equal((db.prepare('SELECT COUNT(*) AS n FROM native_paper_observation_v1').get() as any).n,0);
+}));
+test('single-flight capture, bounded time and historical revision integrity',()=>fixture(async(db,p)=>{
+ let resolve:(x:unknown)=>void=()=>{};
+ p.getLiveOptionQuote=()=>new Promise(r=>{resolve=r;});
+ const first=captureNativePaperObservation(db,principal,p,'scenario-a',()=>now);
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now)).status,'BUSY');
+ resolve(raw());assert.equal((await first).status,'OK');
+ db.prepare("UPDATE native_paper_observation_v1 SET tail_hash='bad'").run();
+ assert.equal(readNativePaperObservations(db,principal,'scenario-a',now).status,'UNAVAILABLE');
+ p.getLiveOptionQuote=async()=>raw();let calls=0;
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now+16000*calls++)).status,'UNAVAILABLE');
+}));
+
+test('browser accepts stored native history only when every authority flag and chronology remain negative',()=>fixture(async(db,p)=>{
+ const {parseNativePaperObservationHistory}=await import('../../components/NativePaperObservationPanel.js');
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now)).status,'OK');
+ const r=readNativePaperObservations(db,principal,'scenario-a',now);
+ assert.equal(r.status,'OK');if(r.status!=='OK')throw Error('unavailable');
+ assert.equal(parseNativePaperObservationHistory(r,'scenario-a')?.length,1);
+ assert.equal(parseNativePaperObservationHistory({...r,brokerFillVerified:true},'scenario-a'),null);
+ assert.equal(parseNativePaperObservationHistory({...r,journalMutated:true},'scenario-a'),null);
+ assert.equal(parseNativePaperObservationHistory(r,'other'),null);
+ assert.equal(parseNativePaperObservationHistory({...r,observations:[...r.observations,...r.observations]},'scenario-a'),null);
+}));

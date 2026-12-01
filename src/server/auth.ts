@@ -1,3 +1,4 @@
+import {captureNativePaperObservation,readNativePaperObservations,type NativePaperQuoteProvider} from './engine/ema15m/nativePaperObservationArchive.js';
 import {createAdaptivePaperSignalEntry,readAdaptivePaperSignalEntry} from './engine/ema15m/adaptivePaperSignalEntry.js';
 import {createPositionalPaperScenario,appendPositionalPaperScenario,appendPositionalPaperBatch,simulatePendingPositionalExit,reviewStoredPositionalPremiumRisk,readPositionalPaperScenario,listPositionalPaperScenarios} from './engine/ema15m/durablePositionalPaperScenario.js';
 import { Request, Response, NextFunction, Router } from 'express';
@@ -752,3 +753,34 @@ authRouter.post('/positional-paper/:scenarioId/from-signal',paperScenarioLimiter
 authRouter.get('/positional-paper/:scenarioId/signal-evidence',paperScenarioLimiter,(req,res)=>adaptivePaperSignalRoute(req,res,false));
 
 authRouter.post('/positional-paper/:scenarioId/premium-review',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'premium'));
+
+authRouter.get('/positional-paper/:scenarioId/native-observations',paperScenarioLimiter,(req,res)=>{
+ res.setHeader('Cache-Control','no-store');
+ const s=getVerifiedSessionPrincipal(req);
+ if(!s)return res.status(401).json({error:'Authentication required.'});
+ const id=req.params.scenarioId;
+ if(typeof id!=='string'||!/^[A-Za-z0-9:_-]{1,128}$/.test(id))return res.status(400).json({error:'Invalid scenario identity'});
+ try{
+  const r=readNativePaperObservations(dbEngine.getRawDatabase(),{userId:s.user.id,sessionVersion:s.sessionVersion},id);
+  return res.status(r.status==='OK'?200:r.status==='DENIED'?403:r.status==='INVALID'?400:503).json(r);
+ }catch{return res.status(503).json({error:'Observation history unavailable'});}
+});
+authRouter.post('/positional-paper/:scenarioId/native-observations',recoveryLimiter,async(req,res)=>{
+ res.setHeader('Cache-Control','no-store');
+ const original=getVerifiedSessionPrincipal(req);
+ if(!original)return res.status(401).json({error:'Authentication required.'});
+ const id=req.params.scenarioId;
+ if(typeof id!=='string'||!/^[A-Za-z0-9:_-]{1,128}$/.test(id)||req.body!=null&&(!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).length))
+  return res.status(400).json({error:'Only scenario identity is accepted'});
+ try{
+  const {activeProvider}=await import('./engine/providers/index.js');
+  const s=getVerifiedSessionPrincipal(req);
+  if(!s||s.user.id!==original.user.id||s.sessionVersion!==original.sessionVersion)return res.status(401).json({error:'Authentication required.'});
+  const provider=activeProvider as unknown as NativePaperQuoteProvider;
+  if(!['getLiveConnectionStatus','getBrokerAuthEpoch','getLiveOptionQuote'].every(k=>typeof (provider as unknown as Record<string,unknown>)[k]==='function'))return res.status(503).json({error:'Native quote capture unavailable'});
+  const r=await captureNativePaperObservation(dbEngine.getRawDatabase(),{userId:s.user.id,sessionVersion:s.sessionVersion},provider,id);
+  const after=getVerifiedSessionPrincipal(req);
+  if(!after||after.user.id!==original.user.id||after.sessionVersion!==original.sessionVersion)return res.status(401).json({error:'Authentication required.'});
+  return res.status(r.status==='OK'?201:r.status==='DENIED'?403:r.status==='INVALID'?400:r.status==='CONFLICT'||r.status==='BUSY'?409:503).json(r);
+ }catch{return res.status(503).json({error:'Native quote capture unavailable'});}
+});
