@@ -71,6 +71,7 @@ export function reviewNativePaperRisk(db:Database.Database,p:VerifiedPrincipal,s
   // A historical bid cannot support a current exit preview. Require fresh
   // exchange snapshot, full residual depth, same declared session and
   // same journal revision. This is only a hypothetical liquidation scenario.
+  const markCurrent=!!q&&!!currentSession&&day(at)<=opening.expiry&&day(ts(q.snapshotAt))===day(at)&&at-ts(q.snapshotAt)<=10000&&at-ts(q.receivedAt)<=10000&&at-ts(q.lastTradeAt)<=30000&&selected[0].revision===s.revision;
   let preview=null;
   if(q&&currentSession&&day(at)<=opening.expiry&&day(ts(q.snapshotAt))===day(at)&&at-ts(q.snapshotAt)<=10000&&
     at-ts(q.receivedAt)<=10000&&at-ts(q.lastTradeAt)<=30000&&q.bidQty>=remaining&&selected[0].revision===s.revision&&
@@ -84,6 +85,6 @@ export function reviewNativePaperRisk(db:Database.Database,p:VerifiedPrincipal,s
   return {...authority,status:'OK' as const,scenarioId,revision:s.revision,tailHash:s.tailHash,asOf:new Date(at).toISOString(),
    source:'ARCHIVED_ADAPTER_REPORTED_D5_ONLY' as const,observationCount:selected.length,excludedObservationCount:archive.observations.length-selected.length,
    latestSnapshotAt:q?.snapshotAt??null,lifecycleStatus:s.report.status,assumedEntryFeesExcluded:true,
-   risk:review,exitPreview:preview,exitPreviewStatus:preview?'HYPOTHETICAL_FULL_DEPTH_BID_ONLY':'UNAVAILABLE'};
+   risk:{...review,latestIndicativeBidMarkINR:markCurrent?review.latestIndicativeBidMarkINR:null,latestIndicativePnLAfterFeesINR:markCurrent?review.latestIndicativePnLAfterFeesINR:null},currentMarkAvailable:markCurrent&&review.latestIndicativeBidMarkINR!==null,exitPreview:preview,exitPreviewStatus:preview?'HYPOTHETICAL_FULL_DEPTH_BID_ONLY':'UNAVAILABLE'};
  })();}catch{return fail('UNAVAILABLE','NATIVE_RISK_REVIEW_UNAVAILABLE');}
 }
