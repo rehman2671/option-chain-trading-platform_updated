@@ -110,6 +110,23 @@ function check(s:Scenario,owner:string,scenarioId:string,now:number){
  if(report.status==='INVALID_JOURNAL'||report.journalTailHash!==last.hash)return null;
  return {report,debit,tail:last.hash,revision:s.journal.entries.length};
 }
+/** Arithmetic over the validated hypothetical event chain only. Conservative
+ * integer paise rounding, no assumed statutory cost or actual realized P&L. */
+function simulatedCashFlow(s:Scenario){
+ const opening=s.journal.entries[0].event;
+ if(opening.kind!=='OPEN_PAPER_NRML')return null;
+ const entryPaise=BigInt(Math.ceil(opening.entryAsk*100));
+ let exited=0,proceeds=0n;
+ for(const row of s.journal.entries){
+  const e=row.event;if(e.kind!=='SIMULATED_EXIT_FILL')continue;
+  exited+=e.quantity;proceeds+=BigInt(Math.floor(e.bid*100))*BigInt(e.quantity);
+ }
+ const debit=entryPaise*BigInt(opening.quantity),gross=proceeds-entryPaise*BigInt(exited);
+ if([debit,proceeds,gross].some(x=>x>BigInt(Number.MAX_SAFE_INTEGER)||x< -BigInt(Number.MAX_SAFE_INTEGER)))return null;
+ return {assumedOpeningDebitPaise:Number(debit),simulatedExitProceedsPaise:Number(proceeds),simulatedGrossClosedPnlPaise:Number(gross),
+  simulatedExitedQuantity:exited,remainingPremiumCostPaise:Number(entryPaise*BigInt(opening.quantity-exited)),
+  actualRealizedPnlPaise:null,feesVerified:false,brokerFillVerified:false};
+}
 function view(s:Scenario,owner:string,scenarioId:string,now:number,asOf?:string){
  const v=check(s,owner,scenarioId,now);
  if(!v)return fail('UNAVAILABLE','STORED_SCENARIO_INVALID');
@@ -117,7 +134,7 @@ function view(s:Scenario,owner:string,scenarioId:string,now:number,asOf?:string)
  if(!Number.isFinite(iso(evalAt))||iso(evalAt)>now||iso(evalAt)<iso(s.journal.entries.at(-1)!.event.at))return fail('INVALID','EVALUATION_CLOCK_INVALID');
  return {...AUTH,status:'OK' as const,scenarioId,revision:v.revision,tailHash:v.tail,horizon:s.horizon,optionType:s.optionType,
   simulatedScope:scope(owner,scenarioId),assumedPaidDebitPaise:v.debit,maxPaidDebitPaise:s.maxPaidDebitPaise,
-  feesVerified:false,calendarAuthenticated:false,policy:s.policy,declaredSessions:s.sessions,report:replayAdaptivePositionalPaperJournal(s.journal,evalAt,s.policy,s.sessions),journal:s.journal};
+  feesVerified:false,calendarAuthenticated:false,simulatedCashFlow:simulatedCashFlow(s),policy:s.policy,declaredSessions:s.sessions,report:replayAdaptivePositionalPaperJournal(s.journal,evalAt,s.policy,s.sessions),journal:s.journal};
 }
 function decode(r:Row,owner:string,scenarioId:string,now:number):Scenario|null{
  if(!r||typeof r.payload_json!=='string'||r.payload_json.length>262144)return null;
@@ -193,4 +210,54 @@ export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrin
   });
   return {...AUTH,status:'OK' as const,items};
  })();}catch{return fail('UNAVAILABLE','SCENARIO_LIST_UNAVAILABLE');}
+}
+
+
+/** Apply a small explicit batch atomically. Every event is checked using the
+ * existing replay and revision fences; one rejected event rolls back all. */
+export function appendPositionalPaperBatch(db:Database.Database,p:VerifiedPrincipal,scenarioId:string,input:unknown,now=Date.now()){
+ if(!id(scenarioId)||!Number.isSafeInteger(now)||now<=0||!exact(input,['expectedRevision','expectedTailHash','events'])||
+  !units(input.expectedRevision)||typeof input.expectedTailHash!=='string'||!/^[a-f0-9]{64}$/.test(input.expectedTailHash)||
+  !Array.isArray(input.events)||input.events.length<1||input.events.length>16||
+  input.events.some(e=>!exact(e,['eventId','event'])||!id(e.eventId)||!validEvent(e.event)||e.event.kind==='OPEN_PAPER_NRML')||
+  new Set(input.events.map(e=>e.eventId)).size!==input.events.length)return fail('INVALID','INVALID_EVENT_BATCH');
+ let failure:ReturnType<typeof fail>|null=null;
+ try{return db.transaction(()=>{
+  if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
+  let revision=input.expectedRevision,tail=input.expectedTailHash;
+  let last:ReturnType<typeof appendPositionalPaperScenario>|null=null;
+  for(const e of input.events){
+   last=appendPositionalPaperScenario(db,p,scenarioId,{expectedRevision:revision,expectedTailHash:tail,eventId:e.eventId,event:e.event},now);
+   if(last.status!=='OK'){failure=fail(last.status,last.reason);throw Error('ROLLBACK_EVENT_BATCH');}
+   revision=last.revision;tail=last.tailHash;
+  }
+  if(!last||last.status!=='OK')throw Error('EMPTY_EVENT_BATCH');
+  return {...last,appliedEvents:input.events.length};
+ }).immediate();}catch{return failure??fail('UNAVAILABLE','SCENARIO_BATCH_UNAVAILABLE');}
+}
+
+/** Explicit operator request to derive one simulated fill from the existing
+ * pending exit and stored quote, never accept caller-provided fill price or
+ * quantity. No provider, live dispatcher, or automatic order is involved. */
+export function simulatePendingPositionalExit(db:Database.Database,p:VerifiedPrincipal,scenarioId:string,input:unknown,now=Date.now()){
+ if(!id(scenarioId)||!Number.isSafeInteger(now)||now<=0||!exact(input,['expectedRevision','expectedTailHash','eventId','at'])||
+  !units(input.expectedRevision)||typeof input.expectedTailHash!=='string'||!/^[a-f0-9]{64}$/.test(input.expectedTailHash)||!id(input.eventId)||
+  !Number.isFinite(iso(input.at))||iso(input.at)>now)return fail('INVALID','INVALID_SIMULATED_EXIT_REQUEST');
+ try{return db.transaction(()=>{
+  if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
+  const row=find(db,p.userId,scenarioId);if(!row)return fail('DENIED','SCENARIO_UNAVAILABLE');
+  const s=decode(row,p.userId,scenarioId,now);if(!s)return fail('UNAVAILABLE','STORED_SCENARIO_INVALID');
+  if(row.revision!==input.expectedRevision||row.tail_hash!==input.expectedTailHash)return fail('CONFLICT','SCENARIO_REVISION_CHANGED');
+  const report=replayAdaptivePositionalPaperJournal(s.journal,input.at,s.policy,s.sessions);
+  if(!['PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'].includes(report.status))return fail('INVALID','SIMULATED_FILL_REQUIRES_RECONCILED_REVIEW');
+  const request=[...s.journal.entries].reverse().find(e=>e.event.kind==='OPERATOR_EXIT_REVIEW_REQUESTED')?.event;
+  const quote=[...s.journal.entries].reverse().find(e=>e.event.kind==='OPTION_L1_OBSERVED')?.event;
+  if(request?.kind!=='OPERATOR_EXIT_REVIEW_REQUESTED'||quote?.kind!=='OPTION_L1_OBSERVED')return fail('INVALID','PENDING_REVIEW_OR_QUOTE_MISSING');
+  const quantity=report.openExitRequestQuantity;
+  if(!units(quantity)||quantity>report.paperRemainingQuantity||quantity>quote.quote.bidQty)return fail('INVALID','SIMULATED_EXIT_DEPTH_UNAVAILABLE');
+  // Existing append revalidates first unconsumed post-request quote,
+  // latency, session, remaining quantity and the whole hash chain.
+  return appendPositionalPaperScenario(db,p,scenarioId,{expectedRevision:row.revision,expectedTailHash:row.tail_hash,eventId:input.eventId,
+   event:{kind:'SIMULATED_EXIT_FILL',at:input.at,requestId:request.requestId,quantity,quoteObservedAt:quote.quote.observedAt,bid:quote.quote.bid}},now);
+ }).immediate();}catch{return fail('UNAVAILABLE','SIMULATED_EXIT_UNAVAILABLE');}
 }
