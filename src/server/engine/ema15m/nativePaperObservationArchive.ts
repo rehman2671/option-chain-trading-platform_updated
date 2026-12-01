@@ -94,15 +94,17 @@ export function readNativePaperObservations(db:Database.Database,p:VerifiedPrinc
  try{return db.transaction(()=>{
   const scenario=readPositionalPaperScenario(db,p,scenarioId,undefined,now);
   if(scenario.status!=='OK')return deny('DENIED','SCENARIO_UNAVAILABLE');
-  const rows=db.prepare('SELECT snapshot_at,revision,observation_json FROM native_paper_observation_v1 WHERE owner_id=? AND scenario_id=? ORDER BY snapshot_at DESC LIMIT 100').all(p.userId,scenarioId) as {snapshot_at:string;revision:number;observation_json:string}[];
+  const rows=db.prepare('SELECT snapshot_at,revision,tail_hash,instrument_key,observation_json FROM native_paper_observation_v1 WHERE owner_id=? AND scenario_id=? ORDER BY snapshot_at DESC LIMIT 100').all(p.userId,scenarioId) as {snapshot_at:string;revision:number;tail_hash:string;instrument_key:string;observation_json:string}[];
+  const opening=scenario.journal.entries[0]?.event;
+  if(opening?.kind!=='OPEN_PAPER_NRML')return deny('UNAVAILABLE','STORED_SCENARIO_INVALID');
   const observations=[];
   for(const r of rows){
-   if(typeof r.observation_json!=='string'||r.observation_json.length>4096||!Number.isSafeInteger(r.revision)||r.revision<1||r.revision>scenario.revision)return deny('UNAVAILABLE','STORED_OBSERVATION_INVALID');
+   if(typeof r.observation_json!=='string'||r.observation_json.length>4096||!Number.isSafeInteger(r.revision)||r.revision<1||r.revision>scenario.revision||scenario.journal.entries[r.revision-1]?.hash!==r.tail_hash||r.instrument_key!==opening.instrumentKey)return deny('UNAVAILABLE','STORED_OBSERVATION_INVALID');
    const q=JSON.parse(r.observation_json) as NativePaperObservation;
-   if(!q||q.snapshotAt!==r.snapshot_at||q.source!=='UPSTOX_FULL_MARKET_QUOTE_V3_DEPTH_D5'||!key(q.instrumentKey)||
+   if(!q||q.snapshotAt!==r.snapshot_at||q.source!=='UPSTOX_FULL_MARKET_QUOTE_V3_DEPTH_D5'||q.instrumentKey!==r.instrument_key||
      !positive(q.lastPrice)||!positive(q.bid)||!positive(q.ask)||q.bid>q.ask||!qty(q.bidQty)||!qty(q.askQty)||
      !Number.isFinite(ts(q.snapshotAt))||!Number.isFinite(ts(q.lastTradeAt))||!Number.isFinite(ts(q.receivedAt))||
-     ts(q.lastTradeAt)>ts(q.snapshotAt)||ts(q.snapshotAt)>ts(q.receivedAt)||ts(q.receivedAt)>now||
+     ts(q.lastTradeAt)>ts(q.snapshotAt)||ts(q.snapshotAt)>ts(q.receivedAt)||ts(q.receivedAt)>now||ts(q.receivedAt)-ts(q.snapshotAt)>10000||ts(q.receivedAt)-ts(q.lastTradeAt)>30000||
      typeof q.fullResidualBidDepth!=='boolean')return deny('UNAVAILABLE','STORED_OBSERVATION_INVALID');
    observations.push({revision:r.revision,observation:{instrumentKey:q.instrumentKey,snapshotAt:q.snapshotAt,lastTradeAt:q.lastTradeAt,receivedAt:q.receivedAt,
     lastPrice:q.lastPrice,bid:q.bid,ask:q.ask,bidQty:q.bidQty,askQty:q.askQty,source:q.source,fullResidualBidDepth:q.fullResidualBidDepth}});
