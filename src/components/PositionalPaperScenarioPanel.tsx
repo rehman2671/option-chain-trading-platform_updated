@@ -27,7 +27,7 @@ export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
   !Array.isArray(r.reasons)||r.reasons.length>30||r.reasons.some((v:unknown)=>!identifier(v)))return null;
  return {status:r.status,paperRemainingQuantity:r.paperRemainingQuantity,openExitRequestQuantity:r.openExitRequestQuantity,simulatedStressedLossINR:r.simulatedStressedLossINR,reasons:r.reasons};
 }
-export function PositionalPaperScenarioPanel({ownerId}:{ownerId:string}){
+export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>{
  const [items,setItems]=useState<Item[]|null>(null),[detail,setDetail]=useState<Report|null>(null),[error,setError]=useState(''),[selected,setSelected]=useState('');
  const pending=useRef<AbortController|null>(null);
  const request=async(id?:string)=>{
