@@ -89,7 +89,7 @@ describe('Phase76 offline NRML paper-only holding and premium mark safeguards',(
     assert.equal(r.hypotheticalTrailAlertPremiumPoints,131);
   });
   it('confirmed high water ratchets upward only; price fall triggers review, not sell fill',()=>{
-    const f=setup();f.quotes=[quote(160,895),quote(160,896),quote(170,898),quote(120,900)];
+    const f=setup();f.quotes=[quote(160,895),quote(160,896),quote(170,898),quote(170,899),quote(120,900)];
     const r=review(f);safe(r);
     assert.equal(r.hypotheticalTrailAlertPremiumPoints,150);
     assert.equal(r.latestIndicativePnLAfterFeesINR,950);
@@ -200,4 +200,23 @@ it('recognizes overnight breach of a profitable trail above the original entry',
  assert.ok(r.alerts.includes('OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW'));
  assert.ok(r.alerts.includes('TRAIL_BREACH_REVIEW'));
  assert.equal(r.latestIndicativePnLAfterFeesINR,1950);
+});
+
+it('a second arming quote cannot alone promote an isolated higher spike',()=>{
+ const f=setup();f.quotes=[quote(150,899),quote(250,900)];
+ const r=review(f);safe(r);assert.equal(r.confirmedPeakPremiumGainPoints,50);
+ assert.equal(r.hypotheticalTrailAlertPremiumPoints,130);
+});
+it('a single higher premium spike after arming does not ratchet the alert trail',()=>{
+ const f=setup();f.quotes=[quote(160,895),quote(160,896),quote(250,898),quote(155,900)];
+ const r=review(f);safe(r);assert.equal(r.confirmedPeakPremiumGainPoints,60);
+ assert.equal(r.hypotheticalTrailAlertPremiumPoints,140);
+ assert.ok(!r.alerts.includes('TRAIL_BREACH_REVIEW'));
+});
+it('a repeated higher peak across different days does not ratchet until confirmed on the new day',()=>{
+ const f=setup();f.evaluationAt=stamp(601,'2026-11-21');
+ f.quotes=[quote(160,895),quote(160,896),quote(250,899),quote(250,600,'2026-11-21')];
+ assert.equal(review(f).hypotheticalTrailAlertPremiumPoints,140);
+ f.quotes.push(quote(240,601,'2026-11-21'));
+ assert.equal(review(f).hypotheticalTrailAlertPremiumPoints,220);
 });
