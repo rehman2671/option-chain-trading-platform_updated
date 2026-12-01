@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {initDurablePositionalPaperScenario,createPositionalPaperScenario,appendPositionalPaperScenario,appendPositionalPaperBatch,simulatePendingPositionalExit,readPositionalPaperScenario,listPositionalPaperScenarios} from '../engine/ema15m/durablePositionalPaperScenario.js';
+import {initDurablePositionalPaperScenario,createPositionalPaperScenario,appendPositionalPaperScenario,appendPositionalPaperBatch,simulatePendingPositionalExit,reviewStoredPositionalPremiumRisk,readPositionalPaperScenario,listPositionalPaperScenarios} from '../engine/ema15m/durablePositionalPaperScenario.js';
 const principal={userId:'owner-a',sessionVersion:2},other={userId:'owner-b',sessionVersion:2};
 const id='scenario-a',key='NSE_FO|123';
 const at=(min:number)=>new Date(Date.UTC(2026,10,25,4,min)).toISOString();
@@ -145,5 +145,29 @@ test('derived simulated exit uses stored causal bid and pending quantity; cash f
   assert.equal(x.simulatedCashFlow.actualRealizedPnlPaise,null);
   assert.equal(x.simulatedCashFlow.feesVerified,false);
   assert.equal(simulatePendingPositionalExit(db,principal,id,execute('duplicate',13),now).status,'CONFLICT');
+ }finally{db.close();}
+});
+
+test('stored premium review derives marks from owner journal and clears confirmation after simulated recovery',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));
+  r=ok(append(db,r,'broker',snapshot(r.simulatedScope,10)));
+  r=ok(append(db,r,'high1',quote(11,160)));
+  r=ok(append(db,r,'high2',quote(12,160)));
+  const reviewPolicy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,
+   minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+  const evaluate=(t:number)=>reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(t),policy:reviewPolicy},now);
+  let v=evaluate(12);assert.equal(v.status,'OK');if(v.status!=='OK')throw Error('review unavailable');
+  assert.equal(v.review.hypotheticalTrailAlertPremiumPoints,140);
+  assert.equal(v.review.maximumLongOptionCashAtRiskINR,13000);
+  assert.equal(v.review.realizedPnLINR,null);assert.equal(v.orderAuthorized,false);
+  assert.equal(v.feesExcluded,true);
+  r=ok(append(db,r,'restart',{kind:'RECOVERY_STARTED',at:at(13)}));
+  r=ok(append(db,r,'high3',quote(14,170)));
+  v=evaluate(14);assert.equal(v.status,'OK');if(v.status!=='OK')throw Error('review unavailable');
+  assert.equal(v.review.hypotheticalTrailAlertPremiumPoints,null);
+  assert.equal(reviewStoredPositionalPremiumRisk(db,other,id,{asOf:at(14),policy:reviewPolicy},now).status,'DENIED');
+  assert.equal(reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(14),policy:reviewPolicy,quotes:[]},now).status,'INVALID');
  }finally{db.close();}
 });
