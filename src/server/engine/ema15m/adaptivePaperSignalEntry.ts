@@ -35,7 +35,7 @@ function active(db:Database.Database,p:VerifiedPrincipal){
  * No timer, real account, order transport, network or strategy promotion. */
 export function deriveAdaptivePaperEntry(input:unknown,now=Date.now()){
  if(!Number.isSafeInteger(now)||now<=0||!exact(input,['source','instrument','horizon','decisionAt','candles','chainObservedAt','chainAvailableAt','brokerContracts','chainByExpiry','nextQuote','lots','maxPaidDebitPaise','initialStopPercent','policy','sessions'])||
-  input.source!=='SIMULATED_ADAPTIVE_REPLAY'||!Object.hasOwn(keys,input.instrument)||!positionalHorizonBuckets.some(b=>b.label===input.horizon)||
+  input.source!=='SIMULATED_ADAPTIVE_REPLAY'||typeof input.instrument!=='string'||!Object.hasOwn(keys,input.instrument)||!positionalHorizonBuckets.some(b=>b.label===input.horizon)||
   !units(input.lots)||input.lots>100||!units(input.maxPaidDebitPaise)||input.maxPaidDebitPaise>1e12||
   !positive(input.initialStopPercent)||input.initialStopPercent>=100||!Array.isArray(input.candles)||input.candles.length<100||input.candles.length>450||
   !Array.isArray(input.brokerContracts)||input.brokerContracts.length>2000||
@@ -107,4 +107,18 @@ export function createAdaptivePaperSignalEntry(db:Database.Database,p:VerifiedPr
   if(w.changes!==1||saved?.evidence_sha256!==digest||saved.summary_json!==json)throw Error('SIGNAL_ENTRY_WRITE_UNCONFIRMED');
   return {...created,source:base.source,marketEvidenceAuthenticated:false,signalEvidenceSha256:digest,signalSummary:summary};
  }).immediate();}catch{return reject('UNAVAILABLE','PAPER_SIGNAL_ENTRY_UNAVAILABLE');}
+}
+
+/** Owner-only persisted provenance summary. A digest is not a signature. */
+export function readAdaptivePaperSignalEntry(db:Database.Database,p:VerifiedPrincipal,scenarioId:string){
+ if(!ident(scenarioId))return reject('INVALID','INVALID_SCENARIO_ID');
+ try{return db.transaction(()=>{
+  if(!active(db,p))return reject('DENIED','SESSION_UNAVAILABLE');
+  const row=db.prepare('SELECT evidence_sha256,summary_json FROM positional_paper_signal_entry_v1 WHERE owner_id=? AND scenario_id=?').get(p.userId,scenarioId) as {evidence_sha256:string;summary_json:string}|undefined;
+  if(!row)return reject('DENIED','SIGNAL_EVIDENCE_UNAVAILABLE');
+  if(!/^[a-f0-9]{64}$/.test(row.evidence_sha256)||typeof row.summary_json!=='string'||row.summary_json.length>8192)return reject('UNAVAILABLE','STORED_SIGNAL_EVIDENCE_INVALID');
+  const summary=JSON.parse(row.summary_json);
+  if(!summary||summary.calendarAuthenticated!==false||summary.feesVerified!==false||summary.brokerFillVerified!==false)return reject('UNAVAILABLE','STORED_SIGNAL_EVIDENCE_INVALID');
+  return {...base,status:'OK' as const,scenarioId,signalEvidenceSha256:row.evidence_sha256,signalSummary:summary};
+ })();}catch{return reject('UNAVAILABLE','SIGNAL_EVIDENCE_UNAVAILABLE');}
 }
