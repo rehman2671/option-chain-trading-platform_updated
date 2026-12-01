@@ -4,6 +4,7 @@
  */
 
 import Database from 'better-sqlite3';
+import {initAdaptivePaperSignalEntry} from './engine/ema15m/adaptivePaperSignalEntry.js';
 import {initDurablePositionalPaperScenario} from './engine/ema15m/durablePositionalPaperScenario.js';
 import {initNotificationDeliveryLedger} from './engine/notificationDeliveryLedger.js';
 import {initOwnerCapitalReview,reviewOwnerCapital,type OwnerCapitalReviewProvider,type OwnerCapitalReview} from './release/ownerCapitalReview.js';
@@ -91,6 +92,7 @@ class DatabaseEngine {
       initOwnerCapitalReview(this.db);
       initNotificationDeliveryLedger(this.db);
       initDurablePositionalPaperScenario(this.db);
+      initAdaptivePaperSignalEntry(this.db);
       this.ensureAutoIndexes();
       this.seedQuantFeatureHistoryIfEmpty();
       this.syncConfiguredUsersFromEnv();
