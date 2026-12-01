@@ -72,3 +72,15 @@ test('single-flight capture, bounded time and historical revision integrity',()=
  p.getLiveOptionQuote=async()=>raw();let calls=0;
  assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now+16000*calls++)).status,'UNAVAILABLE');
 }));
+
+test('browser accepts stored native history only when every authority flag and chronology remain negative',()=>fixture(async(db,p)=>{
+ const {parseNativePaperObservationHistory}=await import('../../components/NativePaperObservationPanel.js');
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now)).status,'OK');
+ const r=readNativePaperObservations(db,principal,'scenario-a',now);
+ assert.equal(r.status,'OK');if(r.status!=='OK')throw Error('unavailable');
+ assert.equal(parseNativePaperObservationHistory(r,'scenario-a')?.length,1);
+ assert.equal(parseNativePaperObservationHistory({...r,brokerFillVerified:true},'scenario-a'),null);
+ assert.equal(parseNativePaperObservationHistory({...r,journalMutated:true},'scenario-a'),null);
+ assert.equal(parseNativePaperObservationHistory(r,'other'),null);
+ assert.equal(parseNativePaperObservationHistory({...r,observations:[...r.observations,...r.observations]},'scenario-a'),null);
+}));
