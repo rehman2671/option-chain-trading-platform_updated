@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import {parsePaperRiskEdit,updateOwnedPaperRisk,paperPremium,paperReason,paperId} from '../engine/paperManualMutation.js';
+import {parsePaperRiskEdit,updateOwnedPaperRisk,paperPremium,paperReason,paperId,validManualPaperLeg} from '../engine/paperManualMutation.js';
 test('manual paper mutations reject coercion, invalid prices and unexpected fields',()=>{
  for(const x of [NaN,Infinity,-1,'10',true,null])assert.equal(paperPremium(x),false);
  assert.equal(paperPremium(0),true);assert.equal(paperReason('manual review'),true);
@@ -23,4 +23,13 @@ test('only open owned leg risk fields change, null clears, cross-owner and close
   assert.equal(updateOwnedPaperRisk(db,'owner-a','a',{targetPrice:125}).status,'UNAVAILABLE');
   assert.equal((db.prepare("SELECT target_price FROM paper_positions WHERE id='a'").get() as any).target_price,120);
  }finally{db.close();}
+});
+
+test('manual opening accepts explicit numeric form strings but denies boolean coercion, oversized quantities and invalid product',()=>{
+ const good={action:'BUY',type:'CE',strikePrice:25000,quantity:2,lotSize:65,currentLtp:100,product:'NRML'};
+ assert.equal(validManualPaperLeg(good),true);
+ assert.equal(validManualPaperLeg({...good,currentLtp:'100.50',quantity:'2'}),true);
+ for(const bad of [{...good,quantity:true},{...good,quantity:'1e2'},{...good,quantity:1001},{...good,lotSize:10001},
+ {...good,currentLtp:0},{...good,product:'LIVE'},{...good,strikePrice:Infinity},{...good,legLabel:{label:'x'}},{...good,quantity:1000,lotSize:10000}])
+  assert.equal(validManualPaperLeg(bad),false);
 });
