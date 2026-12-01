@@ -1,3 +1,4 @@
+import {reviewPhase76NrmlPaperRisk,type Phase76PaperQuote} from './adaptivePhase76NrmlPaperRiskMonitor.js';
 import type Database from 'better-sqlite3';
 import {createHash} from 'node:crypto';
 import type {VerifiedPrincipal} from '../../release/serverBrokerOwnerBinding.js';
@@ -260,4 +261,43 @@ export function simulatePendingPositionalExit(db:Database.Database,p:VerifiedPri
   return appendPositionalPaperScenario(db,p,scenarioId,{expectedRevision:row.revision,expectedTailHash:row.tail_hash,eventId:input.eventId,
    event:{kind:'SIMULATED_EXIT_FILL',at:input.at,requestId:request.requestId,quantity,quoteObservedAt:quote.quote.observedAt,bid:quote.quote.bid}},now);
  }).immediate();}catch{return fail('UNAVAILABLE','SIMULATED_EXIT_UNAVAILABLE');}
+}
+
+
+/** Evaluate the current hypothetical residual position from its durable L1
+ * observations. A restart or partial exit clears the prior confirmation
+ * window. Caller supplies a paper-only review policy, never marks or fills. */
+export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:VerifiedPrincipal,scenarioId:string,input:unknown,now=Date.now()){
+ if(!id(scenarioId)||!Number.isSafeInteger(now)||now<=0||!exact(input,['asOf','policy'])||
+  !Number.isFinite(iso(input.asOf))||iso(input.asOf)>now||
+  !exact(input.policy,['source','armGainPremiumPoints','givebackAlertPremiumPoints','targetAlertPremiumPoints',
+   'minimumConfirmGapSeconds','minimumBidDepthLotsForIndicativeMark','maximumQuoteAgeSeconds','maximumPaidDebitPlusFeesINR','maximumIndicativeLossINR','expiryReviewCalendarDays']))
+  return fail('INVALID','INVALID_PREMIUM_REVIEW_INPUT');
+ try{return db.transaction(()=>{
+  if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
+  const row=find(db,p.userId,scenarioId);if(!row)return fail('DENIED','SCENARIO_UNAVAILABLE');
+  const s=decode(row,p.userId,scenarioId,now);if(!s)return fail('UNAVAILABLE','STORED_SCENARIO_INVALID');
+  if(iso(input.asOf)<iso(s.journal.entries.at(-1)!.event.at))return fail('INVALID','EVALUATION_CLOCK_INVALID');
+  const lifecycle=replayAdaptivePositionalPaperJournal(s.journal,input.asOf,s.policy,s.sessions);
+  const opening=s.journal.entries[0].event;
+  if(opening.kind!=='OPEN_PAPER_NRML'||!units(lifecycle.paperRemainingQuantity)||lifecycle.paperRemainingQuantity%opening.lotSize!==0)
+   return fail('INVALID','NO_OPEN_SIMULATED_RESIDUAL');
+  let quotes:Phase76PaperQuote[]=[];
+  for(const row of s.journal.entries){
+   const e=row.event;
+   if(e.kind==='RECOVERY_STARTED'||e.kind==='SIMULATED_EXIT_FILL'){quotes=[];continue;}
+   if(e.kind==='OPTION_L1_OBSERVED')quotes.push({
+    source:'MANUAL_OR_SYNTHETIC_PAPER_MARK_NOT_VERIFIED_L1',
+    observedAt:e.quote.observedAt,receivedAt:e.at,bestBidPremiumPoints:e.quote.bid,
+    displayedBestBidDepthLots:Math.floor(e.quote.bidQty/opening.lotSize)
+   });
+  }
+  const risk=reviewPhase76NrmlPaperRisk({mode:'OFFLINE_NRML_PAPER_RISK_REVIEW_V1',evaluationAt:input.asOf,
+   position:{source:'HYPOTHETICAL_LONG_OPTION_NOT_BROKER_POSITION',instrumentKey:opening.instrumentKey,horizon:s.horizon,optionType:s.optionType,
+    enteredAt:opening.at,assumedExchangeExpiryDateIST:opening.expiry,lotSize:opening.lotSize,lots:lifecycle.paperRemainingQuantity/opening.lotSize,
+    assumedEntryAskPremiumPoints:opening.entryAsk,assumedNonRecoverableFeesINR:0},policy:input.policy,quotes});
+  if(risk.status==='INVALID_INPUT')return fail('INVALID','PREMIUM_REVIEW_POLICY_OR_QUOTE_INVALID');
+  return {...AUTH,status:'OK' as const,scenarioId,revision:row.revision,tailHash:row.tail_hash,lifecycleStatus:lifecycle.status,
+   feesExcluded:true,calendarAuthenticated:false,confirmationWindowResetAfterPartialOrRecovery:true,review:risk};
+ })();}catch{return fail('UNAVAILABLE','PREMIUM_REVIEW_UNAVAILABLE');}
 }
