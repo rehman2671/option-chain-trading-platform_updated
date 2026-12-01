@@ -75,8 +75,8 @@ export class NativePaperObservationWorker{
      return this.view(old,now);
     }
     // Limit concurrent enabled jobs across all users on this SQLite database.
-    const n=this.db.prepare('SELECT COUNT(*) AS n FROM native_paper_worker_v1 WHERE enabled=1 AND instance_id=? AND expires_at>? AND attempts<?').get(this.instance,now,MAX_ATTEMPTS) as {n:number};
-    if(n.n>=4)return fail('CONFLICT','WORKER_CAPACITY_REACHED');
+    const n=this.db.prepare('SELECT COUNT(*) AS n FROM native_paper_worker_v1 WHERE enabled=1 AND expires_at>? AND attempts<?').get(now,MAX_ATTEMPTS) as {n:number};
+    if(n.n>=4&&!(old?.enabled===1&&old.expires_at>now&&old.attempts<MAX_ATTEMPTS))return fail('CONFLICT','WORKER_CAPACITY_REACHED');
     this.db.prepare(`INSERT INTO native_paper_worker_v1 VALUES(?,?,?,?,?,?,?,1,?,?,0,0,NULL,NULL,'ARMED')
      ON CONFLICT(owner_id,scenario_id) DO UPDATE SET session_version=excluded.session_version,account_scope=excluded.account_scope,auth_epoch=excluded.auth_epoch,
      instance_id=excluded.instance_id,generation=excluded.generation,enabled=1,expires_at=excluded.expires_at,next_at=excluded.next_at,
