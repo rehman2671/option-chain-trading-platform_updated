@@ -38,14 +38,16 @@ function scenarioOpen(db:Database.Database,p:VerifiedPrincipal,s:string,now:numb
 export class NativePaperObservationWorker{
  private readonly instance=randomUUID();
  private running=false;
+ private stopped=false;
  private timer:ReturnType<typeof setInterval>|null=null;
  constructor(private readonly db:Database.Database,private readonly provider:NativePaperQuoteProvider,
    private readonly allowed:()=>boolean,private readonly time:()=>number=Date.now){}
+ private available(){return !this.stopped&&this.allowed();}
  private usable(j:Job,now:number){
   return j.enabled===1&&j.instance_id===this.instance&&j.expires_at>now&&Number.isSafeInteger(j.attempts)&&j.attempts>=0&&j.attempts<=MAX_ATTEMPTS;
  }
  private view(j:Job|undefined,now:number){
-  const enabled=!!j&&this.allowed()&&this.usable(j,now)&&j.attempts<MAX_ATTEMPTS;
+  const enabled=!!j&&this.available()&&this.usable(j,now)&&j.attempts<MAX_ATTEMPTS;
   return {...auth,status:'OK' as const,enabled,configured:this.allowed(),intervalSeconds:60,
    expiresAt:j?.expires_at??null,nextAt:enabled?j!.next_at:null,attempts:j?.attempts??0,successes:j?.successes??0,
    maxAttempts:MAX_ATTEMPTS,lastStatus:!j?'NOT_CONFIGURED':j.enabled===1&&j.instance_id!==this.instance?'REARM_AFTER_RESTART':j.enabled===1&&j.expires_at<=now?'EXPIRED':j.enabled===1&&j.attempts>=MAX_ATTEMPTS?'ATTEMPT_LIMIT':j.last_status};
@@ -130,5 +132,16 @@ export class NativePaperObservationWorker{
   finally{this.running=false;}
  }
  start(){if(this.timer||!this.allowed())return;this.timer=setInterval(()=>void this.tick(),15000);this.timer.unref?.();}
- stop(){if(this.timer)clearInterval(this.timer);this.timer=null;}
+ stop(){this.stopped=true;if(this.timer)clearInterval(this.timer);this.timer=null;}
+}
+
+let runtimeWorker:NativePaperObservationWorker|null=null;
+export function getNativePaperObservationWorker(){return runtimeWorker;}
+export function installNativePaperObservationWorker(db:Database.Database,provider:NativePaperQuoteProvider,allowed:()=>boolean){
+ if(runtimeWorker)return runtimeWorker;
+ runtimeWorker=new NativePaperObservationWorker(db,provider,allowed);
+ runtimeWorker.start();
+ process.once('SIGTERM',()=>runtimeWorker?.stop());
+ process.once('SIGINT',()=>runtimeWorker?.stop());
+ return runtimeWorker;
 }
