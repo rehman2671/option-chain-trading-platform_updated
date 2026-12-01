@@ -492,17 +492,18 @@ export class UpstoxProvider implements IMarketDataProvider {
    * Live EMA entry must never use a formatted trading symbol as instrument_key.
    */
   public async getOptionContracts(underlyingKey: string): Promise<any[]> {
-    if (!this.isConnected || !this.accessToken) {
+    const session=this.captureRiskReadIdentity();
+    if (!session || typeof underlyingKey!=='string'||underlyingKey.length>128) {
       throw new Error('UPSTOX_CONTRACT_LOOKUP_DISCONNECTED');
     }
     const url = `https://api.upstox.com/v2/option/contract?instrument_key=${encodeURIComponent(underlyingKey)}`;
     const res = await fetch(url, {
-      signal: AbortSignal.timeout(5000),
-      headers: { 'Authorization': `Bearer ${this.accessToken}`, 'Accept': 'application/json' }
+      signal: AbortSignal.timeout(5000),redirect:'error',
+      headers: { 'Authorization': `Bearer ${session.bearerToken}`, 'Accept': 'application/json' }
     });
     if (!res.ok) throw new Error(`UPSTOX_CONTRACT_LOOKUP_HTTP_${res.status}`);
     const json: any = await res.json();
-    if (json?.status !== 'success' || !Array.isArray(json?.data)) {
+    if (!this.currentRiskReadIdentity(session)||json?.status !== 'success' || !Array.isArray(json?.data)||json.data.length>20000) {
       throw new Error('UPSTOX_CONTRACT_LOOKUP_INVALID_RESPONSE');
     }
     return json.data;
@@ -514,8 +515,8 @@ export class UpstoxProvider implements IMarketDataProvider {
    * WARNING: API chain does not include a verified exchange snapshot age.
    */
   public async getAdaptiveOptionChain(underlyingKey: string, expiryDate: string): Promise<any[] | null> {
-    if (!this.isConnected || !this.accessToken ||
-        !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(expiryDate)) return null;
+    const session=this.captureRiskReadIdentity();
+    if (!session || !exactCivilDate(expiryDate)) return null;
     const permittedKeys = new Set([
       'NSE_INDEX|Nifty 50', 'NSE_INDEX|Nifty Bank', 'BSE_INDEX|SENSEX'
     ]);
@@ -524,15 +525,14 @@ export class UpstoxProvider implements IMarketDataProvider {
       const url = 'https://api.upstox.com/v2/option/chain?instrument_key=' +
         encodeURIComponent(underlyingKey) + '&expiry_date=' + encodeURIComponent(expiryDate);
       const res = await fetch(url, {
-        headers: { Authorization: 'Bearer ' + this.accessToken, Accept: 'application/json' },
-        signal: AbortSignal.timeout(7000)
+        headers: { Authorization: 'Bearer ' + session.bearerToken, Accept: 'application/json' },
+        signal: AbortSignal.timeout(7000),redirect:'error'
       });
       if (!res.ok) return null;
       const json: any = await res.json();
-      return json?.status === 'success' && Array.isArray(json?.data) ? json.data : null;
+      return this.currentRiskReadIdentity(session)&&json?.status === 'success' && Array.isArray(json?.data)&&json.data.length<=20000 ? json.data : null;
     } catch (err: any) {
-      console.warn('[EMA ADAPTIVE] Read-only option-chain snapshot unavailable:',
-        err?.message || String(err));
+      console.warn('[EMA ADAPTIVE] Read-only option-chain snapshot unavailable.');
       return null;
     }
   }
@@ -556,7 +556,7 @@ export class UpstoxProvider implements IMarketDataProvider {
       const url = 'https://api.upstox.com/v3/market-quote/quotes?instrument_key=' +
         encodeURIComponent(instrumentKey);
       const res = await fetch(url, {
-        signal:AbortSignal.timeout(12_000),
+        signal:AbortSignal.timeout(12_000),redirect:'error',
         headers: { 'Authorization': 'Bearer ' + session.bearerToken, 'Accept': 'application/json' }
       });
       if (!res.ok) return null;
