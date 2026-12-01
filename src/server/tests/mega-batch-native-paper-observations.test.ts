@@ -201,3 +201,16 @@ test('native archive rejects tampered full residual depth and review refuses thi
  assert.equal(readNativePaperObservations(db,principal,'scenario-a',now).status,'UNAVAILABLE');
  assert.equal(reviewNativePaperRisk(db,principal,'scenario-a',input,now).status,'UNAVAILABLE');
 }));
+
+test('native risk dashboard accepts only non-authorizing review and internally consistent hypothetical cost',()=>fixture(async(db,p)=>{
+ const {reviewNativePaperRisk}=await import('../engine/ema15m/nativePaperRiskReview.js');
+ const {parseNativePaperRiskReview}=await import('../../components/NativePaperRiskReviewPanel.js');
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now)).status,'OK');
+ const r=reviewNativePaperRisk(db,principal,'scenario-a',{asOf:stamp(),policy:nativeRiskPolicy,assumedExitFeePaise:20},now);
+ assert.equal(r.status,'OK');if(r.status!=='OK')throw Error('unavailable');
+ assert.ok(parseNativePaperRiskReview(r,'scenario-a')?.exitPreview);
+ assert.equal(parseNativePaperRiskReview({...r,feesVerified:true},'scenario-a'),null);
+ assert.equal(parseNativePaperRiskReview({...r,risk:{...r.risk,brokerOrderInstruction:'SELL'}},'scenario-a'),null);
+ assert.equal(parseNativePaperRiskReview({...r,exitPreview:{...r.exitPreview,illustrativeNetPnlPaise:123456}},'scenario-a'),null);
+ assert.equal(parseNativePaperRiskReview(r,'other'),null);
+}));
