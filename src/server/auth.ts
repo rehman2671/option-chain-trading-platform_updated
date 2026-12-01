@@ -1,3 +1,4 @@
+import {getNativePaperObservationWorker} from './engine/ema15m/nativePaperObservationWorker.js';
 import {captureNativePaperObservation,readNativePaperObservations,type NativePaperQuoteProvider} from './engine/ema15m/nativePaperObservationArchive.js';
 import {createAdaptivePaperSignalEntry,readAdaptivePaperSignalEntry} from './engine/ema15m/adaptivePaperSignalEntry.js';
 import {createPositionalPaperScenario,appendPositionalPaperScenario,appendPositionalPaperBatch,simulatePendingPositionalExit,reviewStoredPositionalPremiumRisk,readPositionalPaperScenario,listPositionalPaperScenarios} from './engine/ema15m/durablePositionalPaperScenario.js';
@@ -784,3 +785,22 @@ authRouter.post('/positional-paper/:scenarioId/native-observations',recoveryLimi
   return res.status(r.status==='OK'?201:r.status==='DENIED'?403:r.status==='INVALID'?400:r.status==='CONFLICT'||r.status==='BUSY'?409:503).json(r);
  }catch{return res.status(503).json({error:'Native quote capture unavailable'});}
 });
+
+function nativePaperWorkerRoute(req:Request,res:Response,write:boolean){
+ res.setHeader('Cache-Control','no-store');
+ const s=getVerifiedSessionPrincipal(req);
+ if(!s)return res.status(401).json({error:'Authentication required.'});
+ const id=req.params.scenarioId;
+ if(typeof id!=='string'||!/^[A-Za-z0-9:_-]{1,128}$/.test(id))return res.status(400).json({error:'Invalid scenario identity'});
+ if(write&&(!req.body||typeof req.body!=='object'||Array.isArray(req.body)||Object.keys(req.body).length!==1||typeof req.body.enabled!=='boolean'))
+  return res.status(400).json({error:'Explicit enabled boolean required'});
+ const worker=getNativePaperObservationWorker();
+ if(!worker)return res.status(503).json({error:'Native observation worker not configured',orderAuthorized:false,liveExecutionAuthorized:false});
+ try{
+  const p={userId:s.user.id,sessionVersion:s.sessionVersion};
+  const r=write?worker.configure(p,id,req.body.enabled):worker.status(p,id);
+  return res.status(r.status==='OK'?200:r.status==='DENIED'?403:r.status==='INVALID'?400:r.status==='CONFLICT'?409:503).json(r);
+ }catch{return res.status(503).json({error:'Native observation worker unavailable'});}
+}
+authRouter.get('/positional-paper/:scenarioId/native-worker',paperScenarioLimiter,(req,res)=>nativePaperWorkerRoute(req,res,false));
+authRouter.post('/positional-paper/:scenarioId/native-worker',recoveryLimiter,(req,res)=>nativePaperWorkerRoute(req,res,true));

@@ -57,14 +57,14 @@ function target(db:Database.Database,p:VerifiedPrincipal,provider:NativePaperQuo
 const inFlight=new Set<string>();
 /** One explicit read-only native observation. Distinct from the hypothetical
  * journal: never insert an OPTION_L1 event, fake protection, or a paper fill. */
-export async function captureNativePaperObservation(db:Database.Database,p:VerifiedPrincipal,provider:NativePaperQuoteProvider,scenarioId:string,time:()=>number=Date.now){
+export async function captureNativePaperObservation(db:Database.Database,p:VerifiedPrincipal,provider:NativePaperQuoteProvider,scenarioId:string,time:()=>number=Date.now,stillAuthorized:()=>boolean=()=>true){
  if(!p||!id(p.userId)||!id(scenarioId)||!provider)return deny('INVALID','INVALID_CAPTURE_REQUEST');
  const lock=JSON.stringify([p.userId,scenarioId]);
  if(inFlight.has(lock)||inFlight.size>=4)return deny('BUSY','CAPTURE_ALREADY_ACTIVE');
  inFlight.add(lock);
  try{
   const start=time();if(!clock(start))return deny('INVALID','CAPTURE_CLOCK_INVALID');
-  const initial=db.transaction(()=>target(db,p,provider,scenarioId,start))();
+  const initial=db.transaction(()=>stillAuthorized()?target(db,p,provider,scenarioId,start):null)();
   if(!initial)return deny('DENIED','OWNER_BINDING_OR_OPEN_SCENARIO_UNAVAILABLE');
   const raw=await provider.getLiveOptionQuote(initial.instrumentKey);
   const now=time();
@@ -73,7 +73,7 @@ export async function captureNativePaperObservation(db:Database.Database,p:Verif
   if(!observation||ts(observation.snapshotAt)<Math.max(initial.openedAt,initial.openAt,start-10000)||
    ts(observation.snapshotAt)>=initial.closeAt)return deny('UNAVAILABLE','NATIVE_BOOK_UNAVAILABLE');
   return db.transaction(()=>{
-   const current=target(db,p,provider,scenarioId,now);
+   const current=stillAuthorized()?target(db,p,provider,scenarioId,now):null;
    if(!current||JSON.stringify(initial)!==JSON.stringify(current))return deny('CONFLICT','OWNER_SESSION_OR_SCENARIO_CHANGED');
    const prev=db.prepare('SELECT snapshot_at,observation_json FROM native_paper_observation_v1 WHERE owner_id=? AND scenario_id=? ORDER BY snapshot_at DESC LIMIT 1').get(p.userId,scenarioId) as {snapshot_at:string;observation_json:string}|undefined;
    if(prev&&prev.snapshot_at>=observation.snapshotAt)return deny('CONFLICT','NON_MONOTONIC_NATIVE_SNAPSHOT');
