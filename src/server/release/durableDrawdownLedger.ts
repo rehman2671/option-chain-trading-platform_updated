@@ -9,7 +9,15 @@ type State={status:'OBSERVED'|'UNKNOWN';peakPaise:number|null;equityPaise:number
 const unknown=(reason:string):State=>({status:'UNKNOWN',peakPaise:null,equityPaise:null,halted:true,drawdownPct:null,orderAuthorized:false,reason});
 const validScope=(v:unknown)=>typeof v==='string'&&/^[A-Za-z0-9:_-]{1,128}$/.test(v);
 const read=(db:Database.Database,scope:string)=>db.prepare('SELECT * FROM account_drawdown_v1 WHERE account_scope=?').get(scope) as Row|undefined;
+function validStoredRow(r:Row):boolean{
+  if(!Number.isSafeInteger(r.peak_paise)||r.peak_paise<=0||!Number.isSafeInteger(r.equity_paise)||r.equity_paise>r.peak_paise||
+    !Number.isSafeInteger(r.observed_at)||r.observed_at<=0||![0,1].includes(r.halted))return false;
+  // A corrupted row with a critical loss and cleared halt must not be used
+  // as a new risk baseline, even if a later observation recovers equity.
+  return r.halted===1||BigInt(r.equity_paise)*100n>BigInt(r.peak_paise)*85n;
+}
 function state(r:Row,now:number):State{
+  if(!validStoredRow(r))return unknown('CORRUPT_PRIOR_STATE');
   if(!Number.isSafeInteger(r.peak_paise)||r.peak_paise<=0||!Number.isSafeInteger(r.equity_paise)||r.equity_paise>r.peak_paise||
      !Number.isSafeInteger(r.observed_at)||r.observed_at<=0||r.observed_at>now||now-r.observed_at>15000||
      ![0,1].includes(r.halted))return unknown('INVALID_OR_STALE_OBSERVATION');
@@ -30,7 +38,7 @@ export function observeDurableDrawdown(db:Database.Database,i:EquityObservation,
      !Number.isSafeInteger(i.observedAt)||i.observedAt<=0||i.observedAt>now||now-i.observedAt>15000)return unknown('INVALID_EQUITY_EVIDENCE');
   try{return db.transaction(()=>{
     const old=read(db,i.accountScope);
-    if(old&&(!Number.isSafeInteger(old.peak_paise)||old.peak_paise<=0||![0,1].includes(old.halted)))return unknown('CORRUPT_PRIOR_STATE');
+    if(old&&(!validStoredRow(old)||old.observed_at>now))return unknown('CORRUPT_PRIOR_STATE');
     if(old&&i.observedAt<old.observed_at)return unknown('OUT_OF_ORDER_OBSERVATION');
     if(old&&i.observedAt===old.observed_at)return old.equity_paise===i.equityPaise?state(old,now):unknown('CONFLICTING_OBSERVATION');
     if(!old&&i.equityPaise<=0)return unknown('NO_POSITIVE_PEAK_BASELINE');

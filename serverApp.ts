@@ -3065,14 +3065,17 @@ async function startServer() {
   // 7. Send Test Alert (Telegram or Email)
   app.post('/api/ema15m/test-notification', requireSuperAdmin as any, expensiveApiLimiter, async (req, res) => {
     try {
-      const { channel, target, botToken } = req.body;
+      res.setHeader('Cache-Control','no-store');
+      const { channel, target, botToken } = req.body??{};
       if (!channel || (channel !== 'TELEGRAM' && channel !== 'EMAIL')) {
         return res.status(400).json({ error: 'Channel must be TELEGRAM or EMAIL' });
       }
+      if((target!==undefined&&(typeof target!=='string'||target.length>254))||
+        (botToken!==undefined&&(typeof botToken!=='string'||botToken.length>256)))return res.status(400).json({error:'Invalid notification configuration'});
       const result = await globalNotificationService.testNotification(channel, target, botToken);
       res.json(result);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: 'Notification test unavailable; acceptance unconfirmed' });
     }
   });
 

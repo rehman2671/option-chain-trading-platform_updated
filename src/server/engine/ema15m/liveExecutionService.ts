@@ -182,7 +182,26 @@ export class LiveExecutionService {
       rejectionReason: reason,
       message: reason
     });
+    const native=activeProvider as any;
+    // Real Upstox exposes both methods. Legacy injected adapters retain
+    // their existing guards; a partially present native identity API denies.
+    const nativeIdentityRequired=typeof native?.getLiveConnectionStatus==='function'||typeof native?.getBrokerAuthEpoch==='function';
+    const readIdentity=():{accountId:string;authEpoch:number}|null=>{
+      if(!nativeIdentityRequired)return null;
+      try{
+        const status=native.getLiveConnectionStatus(),epoch=native.getBrokerAuthEpoch();
+        return status?.isConnected===true&&typeof status.userId==='string'&&status.userId.trim()&&Number.isSafeInteger(epoch)&&epoch>0
+          ?{accountId:status.userId,authEpoch:epoch}:null;
+      }catch{return null;}
+    };
+    const identity=readIdentity();
+    const identityCurrent=()=>{
+      if(!nativeIdentityRequired)return true;
+      const current=readIdentity();
+      return !!identity&&!!current&&identity.accountId===current.accountId&&identity.authEpoch===current.authEpoch;
+    };
     const currentAutomaticEntryIntent = () => {
+      if(!identityCurrent())return {allowed:false,reason:'Native broker account or session changed; live entry blocked.'};
       try {
         const latestSettings = dbEngine.getEmaNotificationSettings(userId);
         const halted = killSwitchEngine.isHalted(userId);
@@ -240,6 +259,7 @@ export class LiveExecutionService {
     // 1. Check if an active live position already exists on this instrument
     const existingLivePos = dbEngine.getOpenEmaLivePositionByInstrument(inst);
     if (existingLivePos) {
+      if(identity&&existingLivePos.brokerAccountId!==identity.accountId)return refuseAutomaticEntry('Existing live position account is unverified or differs from connected account.');
       // An older deployed engine or externally managed position may be
       // NRML despite the current new-BUY interlock. Do NOT reverse it
       // using the legacy MIS automated market SELL path.
@@ -347,7 +367,7 @@ export class LiveExecutionService {
         signalId: signal.id,
         executionMode: 'LIVE',
         instrument: inst,
-        brokerAccountId: (activeProvider as any)?.userId || undefined,
+        brokerAccountId: identity?.accountId || (activeProvider as any)?.userId || undefined,
         brokerInstrumentKey: contract.brokerInstrumentKey,
         tradingsymbol: contract.tradingsymbol,
         optionType: contract.optionType,
@@ -405,7 +425,7 @@ export class LiveExecutionService {
       signalId: signal.id,
       executionMode: 'LIVE',
       instrument: inst,
-      brokerAccountId: (activeProvider as any)?.userId || undefined,
+      brokerAccountId: identity?.accountId || (activeProvider as any)?.userId || undefined,
       brokerInstrumentKey: contract.brokerInstrumentKey,
       tradingsymbol: contract.tradingsymbol,
       optionType: contract.optionType,
@@ -443,6 +463,7 @@ export class LiveExecutionService {
 
     // 4. Dispatch Order to Broker Gateway (Upstox API v2)
     try {
+      if(!identityCurrent())throw Error('BROKER_SESSION_CHANGED_BEFORE_DISPATCH');
       const brokerRes = await (activeProvider as any).placeOrder({
         quantity,
         product: productType === 'MIS' ? 'MIS' : 'NRML',
@@ -452,9 +473,11 @@ export class LiveExecutionService {
         tradingsymbol: contract.tradingsymbol,
         symbol: contract.tradingsymbol,
         instrumentToken: contract.brokerInstrumentKey,
-        tag: emaBrokerOrderTag('BUY', attemptId)
+        tag: emaBrokerOrderTag('BUY', attemptId),
+        ...(identity?{expectedBrokerIdentity:identity}:{})
       });
 
+      if(!identityCurrent())throw Error('BROKER_SESSION_CHANGED_ORDER_OUTCOME_UNKNOWN');
       const brokerOrderId = brokerRes?.order_id || brokerRes?.orderId;
       if (!brokerOrderId) {
         throw new Error('Broker did not return an authoritative order identifier.');
@@ -495,7 +518,7 @@ export class LiveExecutionService {
           attemptId,
           signalId: signal.id,
           instrument: inst,
-          brokerAccountId: (activeProvider as any)?.userId || undefined,
+          brokerAccountId: identity?.accountId || (activeProvider as any)?.userId || undefined,
           brokerInstrumentKey: contract.brokerInstrumentKey,
           tradingsymbol: contract.tradingsymbol,
           optionType: contract.optionType,
