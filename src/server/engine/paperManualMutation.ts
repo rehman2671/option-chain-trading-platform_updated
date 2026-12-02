@@ -11,7 +11,9 @@ export function parsePaperRiskEdit(raw:unknown,legacyIdAllowed=false):Edit|null{
  const e:Edit={};
  for(const k of ['stopLoss','targetPrice'] as const){
   if(!Object.hasOwn(r,k))continue;
-  const x=r[k];if(x!==null&&(!paperPremium(x)||x===0))return null;
+  const x=r[k];
+  if(x===null){e[k]=null;continue;}
+  if(!paperPremium(x)||x===0)return null;
   e[k]=x;
  }
  return e;
