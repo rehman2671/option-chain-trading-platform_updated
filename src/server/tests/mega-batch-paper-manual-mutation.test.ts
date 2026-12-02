@@ -33,3 +33,56 @@ test('manual opening accepts explicit numeric form strings but denies boolean co
  {...good,currentLtp:0},{...good,product:'LIVE'},{...good,strikePrice:Infinity},{...good,legLabel:{label:'x'}},{...good,quantity:1000,lotSize:10000}])
   assert.equal(validManualPaperLeg(bad),false);
 });
+
+import {readPaperAdmissionSnapshot,modeledPaperAdmissionAvailable,standalonePaperRequirement,commitUnchangedPaperAdmission} from '../engine/paperAdmissionSnapshot.js';
+function admissionDb(){
+ const db=new Database(':memory:');
+ db.exec('CREATE TABLE paper_positions(id TEXT PRIMARY KEY,user_id TEXT,status TEXT,symbol TEXT,strike_price REAL,option_type TEXT,action TEXT,quantity INTEGER,lot_size INTEGER,entry_price REAL,current_price REAL,pnl REAL)');
+ return db;
+}
+function insertAdmissionRow(db:Database.Database,id:string,owner:string,status='OPEN',pnl=0){
+ db.prepare('INSERT INTO paper_positions VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(id,owner,status,'NIFTY',25000,'CE','BUY',50,50,100,110,pnl);
+}
+test('paper admission includes old open exposure beyond display pagination and excludes other owners',async()=>{
+ const db=admissionDb();
+ try{
+  insertAdmissionRow(db,'old-open','a','OPEN',500);
+  for(let i=0;i<201;i++)insertAdmissionRow(db,'closed-'+i,'a','CLOSED',-1);
+  insertAdmissionRow(db,'other','b','OPEN',-900000);
+  const s=readPaperAdmissionSnapshot(db,'a');
+  assert.equal(s.rows.length,202);
+  assert.equal(await modeledPaperAdmissionAvailable(s,1000000),1000000-201-6160);
+  assert.throws(()=>readPaperAdmissionSnapshot(db,'GLOBAL'),/OWNER_INVALID/);
+  db.prepare("UPDATE paper_positions SET lot_size=0 WHERE id='old-open'").run();
+  assert.throws(()=>readPaperAdmissionSnapshot(db,'a'),/INVALID_OPEN_LEG/);
+ }finally{db.close();}
+});
+test('paper admission rechecks changed ledger inside write transaction, preserves owner isolation and rolls back partial writes',()=>{
+ const db=admissionDb();
+ try{
+  insertAdmissionRow(db,'old','a');
+  const original=readPaperAdmissionSnapshot(db,'a');
+  insertAdmissionRow(db,'unrelated','b');
+  commitUnchangedPaperAdmission(db,'a',original.digest,1,()=>insertAdmissionRow(db,'new','a'));
+  assert.throws(()=>commitUnchangedPaperAdmission(db,'a',original.digest,1,()=>insertAdmissionRow(db,'stale','a')),/LEDGER_CHANGED/);
+  const next=readPaperAdmissionSnapshot(db,'a');
+  assert.throws(()=>commitUnchangedPaperAdmission(db,'a',next.digest,1,()=>{insertAdmissionRow(db,'rollback','a');throw Error('TEST_ROLLBACK');}),/TEST_ROLLBACK/);
+  assert.equal(readPaperAdmissionSnapshot(db,'a').digest,next.digest);
+  assert.equal(db.prepare("SELECT id FROM paper_positions WHERE id IN ('stale','rollback')").all().length,0);
+ }finally{db.close();}
+});
+test('paper admission denies over-limit histories and never grants modeled hedge offsets',async()=>{
+ const db=admissionDb();
+ try{
+  const batch=db.transaction(()=>{for(let i=0;i<1000;i++)insertAdmissionRow(db,'history-'+i,'a','CLOSED');});
+  batch();
+  const s=readPaperAdmissionSnapshot(db,'a');
+  assert.throws(()=>commitUnchangedPaperAdmission(db,'a',s.digest,1,()=>insertAdmissionRow(db,'excess','a')),/HISTORY_LIMIT/);
+  insertAdmissionRow(db,'overflow','a','CLOSED');
+  assert.throws(()=>readPaperAdmissionSnapshot(db,'a'),/HISTORY_LIMIT/);
+  const short={symbol:'NIFTY',strikePrice:25000,type:'CE' as const,action:'SELL' as const,quantity:1,lotSize:50,price:100};
+  const long={...short,strikePrice:25100,action:'BUY' as const};
+  const total=await standalonePaperRequirement([short,long]);
+  assert.equal(total,await standalonePaperRequirement([short])+await standalonePaperRequirement([long]));
+ }finally{db.close();}
+});
