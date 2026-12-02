@@ -19,6 +19,7 @@ import type {NativePaperQuoteProvider} from './src/server/engine/ema15m/nativePa
 import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.js';
 import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLeg} from './src/server/engine/paperManualMutation.js';
 import {randomUUID} from 'node:crypto';
+import {readPaperAdmissionSnapshot,modeledPaperAdmissionAvailable,standalonePaperRequirement,commitUnchangedPaperAdmission,PAPER_ADMISSION_ROW_LIMIT} from './src/server/engine/paperAdmissionSnapshot.js';
 import { globalBasketEngine } from './src/server/engine/basketEngine.js';
 import { runOptionBacktest } from './src/server/engine/backtestEngine.js';
 import { startFullHistoricalSync, getSyncStatus, recoverObservedHistoricalGaps } from './src/server/engine/historicalService.js';
@@ -1059,8 +1060,10 @@ async function startServer() {
       manualPaperAdmission.add(userId);heldOwner=userId;
 
 
-      const currentPortfolio = await getPaperPortfolioData(userId);
-      const userAvailableMargin = currentPortfolio.ledger.availableMargin;
+      const admissionDb=dbEngine.getRawDatabase();
+      const snapshot=readPaperAdmissionSnapshot(admissionDb,userId);
+      if(snapshot.rows.length+legs.length>PAPER_ADMISSION_ROW_LIMIT)return res.status(409).json({error:'Paper admission history limit reached'});
+      const userAvailableMargin=await modeledPaperAdmissionAvailable(snapshot,PAPER_VIRTUAL_CAPITAL);
       if(!Number.isFinite(userAvailableMargin)||userAvailableMargin<0)return res.status(409).json({error:'Virtual margin unavailable'});
 
       // Margin Check (BUG 5)
@@ -1080,6 +1083,8 @@ async function startServer() {
       };
 
       const marginResult = await calculateOrderAndBasketMargin(marginReq);
+      const admissionRequiredMargin=await standalonePaperRequirement(marginReq.legs);
+      if(admissionRequiredMargin>userAvailableMargin)return res.status(400).json({error:'Insufficient modeled standalone virtual margin',admissionRequiredMargin,admissionAvailableMargin:userAvailableMargin});
       if (marginResult.hasSufficientMargin!==true||!Number.isFinite(marginResult.requiredMarginWithCushion)||marginResult.requiredMarginWithCushion<0||marginResult.requiredMarginWithCushion>userAvailableMargin) {
         return res.status(400).json({
           error: `Insufficient virtual margin for paper trade. Required: ₹${marginResult.requiredMarginWithCushion.toLocaleString('en-IN')}, Available: ₹${userAvailableMargin.toLocaleString('en-IN')}`,
@@ -1123,12 +1128,14 @@ async function startServer() {
       }
 
       if(getUserFromRequest(req)?.id!==userId)return res.status(401).json({error:'Session changed before paper admission'});
-      dbEngine.createPaperPositionsAtomically(createdPositions,userId);
+      commitUnchangedPaperAdmission(admissionDb,userId,snapshot.digest,createdPositions.length,()=>dbEngine.createPaperPositionsAtomically(createdPositions,userId));
       updatePaperPositionsMTM(userId);
       res.json({
         success: true,
         strategyGroupId,
         positions: createdPositions,
+        admissionRequiredMargin,admissionAvailableMargin:userAvailableMargin,
+        admissionModel:'MODELED_STANDALONE_NO_HEDGE_CREDIT',
         marginResult
       });
     } catch (err: any) {
