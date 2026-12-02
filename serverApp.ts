@@ -17,6 +17,9 @@ import { activeProvider } from './src/server/engine/providers/index.js';
 import {installNativePaperObservationWorker} from './src/server/engine/ema15m/nativePaperObservationWorker.js';
 import type {NativePaperQuoteProvider} from './src/server/engine/ema15m/nativePaperObservationArchive.js';
 import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.js';
+import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLeg} from './src/server/engine/paperManualMutation.js';
+import {randomUUID} from 'node:crypto';
+import {readPaperAdmissionSnapshot,modeledPaperAdmissionAvailable,standalonePaperRequirement,commitUnchangedPaperAdmission,PAPER_ADMISSION_ROW_LIMIT} from './src/server/engine/paperAdmissionSnapshot.js';
 import { globalBasketEngine } from './src/server/engine/basketEngine.js';
 import { runOptionBacktest } from './src/server/engine/backtestEngine.js';
 import { startFullHistoricalSync, getSyncStatus, recoverObservedHistoricalGaps } from './src/server/engine/historicalService.js';
@@ -1025,9 +1028,13 @@ async function startServer() {
   app.get('/api/paper-trading/portfolio', async (req, res) => {
     try {
       const user = getUserFromRequest(req);
-      const userId = user ? user.id : null;
+      const userId = user?.id;
+      if (!userId) return res.status(401).json({error:'Authentication required'});
+      res.setHeader('Cache-Control','no-store');
       const limit = req.query.limit !== undefined ? Number(req.query.limit) : undefined;
       const offset = req.query.offset !== undefined ? Number(req.query.offset) : undefined;
+      if((limit!==undefined&&(typeof req.query.limit!=='string'||!/^\d+$/.test(req.query.limit)||!Number.isSafeInteger(limit)||limit<1||limit>1000))||
+         (offset!==undefined&&(typeof req.query.offset!=='string'||!/^\d+$/.test(req.query.offset)||!Number.isSafeInteger(offset)||offset<0||offset>1000000)))return res.status(400).json({error:'Invalid paper portfolio pagination'});
       updatePaperPositionsMTM(userId);
       const portfolio = await getPaperPortfolioData(userId, limit, offset);
       res.json(portfolio);
@@ -1037,18 +1044,27 @@ async function startServer() {
   });
 
   // BUG 6 & BUG 5: /start endpoint replaces /order with margin gate and multi-leg group placement
+  const manualPaperAdmission=new Set<string>();
   app.post('/api/paper-trading/start', async (req, res) => {
+    let heldOwner:string|undefined;
     try {
       const user = getUserFromRequest(req);
       const userId = user?.id;
       if (!userId) return res.status(401).json({error:'Authentication required'});
-      const { strategyName, symbol, legs } = req.body;
-      if (!Array.isArray(legs) || legs.length === 0 || legs.length > 20 || legs.some(l=>!l || !['BUY','SELL'].includes(l.action) || !['CE','PE'].includes(l.type) || !Number.isFinite(Number(l.strikePrice)) || Number(l.strikePrice)<=0 || !Number.isSafeInteger(Number(l.quantity)) || Number(l.quantity)<=0 || !Number.isSafeInteger(Number(l.lotSize)) || Number(l.lotSize)<=0 || !Number.isSafeInteger(Number(l.quantity)*Number(l.lotSize)) || !Number.isFinite(Number(l.currentLtp)) || Number(l.currentLtp)<=0)) {
-        return res.status(400).json({ error: '1–20 valid paper legs with positive quantity, lot, strike and premium required' });
-      }
+      const { strategyName, symbol, legs } = req.body??{};
+      if(!Array.isArray(legs)||legs.length<1||legs.length>20||legs.some(l=>!validManualPaperLeg(l))||
+       (strategyName!==undefined&&(!paperReason(strategyName)))||(symbol!==undefined&&(typeof symbol!=='string'||!/^[A-Z0-9:_-]{1,40}$/.test(symbol))))
+        return res.status(400).json({error:'Invalid paper strategy, product, quantity, lot, strike or premium'});
+      if(manualPaperAdmission.has(userId))return res.status(409).json({error:'Paper admission already active; refresh before retrying'});
+      if(manualPaperAdmission.size>=32)return res.status(503).json({error:'Paper admission capacity reached'});
+      manualPaperAdmission.add(userId);heldOwner=userId;
 
-      const currentPortfolio = await getPaperPortfolioData(userId);
-      const userAvailableMargin = currentPortfolio.ledger.availableMargin;
+
+      const admissionDb=dbEngine.getRawDatabase();
+      const snapshot=readPaperAdmissionSnapshot(admissionDb,userId);
+      if(snapshot.rows.length+legs.length>PAPER_ADMISSION_ROW_LIMIT)return res.status(409).json({error:'Paper admission history limit reached'});
+      const userAvailableMargin=await modeledPaperAdmissionAvailable(snapshot,PAPER_VIRTUAL_CAPITAL);
+      if(!Number.isFinite(userAvailableMargin)||userAvailableMargin<0)return res.status(409).json({error:'Virtual margin unavailable'});
 
       // Margin Check (BUG 5)
       const marginReq = {
@@ -1067,7 +1083,9 @@ async function startServer() {
       };
 
       const marginResult = await calculateOrderAndBasketMargin(marginReq);
-      if (!marginResult.hasSufficientMargin) {
+      const admissionRequiredMargin=await standalonePaperRequirement(marginReq.legs);
+      if(admissionRequiredMargin>userAvailableMargin)return res.status(400).json({error:'Insufficient modeled standalone virtual margin',admissionRequiredMargin,admissionAvailableMargin:userAvailableMargin});
+      if (marginResult.hasSufficientMargin!==true||!Number.isFinite(marginResult.requiredMarginWithCushion)||marginResult.requiredMarginWithCushion<0||marginResult.requiredMarginWithCushion>userAvailableMargin) {
         return res.status(400).json({
           error: `Insufficient virtual margin for paper trade. Required: ₹${marginResult.requiredMarginWithCushion.toLocaleString('en-IN')}, Available: ₹${userAvailableMargin.toLocaleString('en-IN')}`,
           marginResult
@@ -1075,11 +1093,11 @@ async function startServer() {
       }
 
       // Generate ONE strategyGroupId for the whole call (BUG 4)
-      const strategyGroupId = `group-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const strategyGroupId = `group-${randomUUID()}`;
       const createdPositions: PaperPosition[] = [];
 
       for (const l of legs) {
-        const posId = `pos-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        const posId = `pos-${randomUUID()}`;
         const lotSize = Number(l.lotSize) || 50;
         const totalQty = (Number(l.quantity) || 1) * lotSize;
         const entryPrice = Number(l.currentLtp) || 100; // BUG 1 FIX: entryPrice = currentLtp!
@@ -1109,45 +1127,54 @@ async function startServer() {
         createdPositions.push(pos);
       }
 
-      dbEngine.createPaperPositionsAtomically(createdPositions,userId);
+      if(getUserFromRequest(req)?.id!==userId)return res.status(401).json({error:'Session changed before paper admission'});
+      commitUnchangedPaperAdmission(admissionDb,userId,snapshot.digest,createdPositions.length,()=>dbEngine.createPaperPositionsAtomically(createdPositions,userId));
       updatePaperPositionsMTM(userId);
       res.json({
         success: true,
         strategyGroupId,
         positions: createdPositions,
+        admissionRequiredMargin,admissionAvailableMargin:userAvailableMargin,
+        admissionModel:'MODELED_STANDALONE_NO_HEDGE_CREDIT',
         marginResult
       });
     } catch (err: any) {
-      console.error('Error in /api/paper-trading/start:', err);
-      res.status(500).json({ error: err.message });
-    }
+      console.error('Error in /api/paper-trading/start');
+      res.status(503).json({error:'Paper admission unavailable; refresh portfolio'});
+    }finally{if(heldOwner)manualPaperAdmission.delete(heldOwner);}
   });
 
   // POST /api/paper-trading/close/:id - closes single leg
   app.post(['/api/paper-trading/close', '/api/paper-trading/close/:id'], async (req, res) => {
     try {
       const user = getUserFromRequest(req);
-      const userId = user ? user.id : null;
+      const userId = user?.id;
+      if (!userId) return res.status(401).json({error:'Authentication required'});
       const id = req.params.id || req.body?.id;
-      if (!id) {
-        return res.status(400).json({ error: 'Position ID is required' });
+      if (!paperId(id)) {
+        return res.status(400).json({ error: 'Valid position ID is required' });
       }
 
       const exitPriceParam = req.body?.exitPrice;
-      const closeReasonParam = req.body?.reason || 'Manual Square Off';
+      const closeReasonParam = req.body?.reason ?? 'Manual Square Off';
+      if(!paperReason(closeReasonParam)||(exitPriceParam!==undefined&&!paperPremium(exitPriceParam)))return res.status(400).json({error:'Invalid paper exit premium or reason'});
 
       const pos = dbEngine.getPaperPositionById(id, userId);
       if (!pos || pos.status !== 'OPEN') {
         return res.status(404).json({ error: 'Open paper position not found' });
       }
 
-      const exitPrice = exitPriceParam !== undefined ? Number(exitPriceParam) : pos.currentPrice;
+      const exitPrice = exitPriceParam !== undefined ? exitPriceParam : pos.currentPrice;
+      if(!paperPremium(exitPrice)||!paperPremium(pos.entryPrice)||pos.entryPrice<=0||!Number.isSafeInteger(pos.quantity)||pos.quantity<=0||!['BUY','SELL'].includes(pos.action))return res.status(409).json({error:'Paper position evidence invalid'});
       const pnl = pos.action === 'BUY'
         ? (exitPrice - pos.entryPrice) * pos.quantity
         : (pos.entryPrice - exitPrice) * pos.quantity;
 
+      if(!Number.isFinite(pnl))return res.status(409).json({error:'Paper P&L unavailable'});
       const closed = dbEngine.closePaperPosition(id, exitPrice, Number(pnl.toFixed(2)), closeReasonParam, userId);
       if (closed) {
+        const saved=dbEngine.getPaperPositionById(id,userId);
+        if(saved?.status!=='CLOSED'||saved.exitPrice!==exitPrice||saved.pnl!==Number(pnl.toFixed(2)))return res.status(503).json({error:'Paper close outcome unconfirmed; refresh portfolio'});
         try {
           tradeReviewEngine.recordFromPaperPosition(
             pos,
@@ -1174,18 +1201,22 @@ async function startServer() {
   app.post(['/api/paper-trading/close-group', '/api/paper-trading/close-group/:groupId'], async (req, res) => {
     try {
       const user = getUserFromRequest(req);
-      const userId = user ? user.id : null;
+      const userId = user?.id;
+      if (!userId) return res.status(401).json({error:'Authentication required'});
       const groupId = req.params.groupId || req.body?.groupId;
-      if (!groupId) {
-        return res.status(400).json({ error: 'Group ID is required' });
+      if (!paperId(groupId)) {
+        return res.status(400).json({ error: 'Valid group ID is required' });
       }
 
       const allPositions = dbEngine.loadAllPaperPositions(userId);
       const groupLegs = allPositions.filter(p => (p.strategyGroupId === groupId || p.id === groupId) && p.status === 'OPEN');
-      const reason = req.body?.reason || 'Manual Strategy Close';
+      const reason = req.body?.reason ?? 'Manual Strategy Close';
+      if(!paperReason(reason))return res.status(400).json({error:'Invalid paper close reason'});
+      if(groupLegs.some(p=>!paperPremium(p.currentPrice)||!paperPremium(p.entryPrice)||p.entryPrice<=0||!Number.isSafeInteger(p.quantity)||p.quantity<=0||!['BUY','SELL'].includes(p.action)))return res.status(409).json({error:'Paper group evidence invalid'});
 
       const closed = dbEngine.closePaperGroup(groupId, reason, userId);
       if (closed) {
+        if(!groupLegs.length||groupLegs.some(p=>dbEngine.getPaperPositionById(p.id,userId)?.status!=='CLOSED'))return res.status(503).json({error:'Paper group close outcome unconfirmed; refresh portfolio'});
         for (const leg of groupLegs) {
           try {
             tradeReviewEngine.recordFromPaperPosition(
@@ -1212,32 +1243,25 @@ async function startServer() {
 
   // PATCH or POST risk endpoints (/api/paper-trading/update-sl-target or /api/paper-trading/:id/risk)
   app.all(['/api/paper-trading/update-sl-target', '/api/paper-trading/:id/risk'], async (req, res) => {
-    try {
-      const user = getUserFromRequest(req);
-      const userId = user ? user.id : null;
-      const id = req.params.id || req.body?.id;
-      const { stopLoss, targetPrice } = req.body;
-      const pos = dbEngine.getPaperPositionById(id, userId);
-
-      if (!pos) {
-        return res.status(404).json({ error: 'Paper position not found' });
-      }
-
-      pos.stopLoss = stopLoss !== undefined ? (stopLoss ? Number(stopLoss) : undefined) : pos.stopLoss;
-      pos.targetPrice = targetPrice !== undefined ? (targetPrice ? Number(targetPrice) : undefined) : pos.targetPrice;
-
-      dbEngine.savePaperPosition(pos, userId);
-      res.json({ success: true, position: pos });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
+    if(!['POST','PATCH'].includes(req.method))return res.status(405).json({error:'Use POST or PATCH'});
+    try{
+      const userId=getUserFromRequest(req)?.id;
+      if(!userId)return res.status(401).json({error:'Authentication required'});
+      const id=req.params.id||req.body?.id;
+      if(!paperId(id)||(req.params.id&&req.body?.id!==undefined&&req.body.id!==id))return res.status(400).json({error:'Valid position ID required'});
+      const result=updateOwnedPaperRisk(dbEngine.getRawDatabase(),userId,id,req.body);
+      if(result.status!=='OK')return res.status(result.status==='INVALID'?400:result.status==='NOT_FOUND'?404:503).json({error:'Paper risk update rejected or unconfirmed'});
+      const position=dbEngine.getPaperPositionById(id,userId);
+      if(!position||position.status!=='OPEN'||(position.stopLoss??null)!==result.stopLoss||(position.targetPrice??null)!==result.targetPrice)return res.status(503).json({error:'Paper risk update unconfirmed; refresh portfolio'});
+      res.json({success:true,position});
+    }catch{return res.status(503).json({error:'Paper risk update unavailable'});}
   });
 
   app.post('/api/paper-trading/reset', async (req, res) => {
     try {
       const user = getUserFromRequest(req);
-      const userId = user ? user.id : null;
-      if (!userId) return res.status(401).json({ error: 'Authentication required' });
+      const userId = user?.id;
+      if (!userId) return res.status(401).json({error:'Authentication required'});
       dbEngine.clearUserPaperPositions(userId);
       const portfolio = await getPaperPortfolioData(userId);
       res.json({ success: true, portfolio });

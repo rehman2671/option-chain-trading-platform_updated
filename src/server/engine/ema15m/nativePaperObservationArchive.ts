@@ -89,15 +89,16 @@ export async function captureNativePaperObservation(db:Database.Database,p:Verif
 }
 /** Historical owner-only observation history, never a current mark or a
  * live authority. No broker account identity or credentials returned. */
-export function readNativePaperObservations(db:Database.Database,p:VerifiedPrincipal,scenarioId:string,now=Date.now()){
- if(!p||!id(p.userId)||!id(scenarioId)||!clock(now))return deny('INVALID','INVALID_READ_REQUEST');
+export function readNativePaperObservations(db:Database.Database,p:VerifiedPrincipal,scenarioId:string,now=Date.now(),limit=100){
+ if(!p||!id(p.userId)||!id(scenarioId)||!clock(now)||!Number.isSafeInteger(limit)||limit<1||limit>2000)return deny('INVALID','INVALID_READ_REQUEST');
  try{return db.transaction(()=>{
   const scenario=readPositionalPaperScenario(db,p,scenarioId,undefined,now);
   if(scenario.status!=='OK')return deny('DENIED','SCENARIO_UNAVAILABLE');
-  const rows=db.prepare('SELECT snapshot_at,revision,tail_hash,instrument_key,observation_json FROM native_paper_observation_v1 WHERE owner_id=? AND scenario_id=? ORDER BY snapshot_at DESC LIMIT 100').all(p.userId,scenarioId) as {snapshot_at:string;revision:number;tail_hash:string;instrument_key:string;observation_json:string}[];
+  const rows=db.prepare('SELECT snapshot_at,revision,tail_hash,instrument_key,observation_json FROM native_paper_observation_v1 WHERE owner_id=? AND scenario_id=? ORDER BY snapshot_at DESC LIMIT ?').all(p.userId,scenarioId,limit) as {snapshot_at:string;revision:number;tail_hash:string;instrument_key:string;observation_json:string}[];
   const opening=scenario.journal.entries[0]?.event;
   if(opening?.kind!=='OPEN_PAPER_NRML')return deny('UNAVAILABLE','STORED_SCENARIO_INVALID');
   const observations=[];
+  let last=Infinity;
   for(const r of rows){
    if(typeof r.observation_json!=='string'||r.observation_json.length>4096||!Number.isSafeInteger(r.revision)||r.revision<1||r.revision>scenario.revision||scenario.journal.entries[r.revision-1]?.hash!==r.tail_hash||r.instrument_key!==opening.instrumentKey)return deny('UNAVAILABLE','STORED_OBSERVATION_INVALID');
    const q=JSON.parse(r.observation_json) as NativePaperObservation;
@@ -105,7 +106,14 @@ export function readNativePaperObservations(db:Database.Database,p:VerifiedPrinc
      !positive(q.lastPrice)||!positive(q.bid)||!positive(q.ask)||q.bid>q.ask||!qty(q.bidQty)||!qty(q.askQty)||
      !Number.isFinite(ts(q.snapshotAt))||!Number.isFinite(ts(q.lastTradeAt))||!Number.isFinite(ts(q.receivedAt))||
      ts(q.lastTradeAt)>ts(q.snapshotAt)||ts(q.snapshotAt)>ts(q.receivedAt)||ts(q.receivedAt)>now||ts(q.receivedAt)-ts(q.snapshotAt)>10000||ts(q.receivedAt)-ts(q.lastTradeAt)>30000||
-     typeof q.fullResidualBidDepth!=='boolean')return deny('UNAVAILABLE','STORED_OBSERVATION_INVALID');
+     typeof q.fullResidualBidDepth!=='boolean'||ts(q.snapshotAt)>=last||ts(q.snapshotAt)<ts(opening.at)||ist(ts(q.snapshotAt))>opening.expiry||
+     ts(q.receivedAt)<ts(scenario.journal.entries[r.revision-1].event.at))return deny('UNAVAILABLE','STORED_OBSERVATION_INVALID');
+   const window=scenario.declaredSessions.find(x=>x.sessionDate===ist(ts(q.snapshotAt)));
+   if(!window||ts(q.snapshotAt)<ts(window.openAt)||ts(q.receivedAt)>=ts(window.closeAt))return deny('UNAVAILABLE','STORED_OBSERVATION_SESSION_INVALID');
+   let remaining=opening.quantity;
+   for(const e of scenario.journal.entries.slice(0,r.revision))if(e.event.kind==='SIMULATED_EXIT_FILL')remaining-=e.event.quantity;
+   if(!qty(remaining)||q.fullResidualBidDepth!==(q.bidQty>=remaining))return deny('UNAVAILABLE','STORED_OBSERVATION_DEPTH_INVALID');
+   last=ts(q.snapshotAt);
    observations.push({revision:r.revision,observation:{instrumentKey:q.instrumentKey,snapshotAt:q.snapshotAt,lastTradeAt:q.lastTradeAt,receivedAt:q.receivedAt,
     lastPrice:q.lastPrice,bid:q.bid,ask:q.ask,bidQty:q.bidQty,askQty:q.askQty,source:q.source,fullResidualBidDepth:q.fullResidualBidDepth}});
   }

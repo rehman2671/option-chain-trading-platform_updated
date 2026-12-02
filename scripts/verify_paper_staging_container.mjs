@@ -40,11 +40,13 @@ const auth=JSON.parse(login.body);
 if(auth.success!==true||auth.user?.role!=='SUPERADMIN'||!auth.token)
   throw Error('PAPER_CONTAINER_ADMIN_NOT_AUTHENTICATED');
 const token=auth.token;
+// Manual paper admission now creates UUID v4 IDs; preserve the exact ledger check.
+const validPositionId=id=>typeof id==='string'&&/^pos-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
 const broker=await call('/api/upstox/set-token','POST',{accessToken:'FAKE'},token);
 if(broker.status!==403)throw Error('PAPER_CONTAINER_BROKER_TOKEN_ROUTE_OPEN');
 if(existsSync(resultPath)){
   const id=readFileSync(resultPath,'utf8').trim();
-  if(!/^pos-[\d-]+$/.test(id))throw Error('PAPER_CONTAINER_INVALID_PERSISTED_TEST_ID');
+  if(!validPositionId(id))throw Error('PAPER_CONTAINER_INVALID_PERSISTED_TEST_ID');
   const p=await call('/api/paper-trading/portfolio','GET',undefined,token);
   if(p.status!==200||
      !JSON.parse(p.body).closedPositions.some(x=>x.id===id&&x.status==='CLOSED'))
@@ -62,6 +64,7 @@ if(existsSync(resultPath)){
   if(!o.success||o.positions?.length!==1||o.positions[0].status!=='OPEN')
     throw Error('PAPER_CONTAINER_VIRTUAL_BUY_NOT_CREATED');
   const id=o.positions[0].id;
+  if(!validPositionId(id))throw Error('PAPER_CONTAINER_INVALID_CREATED_TEST_ID');
   const close=await call('/api/paper-trading/close/'+encodeURIComponent(id),
     'POST',{exitPrice:110,reason:'Container synthetic paper close'},token);
   if(close.status!==200)throw Error('PAPER_CONTAINER_VIRTUAL_CLOSE_REJECTED');
