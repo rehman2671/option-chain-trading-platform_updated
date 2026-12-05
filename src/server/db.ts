@@ -1028,14 +1028,14 @@ class DatabaseEngine {
           `SELECT id, strategy_group_id, leg_label, symbol, strategy_name, strike_price, option_type, action, quantity, lot_size, entry_price, current_price, pnl, stop_loss, target_price, status, opened_at, closed_at, exit_price, close_reason, expiry, user_id 
            FROM paper_positions 
            WHERE user_id = ? 
-           ORDER BY opened_at DESC 
+           ORDER BY opened_at DESC, id DESC 
            LIMIT ? OFFSET ?`
         ).all(userId, clampedLimit, safeOffset) as any[];
       } else {
         rows = this.db.prepare(
           `SELECT id, strategy_group_id, leg_label, symbol, strategy_name, strike_price, option_type, action, quantity, lot_size, entry_price, current_price, pnl, stop_loss, target_price, status, opened_at, closed_at, exit_price, close_reason, expiry, user_id 
            FROM paper_positions 
-           ORDER BY opened_at DESC 
+           ORDER BY opened_at DESC, id DESC 
            LIMIT ? OFFSET ?`
         ).all(clampedLimit, safeOffset) as any[];
       }
