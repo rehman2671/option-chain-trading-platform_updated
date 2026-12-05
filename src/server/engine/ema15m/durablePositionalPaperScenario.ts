@@ -122,6 +122,7 @@ function simulatedCashFlow(s:Scenario){
   const e=row.event;if(e.kind!=='SIMULATED_EXIT_FILL')continue;
   exited+=e.quantity;proceeds+=BigInt(Math.floor(e.bid*100))*BigInt(e.quantity);
  }
+ if(!Number.isSafeInteger(exited)||exited<0||exited>opening.quantity)return null;
  const debit=entryPaise*BigInt(opening.quantity),gross=proceeds-entryPaise*BigInt(exited);
  if([debit,proceeds,gross].some(x=>x>BigInt(Number.MAX_SAFE_INTEGER)||x< -BigInt(Number.MAX_SAFE_INTEGER)))return null;
  return {assumedOpeningDebitPaise:Number(debit),simulatedExitProceedsPaise:Number(proceeds),simulatedGrossClosedPnlPaise:Number(gross),
@@ -198,18 +199,62 @@ export function readPositionalPaperScenario(db:Database.Database,p:VerifiedPrinc
  })();}catch{return fail('UNAVAILABLE','SCENARIO_READ_UNAVAILABLE');}
 }
 
+const exposureHorizon=['1W','2W','4W','8W'] as const;
+type ExposureHorizon=typeof exposureHorizon[number];
+type ExposureTotals={scenarioCount:number;openScenarios:number;closedScenarios:number;assumedOpeningDebitPaise:bigint;simulatedExitProceedsPaise:bigint;simulatedGrossClosedPnlPaise:bigint;remainingPremiumCostPaise:bigint};
+const emptyExposure=():ExposureTotals=>({scenarioCount:0,openScenarios:0,closedScenarios:0,assumedOpeningDebitPaise:0n,simulatedExitProceedsPaise:0n,simulatedGrossClosedPnlPaise:0n,remainingPremiumCostPaise:0n});
+const exposureFlags={source:'VALIDATED_HYPOTHETICAL_SCENARIO_JOURNALS' as const,sharedCapitalLedger:false as const,feesVerified:false as const,calendarAuthenticated:false as const,actualRealizedPnlPaise:null,brokerMarginPaise:null,capitalReleaseAuthorized:false as const,orderAuthorized:false as const};
+function publicExposure(t:ExposureTotals){
+ const {assumedOpeningDebitPaise,simulatedExitProceedsPaise,simulatedGrossClosedPnlPaise,remainingPremiumCostPaise,...counts}=t;
+ const amounts=[assumedOpeningDebitPaise,simulatedExitProceedsPaise,simulatedGrossClosedPnlPaise,remainingPremiumCostPaise];
+ if(amounts.some(x=>x>BigInt(Number.MAX_SAFE_INTEGER)||x< -BigInt(Number.MAX_SAFE_INTEGER))||
+  assumedOpeningDebitPaise<0n||simulatedExitProceedsPaise<0n||remainingPremiumCostPaise<0n||
+  simulatedExitProceedsPaise-assumedOpeningDebitPaise+remainingPremiumCostPaise!==simulatedGrossClosedPnlPaise)
+  throw Error('EXPOSURE_TOTAL_INVALID');
+ return {...counts,assumedOpeningDebitPaise:Number(assumedOpeningDebitPaise),simulatedExitProceedsPaise:Number(simulatedExitProceedsPaise),
+  simulatedGrossClosedPnlPaise:Number(simulatedGrossClosedPnlPaise),remainingPremiumCostPaise:Number(remainingPremiumCostPaise)};
+}
+function addExposure(t:ExposureTotals,flow:NonNullable<ReturnType<typeof simulatedCashFlow>>){
+ t.scenarioCount++;
+ if(flow.remainingPremiumCostPaise>0)t.openScenarios++;else t.closedScenarios++;
+ t.assumedOpeningDebitPaise+=BigInt(flow.assumedOpeningDebitPaise);
+ t.simulatedExitProceedsPaise+=BigInt(flow.simulatedExitProceedsPaise);
+ t.simulatedGrossClosedPnlPaise+=BigInt(flow.simulatedGrossClosedPnlPaise);
+ t.remainingPremiumCostPaise+=BigInt(flow.remainingPremiumCostPaise);
+}
+/** Read-only capital evidence over a single owner snapshot. Offline scenarios
+ * can overlap and are not a shared funded account; no margin or release authority. */
 export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrincipal,now=Date.now()){
  if(!Number.isSafeInteger(now)||now<=0)return fail('INVALID','INVALID_CLOCK');
  try{return db.transaction(()=>{
   if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
   const rows=db.prepare('SELECT scenario_id,revision,tail_hash,payload_json FROM positional_paper_scenario_v1 WHERE owner_id=? ORDER BY scenario_id LIMIT 101').all(p.userId) as (Row&{scenario_id:string})[];
   if(rows.length>100)return fail('UNAVAILABLE','SCENARIO_LIMIT_INVALID');
+  const total=emptyExposure(),byHorizon=new Map<ExposureHorizon,ExposureTotals>(exposureHorizon.map(h=>[h,emptyExposure()]));
+  let invalidCount=0;
   const items=rows.map(r=>{
-   const s=decode(r,p.userId,r.scenario_id,now);
-   return s?{scenarioId:r.scenario_id,revision:r.revision,tailHash:r.tail_hash,horizon:s.horizon,optionType:s.optionType,
-    status:'STORED_SIMULATION'}:{scenarioId:r.scenario_id,status:'UNAVAILABLE'};
+   try{
+    const s=id(r.scenario_id)?decode(r,p.userId,r.scenario_id,now):null;
+    const flow=s?simulatedCashFlow(s):null;
+    if(!s||!flow)throw Error('SCENARIO_INVALID');
+    const opening=s.journal.entries[0].event;
+    if(opening.kind!=='OPEN_PAPER_NRML')throw Error('SCENARIO_INVALID');
+    const lifecycle=replayAdaptivePositionalPaperJournal(s.journal,new Date(now).toISOString(),s.policy,s.sessions);
+    if(lifecycle.status==='INVALID_JOURNAL'||lifecycle.journalTailHash!==r.tail_hash||
+      lifecycle.paperRemainingQuantity!==opening.quantity-flow.simulatedExitedQuantity)throw Error('SCENARIO_EXPOSURE_INVALID');
+    addExposure(total,flow);addExposure(byHorizon.get(s.horizon)!,flow);
+    return {scenarioId:r.scenario_id,revision:r.revision,tailHash:r.tail_hash,horizon:s.horizon,optionType:s.optionType,
+     status:'STORED_SIMULATION',lifecycleStatus:lifecycle.status,remainingQuantity:lifecycle.paperRemainingQuantity,simulatedCashFlow:flow};
+   }catch{invalidCount++;return {scenarioId:r.scenario_id,status:'UNAVAILABLE'};}
   });
-  return {...AUTH,status:'OK' as const,items};
+  let exposure;
+  if(invalidCount)exposure={...exposureFlags,status:'UNAVAILABLE' as const,reason:'INCOMPLETE_SCENARIO_EVIDENCE',invalidCount,totals:null,byHorizon:null};
+  else{
+   try{exposure={...exposureFlags,status:'HYPOTHETICAL_COMPLETE' as const,reason:null,invalidCount:0,totals:publicExposure(total),
+    byHorizon:exposureHorizon.map(horizon=>({horizon,...publicExposure(byHorizon.get(horizon)!)}))};}
+   catch{exposure={...exposureFlags,status:'UNAVAILABLE' as const,reason:'EXPOSURE_TOTAL_INVALID',invalidCount:0,totals:null,byHorizon:null};}
+  }
+  return {...AUTH,status:'OK' as const,items,exposure};
  })();}catch{return fail('UNAVAILABLE','SCENARIO_LIST_UNAVAILABLE');}
 }
 

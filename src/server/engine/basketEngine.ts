@@ -10,7 +10,7 @@ import { dbEngine } from '../db.js';
 import { globalMarketFeed } from './marketFeed.js';
 import { activeProvider } from './providers/index.js';
 import { killSwitchEngine } from '../../quant/risk/killSwitch.js';
-import { legacyExecutionBlock, validBasketLegs } from '../release/legacyExecutionContainment.js';
+import { legacyExecutionBlock, validBasketLegs, basketFullyFilled } from '../release/legacyExecutionContainment.js';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -164,9 +164,9 @@ export class BasketExecutionEngine {
         product: leg.product || 'NRML'
       })),
       userAvailableMargin: availableUserMargin
-    }, brokerProvider);
+    }, isDryRun ? undefined : brokerProvider);
 
-    if (!marginReq.hasSufficientMargin) {
+    if (!marginReq.hasSufficientMargin || !Number.isFinite(marginReq.requiredMarginWithCushion) || marginReq.requiredMarginWithCushion<0 || marginReq.requiredMarginWithCushion>availableUserMargin) {
       const failedRecord: BasketOrderRecord = {
         id: basketId,
         strategyId,
@@ -203,7 +203,7 @@ export class BasketExecutionEngine {
         const totalQty = leg.quantity * leg.lotSize;
         legExecutions.push({
           legId: leg.id,
-          orderId: `sim-${Date.now()}-${sequenceCounter}`,
+          orderId: `sim-${basketId}-${sequenceCounter}`,
           strikePrice: leg.strikePrice,
           type: leg.type,
           action: leg.action,
@@ -225,16 +225,16 @@ export class BasketExecutionEngine {
         createdAt,
         completedAt: new Date().toISOString(),
         legs: legExecutions,
-        marginRequired: marginReq.basketMargin,
+        marginRequired: marginReq.requiredMarginWithCushion,
         marginAvailable: availableUserMargin,
-        fallbackActionTriggered: 'DRY_RUN_MODE: Order validated & simulated in Dry Run mode. No real orders sent to exchange.',
+        fallbackActionTriggered: 'DRY_RUN_MODE: Simulation record only; no exchange orders, paper positions or capital reservation created.',
         reconciliationStatus: 'IN_SYNC',
         reconciliationNotes: 'Simulated fills matched with strategy parameters.'
       };
 
       dbEngine.saveBasketOrder(dryRunRecord, userId);
       const persisted = userId ? dbEngine.getBasketOrderForUser(basketId,userId) : null;
-      if (!persisted || persisted.status!=='COMPLETED' || persisted.legs.length!==dryRunRecord.legs.length) return {...dryRunRecord,status:'FAILED',reconciliationStatus:'MISMATCH_DETECTED',reconciliationNotes:'Simulation ledger persistence unconfirmed'};
+      if (!persisted || !basketFullyFilled(persisted,legs) || persisted.legs.some((l,i)=>l.orderId!==dryRunRecord.legs[i]?.orderId||l.avgFillPrice!==dryRunRecord.legs[i]?.avgFillPrice)) return {...dryRunRecord,status:'FAILED',reconciliationStatus:'MISMATCH_DETECTED',reconciliationNotes:'Simulation ledger persistence unconfirmed'};
       this.activeBaskets.set(basketId, dryRunRecord);
       return persisted;
     }
