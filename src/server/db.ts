@@ -12,6 +12,7 @@ import {initNotificationDeliveryLedger} from './engine/notificationDeliveryLedge
 import {initOwnerCapitalReview,reviewOwnerCapital,type OwnerCapitalReviewProvider,type OwnerCapitalReview} from './release/ownerCapitalReview.js';
 import {reconcileOwnerPreparedOrder,type OwnerRecoveryProvider} from './release/ownerOrderRecovery.js';
 import {inspectPreparedEntries} from './release/entryPreparationJournal.js';
+import {inspectCapitalReservations} from './release/capitalReservationLedger.js';
 import {initAuthenticatedCandidateJournal,prepareAuthenticatedCandidate,type AuthenticatedCandidateInput} from './release/authenticatedCandidateJournal.js';
 import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './release/serverBrokerOwnerBinding.js';
 import fs from 'fs';
@@ -2931,7 +2932,9 @@ class DatabaseEngine {
       const binding=resolveServerBrokerOwnerBinding(principal,this.getUserSessionVersion(principal.userId),
         connection,process.env.BROKER_PREPARATION_OWNER_MAP,now);
       if(!binding)return null;
-      return inspectPreparedEntries(this.db!,binding.accountId,binding.ownerId);
+      const recovery=inspectPreparedEntries(this.db!,binding.accountId,binding.ownerId);
+      const reservationEvidence=inspectCapitalReservations(this.db!,binding.accountId,binding.ownerId,now);
+      return {...recovery,reservationEvidence};
     })();}catch{return null;}
   }
 
