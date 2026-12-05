@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup} from '../engine/paperPortfolioIntegrity.js';
+import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from '../engine/paperPortfolioIntegrity.js';
 import {modeledPaperAdmissionAvailable} from '../engine/paperAdmissionSnapshot.js';
 function fixture(){
  const db=new Database(':memory:');
@@ -67,5 +67,52 @@ test('oversized owner ledger fails closed without preventing a bounded exact gro
   db.transaction(()=>{for(let i=0;i<1000;i++)insert(db,'history-'+i,'a','history','CLOSED');})();
   assert.throws(()=>readPaperPortfolioEvidence(db,'a'),/HISTORY_LIMIT/);
   assert.equal(closeOwnedPaperGroup(db,'a','close-me','operator close').length,1);
+ }finally{db.close();}
+});
+
+test('single close uses owner scope, labels hypothetical overrides and computes exact signed P&L',()=>{
+ const db=fixture();
+ try{
+  insert(db,'buy','a','g','OPEN',999,'BUY',0);
+  insert(db,'sell','a','g','OPEN',999,'SELL',80);
+  insert(db,'foreign','b','g');
+  assert.equal(closeOwnedPaperLeg(db,'a','foreign','close'),null);
+  const buy=closeOwnedPaperLeg(db,'a','buy','close');
+  assert.equal(buy?.source,'STORED_MODELED_MARK');assert.equal(buy?.pnl,-5000);
+  const sell=closeOwnedPaperLeg(db,'a','sell','hypothetical',70);
+  assert.equal(sell?.source,'CALLER_HYPOTHETICAL_PREMIUM');assert.equal(sell?.pnl,1500);
+  assert.equal(closeOwnedPaperLeg(db,'a','sell','repeat'),null);
+  assert.throws(()=>closeOwnedPaperLeg(db,'GLOBAL','foreign','close'),/INVALID_REQUEST/);
+  assert.equal(db.prepare("SELECT status FROM paper_positions WHERE id='foreign'").pluck().get(),'OPEN');
+ }finally{db.close();}
+});
+test('single settlement readback tampering rolls back the whole close',()=>{
+ const db=fixture();
+ try{
+  insert(db,'leg','a','g');
+  db.exec("CREATE TRIGGER alter_close AFTER UPDATE OF status ON paper_positions BEGIN UPDATE paper_positions SET close_reason='tampered' WHERE id=NEW.id; END");
+  assert.throws(()=>closeOwnedPaperLeg(db,'a','leg','close'),/WRITE_UNCONFIRMED/);
+  assert.equal(db.prepare("SELECT status FROM paper_positions WHERE id='leg'").pluck().get(),'OPEN');
+ }finally{db.close();}
+});
+test('owner reset verifies removal, preserves other account and historical receipts, and rejects wildcard',()=>{
+ const db=fixture();
+ try{
+  insert(db,'one','a','g');insert(db,'two','a','g','CLOSED');insert(db,'other','b','g');
+  db.exec("CREATE TABLE paper_admission_receipts_v1(owner TEXT,request_key TEXT); INSERT INTO paper_admission_receipts_v1 VALUES('a','historical')");
+  assert.throws(()=>resetOwnedPaperPositions(db,'GLOBAL'),/INVALID_OWNER/);
+  assert.equal(resetOwnedPaperPositions(db,'a'),2);
+  assert.equal(resetOwnedPaperPositions(db,'a'),0);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM paper_positions WHERE user_id='b'").pluck().get(),1);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM paper_admission_receipts_v1 WHERE owner='a'").pluck().get(),1);
+ }finally{db.close();}
+});
+test('owner reset rolls back when trigger suppresses a deletion',()=>{
+ const db=fixture();
+ try{
+  insert(db,'one','a','g');insert(db,'two','a','g');
+  db.exec("CREATE TRIGGER skip_delete BEFORE DELETE ON paper_positions WHEN OLD.id='two' BEGIN SELECT RAISE(IGNORE); END");
+  assert.throws(()=>resetOwnedPaperPositions(db,'a'),/WRITE_UNCONFIRMED/);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM paper_positions WHERE user_id='a'").pluck().get(),2);
  }finally{db.close();}
 });
