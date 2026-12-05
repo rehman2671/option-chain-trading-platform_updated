@@ -4,6 +4,7 @@
  */
 
 import Database from 'better-sqlite3';
+import {initPaperAdmissionReceipts} from './engine/paperAdmissionReceipts.js';
 import {initNativePaperObservationWorker} from './engine/ema15m/nativePaperObservationWorker.js';
 import {initNativePaperObservationArchive} from './engine/ema15m/nativePaperObservationArchive.js';
 import {initAdaptivePaperSignalEntry} from './engine/ema15m/adaptivePaperSignalEntry.js';
@@ -97,6 +98,7 @@ class DatabaseEngine {
       initAdaptivePaperSignalEntry(this.db);
       initNativePaperObservationArchive(this.db);
       initNativePaperObservationWorker(this.db);
+      initPaperAdmissionReceipts(this.db);
       this.ensureAutoIndexes();
       this.seedQuantFeatureHistoryIfEmpty();
       this.syncConfiguredUsersFromEnv();
