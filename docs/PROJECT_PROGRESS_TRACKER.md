@@ -1,5 +1,8 @@
 # Project progress tracker — DeltaChain AI
 
+## 2026-12-06 — P0 durable capital reservation and order-intent integrity (CI pending)
+Independent follow-up based on merged #167 8c31b386fe002c326a61a0106efbd49824f3c9c1; #168/#169 still open, paper staging and static checks passed, remaining regressions running. [Detailed work package](MEGA_BATCH_DURABLE_LEDGER_INTEGRITY.md): bounded validated account reservation snapshots, BigInt accounting, exact mutation readback with rollback, owner-bound local held/unknown evidence, corrupt intent state rejection and immutable identity readback, five regression cases including two SQLite connections and reopen. No dispatch, actual broker capital, release authority or live interlock changes. Shared multi-route capital ledger and verified external evidence remain pending. P01-06/09/10/14/15/19/26/28/35/45/46/47/50 and P05-01–03/16/21/31–33/36–40/44 partial impact only; P01 baseline 12 scoped merged/38 partial/0 untouched unchanged. 50–100 fully accepted task target not met. Fresh CI required.
+
 Updated 2026-11-25 (IST). Canonical scope: [Master project plan](PROJECT_MASTER_PLAN.md). Detailed critical repair ledger: [Mega Phase 01](MEGA_PHASE_01_CRITICAL_REPAIR.md).
 
 ## Verified repository baseline
