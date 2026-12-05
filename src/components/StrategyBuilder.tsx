@@ -2,7 +2,7 @@
  * Multi-Leg Strategy Builder, Payoff Analyzer, Section 5A Margin Gate & Section 5B Basket Executor
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { StrategyLeg, OptionChainSnapshot, MarginCheckResult, BasketOrderRecord, PayoffDataPoint } from '../types.js';
 import { calculateEuropeanOptionGreeks, calculateAmericanOptionGreeks } from '../server/engine/blackScholes.js';
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, ReferenceLine, CartesianGrid } from 'recharts';
@@ -167,57 +167,37 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
   };
 
   const [isExecutingPaper, setIsExecutingPaper] = useState(false);
+  const paperInFlight=useRef(false);
   const [paperFeedback, setPaperFeedback] = useState<{ type: 'success' | 'error'; message: string; groupId?: string } | null>(null);
 
   const handleExecutePaperStrategy = async () => {
-    if (selectedLegs.length === 0 || !snapshot) return;
-    setIsExecutingPaper(true);
-    setPaperFeedback(null);
-    try {
-      const strategyName = selectedLegs.length === 1 ? `Single ${selectedLegs[0].type}` : `Multi-Leg Strategy (${selectedLegs.length} legs)`;
-      const res = await apiFetch('/api/paper-trading/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          symbol: snapshot.symbol,
-          strategyName,
-          legs: selectedLegs.map(leg => ({
-            type: leg.type,
-            action: leg.action,
-            strikePrice: leg.strikePrice,
-            expiry: leg.expiry,
-            quantity: leg.quantity,
-            lotSize: leg.lotSize,
-            currentLtp: leg.currentLtp,
-            legLabel: leg.customLabel || `${leg.action} ${leg.type} ${leg.strikePrice}`,
-            product: productType
-          }))
-        })
+    if(selectedLegs.length===0||!snapshot||paperInFlight.current)return;
+    paperInFlight.current=true;
+    setIsExecutingPaper(true);setPaperFeedback(null);
+    let key:string|undefined;
+    try{
+      key=globalThis.crypto.randomUUID();
+      const strategyName=selectedLegs.length===1?`Single ${selectedLegs[0].type}`:`Multi-Leg Strategy (${selectedLegs.length} legs)`;
+      const res=await apiFetch('/api/paper-trading/start',{
+        method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},
+        body:JSON.stringify({symbol:snapshot.symbol,strategyName,legs:selectedLegs.map(leg=>({
+          type:leg.type,action:leg.action,strikePrice:leg.strikePrice,expiry:leg.expiry,quantity:leg.quantity,
+          lotSize:leg.lotSize,currentLtp:leg.currentLtp,legLabel:leg.customLabel||`${leg.action} ${leg.type} ${leg.strikePrice}`,product:productType
+        }))})
       });
-
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        setPaperFeedback({
-          type: 'error',
-          message: data.error || 'Margin shortfall or execution error'
-        });
-      } else {
-        setPaperFeedback({
-          type: 'success',
-          message: `Strategy Executed in Paper Trading Terminal! (${selectedLegs.length} legs placed)`,
-          groupId: data.strategyGroupId
-        });
-        onUpdateLegs([]); // Clear legs on success per A3 requirement
+      const data=await res.json();
+      if(!res.ok||!data.success){
+        setPaperFeedback({type:'error',message:res.status>=500?`Outcome uncertain. Refresh portfolio; do not resubmit blindly. Receipt key: ${key}`:(data.error||'Paper admission rejected')});
+      }else{
+        const receipt=data.receipt;
+        if(receipt?.requestKey!==key||receipt.status!=='HISTORICAL_PAPER_ADMISSION'||receipt.strategyGroupId!==data.strategyGroupId)
+          throw Error('Admission receipt unconfirmed');
+        setPaperFeedback({type:'success',message:data.replayed?'Historical admission confirmed; refresh current portfolio.':`Paper strategy accepted (${receipt.positionIds.length} legs). Receipt: ${key}`,groupId:data.strategyGroupId});
+        onUpdateLegs([]);
       }
-    } catch (e: any) {
-      console.error('Error executing paper strategy:', e);
-      setPaperFeedback({
-        type: 'error',
-        message: e.message || 'Error executing paper strategy'
-      });
-    } finally {
-      setIsExecutingPaper(false);
-    }
+    }catch{
+      setPaperFeedback({type:'error',message:key?`Outcome uncertain. Refresh portfolio; do not resubmit blindly. Receipt key: ${key}`:'Could not create admission request key; no request sent.'});
+    }finally{paperInFlight.current=false;setIsExecutingPaper(false);}
   };
 
   // Portfolio Greeks Sum
