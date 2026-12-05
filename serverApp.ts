@@ -19,6 +19,7 @@ import type {NativePaperQuoteProvider} from './src/server/engine/ema15m/nativePa
 import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.js';
 import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLeg} from './src/server/engine/paperManualMutation.js';
 import {randomUUID} from 'node:crypto';
+import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup} from './src/server/engine/paperPortfolioIntegrity.js';
 import {readPaperAdmissionSnapshot,modeledPaperAdmissionAvailable,standalonePaperRequirement,commitUnchangedPaperAdmission,PAPER_ADMISSION_ROW_LIMIT} from './src/server/engine/paperAdmissionSnapshot.js';
 import { globalBasketEngine } from './src/server/engine/basketEngine.js';
@@ -981,8 +982,20 @@ async function startServer() {
 
   // BUG 6 & BUG 5: /start endpoint replaces /order with margin gate and multi-leg group placement
   const manualPaperAdmission=new Set<string>();
+  app.get('/api/paper-trading/admissions/:key', expensiveApiLimiter, (req,res)=>{
+    res.setHeader('Cache-Control','no-store');
+    const owner=getUserFromRequest(req)?.id;
+    if(!owner)return res.status(401).json({error:'Authentication required'});
+    if(!validPaperRequestKey(req.params.key))return res.status(400).json({error:'Invalid admission request key'});
+    try{
+      const receipt=readPaperAdmissionReceipt(dbEngine.getRawDatabase(),owner,req.params.key);
+      if(!receipt)return res.status(404).json({error:'No historical paper admission receipt found'});
+      return res.json({receipt});
+    }catch{return res.status(503).json({error:'Paper admission receipt unavailable'});}
+  });
   app.post('/api/paper-trading/start', async (req, res) => {
     let heldOwner:string|undefined;
+    let requestKey:string|undefined;
     try {
       const user = getUserFromRequest(req);
       const userId = user?.id;
@@ -991,6 +1004,15 @@ async function startServer() {
       if(!Array.isArray(legs)||legs.length<1||legs.length>20||legs.some(l=>!validManualPaperLeg(l))||
        (strategyName!==undefined&&(!paperReason(strategyName)))||(symbol!==undefined&&(typeof symbol!=='string'||!/^[A-Z0-9:_-]{1,40}$/.test(symbol))))
         return res.status(400).json({error:'Invalid paper strategy, product, quantity, lot, strike or premium'});
+      res.setHeader('Cache-Control','no-store');
+      const suppliedKey=req.get('Idempotency-Key');
+      if(suppliedKey!==undefined&&!validPaperRequestKey(suppliedKey))return res.status(400).json({error:'Invalid admission request key'});
+      requestKey=suppliedKey;
+      const requestHash=requestKey?paperAdmissionRequestHash(symbol,strategyName,legs):undefined;
+      if(requestKey&&requestHash){
+        const prior=checkPaperAdmissionReceipt(dbEngine.getRawDatabase(),userId,requestKey,requestHash);
+        if(prior)return res.json({success:true,replayed:true,strategyGroupId:prior.strategyGroupId,receipt:prior});
+      }
       if(manualPaperAdmission.has(userId))return res.status(409).json({error:'Paper admission already active; refresh before retrying'});
       if(manualPaperAdmission.size>=32)return res.status(503).json({error:'Paper admission capacity reached'});
       manualPaperAdmission.add(userId);heldOwner=userId;
@@ -1064,19 +1086,27 @@ async function startServer() {
       }
 
       if(getUserFromRequest(req)?.id!==userId)return res.status(401).json({error:'Session changed before paper admission'});
-      commitUnchangedPaperAdmission(admissionDb,userId,snapshot.digest,createdPositions.length,()=>dbEngine.createPaperPositionsAtomically(createdPositions,userId));
-      updatePaperPositionsMTM(userId);
+      const write=()=>dbEngine.createPaperPositionsAtomically(createdPositions,userId);
+      let receipt;
+      if(requestKey&&requestHash){
+        const result=commitPaperAdmissionWithReceipt(admissionDb,userId,requestKey,requestHash,snapshot.digest,strategyGroupId,createdPositions.map(p=>p.id),write);
+        receipt=result.receipt;
+        if(result.replayed)return res.json({success:true,replayed:true,strategyGroupId:receipt.strategyGroupId,receipt});
+      }else commitUnchangedPaperAdmission(admissionDb,userId,snapshot.digest,createdPositions.length,write);
+      try{updatePaperPositionsMTM(userId);}catch{console.error('Paper admission committed; MTM refresh unavailable');}
       res.json({
         success: true,
         strategyGroupId,
         positions: createdPositions,
         admissionRequiredMargin,admissionAvailableMargin:userAvailableMargin,
         admissionModel:'MODELED_STANDALONE_NO_HEDGE_CREDIT',
+        receipt,replayed:false,
         marginResult
       });
     } catch (err: any) {
       console.error('Error in /api/paper-trading/start');
-      res.status(503).json({error:'Paper admission unavailable; refresh portfolio'});
+      if(err instanceof Error&&err.message==='PAPER_REQUEST_KEY_CONFLICT')return res.status(409).json({error:'Request key already used for different paper admission'});
+      res.status(503).json({error:'Paper admission unavailable; refresh portfolio and check historical receipt if a request key was supplied',requestKey});
     }finally{if(heldOwner)manualPaperAdmission.delete(heldOwner);}
   });
 
