@@ -3,7 +3,7 @@
  * Fully functional with live MTM updates, Square Off, SL/TP setting, Reset & Trade History
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { AccountLedger, PaperPosition, OptionChainSnapshot } from '../types.js';
 import {
   PlayCircle,
@@ -50,7 +50,7 @@ interface PaperStrategyGroup {
 export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapshot }) => {
   const [ledger, setLedger] = useState<AccountLedger>({
     totalCapital: 1000000,
-    availableMargin: 1000000,
+    availableMargin: 0,
     usedMargin: 0,
     unrealizedPnl: 0,
     realizedPnl: 0,
@@ -58,6 +58,10 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
     lossCount: 0
   });
 
+  const [ledgerAvailable,setLedgerAvailable]=useState(false);
+  const [portfolioComplete,setPortfolioComplete]=useState(false);
+  const [portfolioError,setPortfolioError]=useState(false);
+  const portfolioRequest=useRef(0);
   const [positions, setPositions] = useState<PaperPosition[]>([]);
   const [closedPositions, setClosedPositions] = useState<ClosedPosition[]>([]);
   const [groups, setGroups] = useState<PaperStrategyGroup[]>([]);
@@ -79,15 +83,23 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
   };
 
   const fetchPortfolio = async () => {
+    const request=++portfolioRequest.current;
     try {
-      const res = await apiFetch('/api/paper-trading/portfolio');
-      const data = await res.json();
-      if (data.ledger) setLedger(data.ledger);
-      if (data.positions) setPositions(data.positions);
-      if (data.closedPositions) setClosedPositions(data.closedPositions);
-      if (data.groups) setGroups(data.groups);
+      const res=await apiFetch('/api/paper-trading/portfolio?limit=1000&offset=0');
+      const data=await res.json();
+      if(request!==portfolioRequest.current)return;
+      if(!res.ok||!Array.isArray(data.positions)||!Array.isArray(data.closedPositions)||!Array.isArray(data.groups))throw Error('Paper portfolio unavailable');
+      const validLedger=data.ledgerStatus==='MODELED_COMPLETE'&&data.ledger&&
+        ['totalCapital','availableMargin','usedMargin','unrealizedPnl','realizedPnl','winCount','lossCount'].every(k=>typeof data.ledger[k]==='number'&&Number.isFinite(data.ledger[k]));
+      setLedgerAvailable(!!validLedger);
+      if(validLedger)setLedger(data.ledger);
+      setPortfolioComplete(data.pagination?.complete===true);
+      setPortfolioError(false);
+      setPositions(data.positions);setClosedPositions(data.closedPositions);setGroups(data.groups);
     } catch (e) {
-      console.error('Error fetching paper portfolio:', e);
+      if(request!==portfolioRequest.current)return;
+      setLedgerAvailable(false);setPortfolioComplete(false);setPortfolioError(true);
+      console.error('Error fetching paper portfolio:',e);
     }
   };
 
@@ -221,6 +233,11 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
         </div>
       </div>
 
+      {(!ledgerAvailable||!portfolioComplete||portfolioError)&&(
+        <div role="status" className="bg-amber-950/40 border border-amber-800 text-amber-200 rounded-lg p-3">
+          {portfolioError?'Portfolio refresh failed; displayed positions may be stale.':!ledgerAvailable?'Complete modeled account ledger unavailable; no margin estimate is certified.':'Portfolio page is incomplete; some positions or history may be missing.'}
+        </div>
+      )}
       {/* Account Ledger Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-md">
@@ -230,25 +247,25 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
         </div>
 
         <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-md">
-          <div className="text-slate-400 text-[10px] uppercase font-semibold">Available Free Margin</div>
-          <div className="text-xl font-black text-amber-300 mt-1">₹{Math.max(0, ledger.availableMargin).toLocaleString('en-IN')}</div>
-          <div className="text-[10px] text-slate-500 mt-0.5">Used Margin: ₹{ledger.usedMargin.toLocaleString('en-IN')}</div>
+          <div className="text-slate-400 text-[10px] uppercase font-semibold">Modeled Admission Margin</div>
+          <div className="text-xl font-black text-amber-300 mt-1">{ledgerAvailable?'₹'+Math.max(0,ledger.availableMargin).toLocaleString('en-IN'):'Unavailable'}</div>
+          <div className="text-[10px] text-slate-500 mt-0.5">Standalone reserve: {ledgerAvailable?'₹'+ledger.usedMargin.toLocaleString('en-IN'):'Unavailable'}</div>
         </div>
 
         <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-md">
-          <div className="text-slate-400 text-[10px] uppercase font-semibold">Live MTM Unrealized P&L</div>
+          <div className="text-slate-400 text-[10px] uppercase font-semibold">Modeled Unrealized P&L</div>
           <div className={`text-xl font-black mt-1 ${ledger.unrealizedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-            {ledger.unrealizedPnl >= 0 ? '+' : ''}₹{ledger.unrealizedPnl.toLocaleString('en-IN')}
+            {ledgerAvailable?(ledger.unrealizedPnl>=0?'+':'')+'₹'+ledger.unrealizedPnl.toLocaleString('en-IN'):'Unavailable'}
           </div>
-          <div className="text-[10px] text-slate-500 mt-0.5">Realized: ₹{ledger.realizedPnl.toLocaleString('en-IN')}</div>
+          <div className="text-[10px] text-slate-500 mt-0.5">Realized: {ledgerAvailable?'₹'+ledger.realizedPnl.toLocaleString('en-IN'):'Unavailable'}</div>
         </div>
 
         <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-md">
           <div className="text-slate-400 text-[10px] uppercase font-semibold">Win Rate & Closed Trades</div>
           <div className="text-xl font-black text-emerald-400 mt-1">
-            {winRate}%
+            {ledgerAvailable?winRate+'%':'Unavailable'}
           </div>
-          <div className="text-[10px] text-slate-500 mt-0.5">{ledger.winCount} Wins / {ledger.lossCount} Losses ({totalTrades} total)</div>
+          <div className="text-[10px] text-slate-500 mt-0.5">{ledgerAvailable?ledger.winCount+' Wins / '+ledger.lossCount+' Losses ('+totalTrades+' total)':'Complete closed-group statistics unavailable'}</div>
         </div>
       </div>
 
@@ -283,7 +300,7 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
 
           <span className="text-[10px] text-slate-400 flex items-center space-x-1">
             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-            <span>Live MTM Feed Active</span>
+            <span>{portfolioError?'Refresh failed':'Modeled paper marks'}</span>
           </span>
         </div>
 
@@ -292,7 +309,7 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
           <div>
             {positions.length === 0 ? (
               <div className="p-12 text-center text-slate-500 italic space-y-2">
-                <p>No active paper positions open.</p>
+                <p>{portfolioComplete?'No active paper positions open.':'No active paper positions in the displayed page.'}</p>
                 <p className="text-[10px] text-slate-600">
                   Execute orders directly from the <strong>Option Chain</strong> or <strong>Strategy Builder</strong> tabs.
                 </p>
