@@ -19,6 +19,7 @@ import type {NativePaperQuoteProvider} from './src/server/engine/ema15m/nativePa
 import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.js';
 import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLeg} from './src/server/engine/paperManualMutation.js';
 import {randomUUID} from 'node:crypto';
+import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup} from './src/server/engine/paperPortfolioIntegrity.js';
 import {readPaperAdmissionSnapshot,modeledPaperAdmissionAvailable,standalonePaperRequirement,commitUnchangedPaperAdmission,PAPER_ADMISSION_ROW_LIMIT} from './src/server/engine/paperAdmissionSnapshot.js';
 import { globalBasketEngine } from './src/server/engine/basketEngine.js';
 import { runOptionBacktest } from './src/server/engine/backtestEngine.js';
@@ -117,105 +118,38 @@ const expensiveApiLimiter = rateLimit({ windowMs: 60_000, limit: 20, standardHea
 const PAPER_VIRTUAL_CAPITAL = 1000000; // 10 Lakhs Initial Virtual Capital
 
 async function getPaperPortfolioData(userId?: string | null, limit?: number, offset?: number) {
-  const allPositions = dbEngine.loadAllPaperPositions(userId, limit, offset);
-  const openPositions = allPositions.filter(p => p.status === 'OPEN');
-  const closedPositions = allPositions.filter(p => p.status === 'CLOSED');
-
-  // Group positions by strategyGroupId (fallback to id if missing)
-  const groupsMap = new Map<string, PaperPosition[]>();
-  for (const pos of allPositions) {
-    const gid = pos.strategyGroupId || pos.id;
-    if (!groupsMap.has(gid)) {
-      groupsMap.set(gid, []);
-    }
-    groupsMap.get(gid)!.push(pos);
+  if(!userId||!paperId(userId)||userId==='GLOBAL')throw Error('PAPER_PORTFOLIO_OWNER_REQUIRED');
+  const db=dbEngine.getRawDatabase();
+  const pageSize=limit??200,pageOffset=offset??0;
+  const {allPositions,evidence}=db.transaction(()=>{
+    const page=dbEngine.loadAllPaperPositions(userId,pageSize,pageOffset);
+    try{
+      const complete=readPaperPortfolioEvidence(db,userId);
+      if(page.length!==Math.max(0,Math.min(pageSize,complete.snapshot.rows.length-pageOffset)))throw Error('PAPER_PORTFOLIO_PAGE_UNCONFIRMED');
+      return {allPositions:page,evidence:complete};
+    }catch{return {allPositions:page,evidence:null};}
+  })();
+  const positions=allPositions.filter(p=>p.status==='OPEN'),closedPositions=allPositions.filter(p=>p.status==='CLOSED');
+  const groupsMap=new Map<string,PaperPosition[]>();
+  for(const p of allPositions){const gid=p.strategyGroupId||p.id;const legs=groupsMap.get(gid)||[];legs.push(p);groupsMap.set(gid,legs);}
+  const groups=Array.from(groupsMap,([strategyGroupId,legs])=>{
+    const full=evidence?.groups.get(strategyGroupId);
+    const open=full?.open??legs.filter(l=>l.status==='OPEN').length;
+    const closed=full?.closed??legs.filter(l=>l.status==='CLOSED').length;
+    const status:'OPEN'|'CLOSED'|'PARTIAL'=open?(closed?'PARTIAL':'OPEN'):'CLOSED';
+    return {strategyGroupId,strategyName:legs[0].strategyName,symbol:legs[0].symbol,status,legs,
+      netPnl:full?.pnl??Number(legs.reduce((sum,l)=>sum+(l.pnl||0),0).toFixed(2)),
+      openedAt:legs.reduce((earliest,l)=>l.openedAt<earliest?l.openedAt:earliest,legs[0].openedAt),
+      legsComplete:!!full&&legs.length===open+closed};
+  });
+  let ledger={totalCapital:PAPER_VIRTUAL_CAPITAL,availableMargin:0,usedMargin:0,realizedPnl:0,unrealizedPnl:0,winCount:0,lossCount:0};
+  let ledgerStatus:'MODELED_COMPLETE'|'UNAVAILABLE'='UNAVAILABLE';
+  if(evidence){
+    try{ledger=await buildPaperPortfolioLedger(evidence,PAPER_VIRTUAL_CAPITAL);ledgerStatus='MODELED_COMPLETE';}catch{/* never substitute page totals */}
   }
-
-  const groups: any[] = [];
-  let winCount = 0;
-  let lossCount = 0;
-
-  for (const [gid, legs] of groupsMap.entries()) {
-    const openLegs = legs.filter(l => l.status === 'OPEN');
-    const closedLegs = legs.filter(l => l.status === 'CLOSED');
-    let status: 'OPEN' | 'CLOSED' | 'PARTIAL' = 'OPEN';
-
-    if (openLegs.length === 0) {
-      status = 'CLOSED';
-    } else if (closedLegs.length > 0) {
-      status = 'PARTIAL';
-    }
-
-    const netPnl = legs.reduce((sum, l) => sum + (l.pnl || 0), 0);
-    const earliestOpenedAt = legs.reduce((earliest, l) => (l.openedAt < earliest ? l.openedAt : earliest), legs[0]?.openedAt || new Date().toISOString());
-
-    groups.push({
-      strategyGroupId: gid,
-      strategyName: legs[0]?.strategyName || 'Multi-Leg Strategy',
-      symbol: legs[0]?.symbol || 'NIFTY',
-      status,
-      legs,
-      netPnl: Number(netPnl.toFixed(2)),
-      openedAt: earliestOpenedAt
-    });
-
-    if (status === 'CLOSED') {
-      if (netPnl >= 0) {
-        winCount++;
-      } else {
-        lossCount++;
-      }
-    }
-  }
-
-  const realizedPnl = Number(closedPositions.reduce((sum, p) => sum + (p.pnl || 0), 0).toFixed(2));
-  const unrealizedPnl = Number(openPositions.reduce((sum, p) => sum + (p.pnl || 0), 0).toFixed(2));
-
-  let usedMargin = 0;
-  if (openPositions.length > 0) {
-    try {
-      const marginReq = {
-        symbol: openPositions[0].symbol,
-        legs: openPositions.map(p => {
-          const lSize = p.lotSize || 50;
-          return {
-            symbol: p.symbol,
-            strikePrice: p.strikePrice,
-            type: p.type,
-            action: p.action,
-            quantity: Math.max(1, Math.round(p.quantity / lSize)),
-            lotSize: lSize,
-            price: p.currentPrice,
-            product: 'NRML' as const
-          };
-        }),
-        userAvailableMargin: PAPER_VIRTUAL_CAPITAL + realizedPnl
-      };
-      const marginRes = await calculateOrderAndBasketMargin(marginReq);
-      usedMargin = marginRes.basketMargin || marginRes.standaloneMargin || 0;
-    } catch (e) {
-      usedMargin = openPositions.reduce((sum, p) => sum + (p.entryPrice * p.quantity * 0.1), 0);
-    }
-  }
-
-  const availableMargin = Math.max(0, Number((PAPER_VIRTUAL_CAPITAL + realizedPnl - usedMargin + unrealizedPnl).toFixed(2)));
-
-  const ledger = {
-    totalCapital: PAPER_VIRTUAL_CAPITAL,
-    availableMargin,
-    usedMargin: Number(usedMargin.toFixed(2)),
-    unrealizedPnl,
-    realizedPnl,
-    winCount,
-    lossCount
-  };
-
-  return {
-    ledger,
-    positions: openPositions,
-    closedPositions,
-    groups
-  };
+  return {ledger,ledgerStatus,ledgerModel:'MODELED_STANDALONE_NO_HEDGE_CREDIT',positions,closedPositions,groups,
+    pagination:{limit:pageSize,offset:pageOffset,totalRows:evidence?.snapshot.rows.length??null,
+      complete:!!evidence&&pageOffset===0&&allPositions.length===evidence.snapshot.rows.length}};
 }
 
 function updatePaperPositionsMTM(targetUserId?: string | null) {
@@ -915,7 +849,9 @@ async function startServer() {
       const user = getUserFromRequest(req);
       const userId = user ? user.id : null;
       const { strategyId, strategyName, symbol, legs } = req.body;
+      if(!userId)return res.status(401).json({error:'Authentication required'});
       const portfolio = await getPaperPortfolioData(userId);
+      if(portfolio.ledgerStatus!=='MODELED_COMPLETE')return res.status(409).json({error:'Complete modeled paper ledger unavailable'});
       // Client-provided balances are never authoritative, even for simulation.
       const marginToUse = portfolio.ledger.availableMargin;
       const result = await globalBasketEngine.executeBasketOrder(
@@ -1208,34 +1144,19 @@ async function startServer() {
         return res.status(400).json({ error: 'Valid group ID is required' });
       }
 
-      const allPositions = dbEngine.loadAllPaperPositions(userId);
-      const groupLegs = allPositions.filter(p => (p.strategyGroupId === groupId || p.id === groupId) && p.status === 'OPEN');
-      const reason = req.body?.reason ?? 'Manual Strategy Close';
+      const reason=req.body?.reason??'Manual Strategy Close';
       if(!paperReason(reason))return res.status(400).json({error:'Invalid paper close reason'});
-      if(groupLegs.some(p=>!paperPremium(p.currentPrice)||!paperPremium(p.entryPrice)||p.entryPrice<=0||!Number.isSafeInteger(p.quantity)||p.quantity<=0||!['BUY','SELL'].includes(p.action)))return res.status(409).json({error:'Paper group evidence invalid'});
-
-      const closed = dbEngine.closePaperGroup(groupId, reason, userId);
-      if (closed) {
-        if(!groupLegs.length||groupLegs.some(p=>dbEngine.getPaperPositionById(p.id,userId)?.status!=='CLOSED'))return res.status(503).json({error:'Paper group close outcome unconfirmed; refresh portfolio'});
-        for (const leg of groupLegs) {
-          try {
-            tradeReviewEngine.recordFromPaperPosition(
-              leg,
-              leg.currentPrice,
-              leg.pnl || 0,
-              reason,
-              new Date().toISOString()
-            );
-          } catch (revErr) {
-            console.error('[GROUP CLOSE] Error recording leg trade review:', revErr);
-          }
-        }
-        updatePaperPositionsMTM(userId);
-        const portfolio = await getPaperPortfolioData(userId);
-        res.json({ success: true, portfolio });
-      } else {
-        res.status(404).json({ error: 'No open legs found for strategy group' });
+      let settled:ReturnType<typeof closeOwnedPaperGroup>;
+      try{settled=closeOwnedPaperGroup(dbEngine.getRawDatabase(),userId,groupId,reason);}
+      catch(e){const code=e instanceof Error?e.message:'';return res.status(code==='PAPER_GROUP_INVALID_LEG'||code==='PAPER_GROUP_TOO_LARGE'?409:503).json({error:'Paper group close rejected or unconfirmed; refresh portfolio'});}
+      if(!settled.length)return res.status(404).json({error:'No open legs found for strategy group'});
+      for(const item of settled){
+        try{tradeReviewEngine.recordFromPaperPosition(item.row,item.exitPrice,item.pnl,reason,item.timestamp);}
+        catch{console.error('[GROUP CLOSE] Error recording leg trade review');}
       }
+      // Confirmed transaction is not reversed by an unavailable presentation ledger.
+      try{updatePaperPositionsMTM(userId);const portfolio=await getPaperPortfolioData(userId);return res.json({success:true,closedIds:settled.map(item=>item.row.id),portfolio});}
+      catch{return res.json({success:true,closedIds:settled.map(item=>item.row.id),portfolioRefreshRequired:true});}
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
