@@ -1,5 +1,6 @@
 import React,{useEffect,useRef,useState} from 'react';
 import {apiFetch} from '../lib/api.js';
+import {NativePaperRiskReviewPanel} from './NativePaperRiskReviewPanel.js';
 import {NativePaperWorkerControls} from './NativePaperWorkerControls.js';
 type Quote={revision:number;instrumentKey:string;snapshotAt:string;receivedAt:string;bid:number;ask:number;bidQty:number;askQty:number;fullResidualBidDepth:boolean};
 const object=(v:unknown):v is Record<string,any>=>!!v&&typeof v==='object'&&!Array.isArray(v);
@@ -50,6 +51,7 @@ export const NativePaperObservationPanel:React.FC<{scenarioId:string;ownerId:str
   <p className="text-amber-300">Historical adapter-reported quotes only. Separate from the hypothetical journal. No independently authenticated listing, market source, actual position, fill or protection. Capture requires configured broker-owner binding and an open declared session.</p>
   <div className="flex flex-wrap gap-2"><button type="button" disabled={busy||!captureAllowed} className="border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void load(true)}>Capture native quote (read-only)</button><button type="button" disabled={busy} className="border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void load()}>Refresh history</button></div>
   <NativePaperWorkerControls scenarioId={scenarioId} ownerId={ownerId} captureAllowed={captureAllowed}/>
+  <NativePaperRiskReviewPanel scenarioId={scenarioId} ownerId={ownerId}/>
   {error&&<p role="status" className="text-amber-300">{error}</p>}
   {rows?.length===0&&<p>No stored native observations.</p>}
   {rows?.slice(0,20).map(q=><div key={q.snapshotAt} className="border-b border-slate-800 py-2 space-y-1"><p>{q.instrumentKey} · {q.snapshotAt} · revision {q.revision}</p><p>Bid {q.bid} ({q.bidQty} units) / ask {q.ask} ({q.askQty} units) · {q.fullResidualBidDepth?'Full residual depth at capture':'Insufficient residual bid depth'}</p></div>)}

@@ -1,3 +1,4 @@
+import {reviewNativePaperRisk} from './engine/ema15m/nativePaperRiskReview.js';
 import {getNativePaperObservationWorker} from './engine/ema15m/nativePaperObservationWorker.js';
 import {captureNativePaperObservation,readNativePaperObservations,type NativePaperQuoteProvider} from './engine/ema15m/nativePaperObservationArchive.js';
 import {createAdaptivePaperSignalEntry,readAdaptivePaperSignalEntry} from './engine/ema15m/adaptivePaperSignalEntry.js';
@@ -804,3 +805,15 @@ function nativePaperWorkerRoute(req:Request,res:Response,write:boolean){
 }
 authRouter.get('/positional-paper/:scenarioId/native-worker',paperScenarioLimiter,(req,res)=>nativePaperWorkerRoute(req,res,false));
 authRouter.post('/positional-paper/:scenarioId/native-worker',recoveryLimiter,(req,res)=>nativePaperWorkerRoute(req,res,true));
+
+authRouter.post('/positional-paper/:scenarioId/native-risk-review',paperScenarioLimiter,(req,res)=>{
+ res.setHeader('Cache-Control','no-store');
+ const s=getVerifiedSessionPrincipal(req);
+ if(!s)return res.status(401).json({error:'Authentication required.'});
+ const id=req.params.scenarioId;
+ if(typeof id!=='string'||!/^[A-Za-z0-9:_-]{1,128}$/.test(id))return res.status(400).json({error:'Invalid scenario identity'});
+ try{
+  const r=reviewNativePaperRisk(dbEngine.getRawDatabase(),{userId:s.user.id,sessionVersion:s.sessionVersion},id,req.body);
+  return res.status(r.status==='OK'?200:r.status==='DENIED'?403:r.status==='INVALID'?400:503).json(r);
+ }catch{return res.status(503).json({error:'Native paper risk review unavailable'});}
+});

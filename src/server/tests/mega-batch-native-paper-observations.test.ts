@@ -151,3 +151,66 @@ test('worker attempt cap and expiry do not cause further reads; browser rejects 
  assert.equal(w.configure(principal,'scenario-a',true).status,'OK');
  t+=8*60*60000;await w.tick();assert.equal(calls,0);
 }));
+
+const nativeRiskPolicy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:20,givebackAlertPremiumPoints:10,targetAlertPremiumPoints:100,
+ minimumConfirmGapSeconds:5,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:120,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+test('native review uses causal archive only, confirms lower pair and exposes explicit fee scenario',()=>fixture(async(db,p,s)=>{
+ const {reviewNativePaperRisk}=await import('../engine/ema15m/nativePaperRiskReview.js');
+ let t=now,bid=140;
+ p.getLiveOptionQuote=async()=>({...raw(),bestBidPrice:bid,bestAskPrice:bid+2,snapshotTimestamp:new Date(t-1000).toISOString(),exchangeTimestamp:new Date(t-3000).toISOString()});
+ const review=(at:number)=>reviewNativePaperRisk(db,principal,'scenario-a',{asOf:new Date(at).toISOString(),policy:nativeRiskPolicy,assumedExitFeePaise:2000},t);
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>t)).status,'OK');
+ t+=60000;bid=142;assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>t)).status,'OK');
+ const v=review(t);assert.equal(v.status,'OK');if(v.status!=='OK')throw Error('review unavailable');
+ assert.equal(v.risk.confirmedPeakPremiumGainPoints,40);assert.equal(v.risk.hypotheticalTrailAlertPremiumPoints,130);
+ assert.equal(v.exitPreview?.indicativeBidProceedsPaise,1846000);assert.equal(v.exitPreview?.illustrativeNetPnlPaise,544000);
+ assert.equal(v.exitPreview?.actualRealizedPnlPaise,null);assert.equal(v.journalMutated,false);assert.equal(v.feesVerified,false);
+ const prior=review(now);assert.equal(prior.status,'OK');if(prior.status!=='OK')throw Error('prior unavailable');
+ assert.equal(prior.observationCount,1);assert.equal(prior.risk.confirmedPeakPremiumGainPoints,null);
+ const j=readPositionalPaperScenario(db,principal,'scenario-a',undefined,t);assert.equal(j.status,'OK');if(j.status!=='OK')throw Error('journal unavailable');
+ assert.equal(j.revision,s.revision);assert.equal(j.tailHash,s.tailHash);
+ t+=11000;const stale=review(t);assert.equal(stale.status,'OK');if(stale.status!=='OK')throw Error('review unavailable');
+ assert.equal(stale.exitPreview,null);assert.equal(stale.currentMarkAvailable,false);assert.equal(stale.risk.latestIndicativeBidMarkINR,null);
+}));
+test('native review resets after generation change and simulated recovery; never imports caller marks',()=>fixture(async(db,p,s)=>{
+ const {reviewNativePaperRisk}=await import('../engine/ema15m/nativePaperRiskReview.js');
+ let t=now,epoch=2;
+ p.getBrokerAuthEpoch=()=>epoch;
+ p.getLiveOptionQuote=async()=>({...raw(),bestBidPrice:150,bestAskPrice:152,snapshotTimestamp:new Date(t-1000).toISOString(),exchangeTimestamp:new Date(t-3000).toISOString()});
+ const input=()=>({asOf:new Date(t).toISOString(),policy:nativeRiskPolicy,assumedExitFeePaise:0});
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>t)).status,'OK');
+ t+=60000;epoch++;assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>t)).status,'OK');
+ const r=reviewNativePaperRisk(db,principal,'scenario-a',input(),t);assert.equal(r.status,'OK');if(r.status!=='OK')throw Error('review unavailable');
+ assert.equal(r.observationCount,1);assert.equal(r.risk.confirmedPeakPremiumGainPoints,null);
+ assert.equal(reviewNativePaperRisk(db,other,'scenario-a',input(),t).status,'DENIED');
+ assert.equal(reviewNativePaperRisk(db,principal,'scenario-a',{...input(),quotes:[]},t).status,'INVALID');
+ t+=1000;assert.equal(appendPositionalPaperScenario(db,principal,'scenario-a',{expectedRevision:s.revision,expectedTailHash:s.tailHash,eventId:'recovery',event:{kind:'RECOVERY_STARTED',at:new Date(t).toISOString()}},t).status,'OK');
+ const v=reviewNativePaperRisk(db,principal,'scenario-a',input(),t);assert.equal(v.status,'OK');if(v.status!=='OK')throw Error('review unavailable');
+ assert.equal(v.observationCount,0);assert.equal(v.exitPreview,null);
+}));
+test('native archive rejects tampered full residual depth and review refuses thin book',()=>fixture(async(db,p)=>{
+ const {reviewNativePaperRisk}=await import('../engine/ema15m/nativePaperRiskReview.js');
+ p.getLiveOptionQuote=async()=>({...raw(),bestBidQuantity:65});
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now)).status,'OK');
+ const input={asOf:stamp(),policy:nativeRiskPolicy,assumedExitFeePaise:0};
+ const r=reviewNativePaperRisk(db,principal,'scenario-a',input,now);assert.equal(r.status,'OK');if(r.status!=='OK')throw Error('review unavailable');
+ assert.equal(r.exitPreview,null);assert.equal(r.currentMarkAvailable,false);
+ const row=db.prepare('SELECT observation_json FROM native_paper_observation_v1').get() as any;
+ const q=JSON.parse(row.observation_json);q.fullResidualBidDepth=true;
+ db.prepare('UPDATE native_paper_observation_v1 SET observation_json=?').run(JSON.stringify(q));
+ assert.equal(readNativePaperObservations(db,principal,'scenario-a',now).status,'UNAVAILABLE');
+ assert.equal(reviewNativePaperRisk(db,principal,'scenario-a',input,now).status,'UNAVAILABLE');
+}));
+
+test('native risk dashboard accepts only non-authorizing review and internally consistent hypothetical cost',()=>fixture(async(db,p)=>{
+ const {reviewNativePaperRisk}=await import('../engine/ema15m/nativePaperRiskReview.js');
+ const {parseNativePaperRiskReview}=await import('../../components/NativePaperRiskReviewPanel.js');
+ assert.equal((await captureNativePaperObservation(db,principal,p,'scenario-a',()=>now)).status,'OK');
+ const r=reviewNativePaperRisk(db,principal,'scenario-a',{asOf:stamp(),policy:nativeRiskPolicy,assumedExitFeePaise:20},now);
+ assert.equal(r.status,'OK');if(r.status!=='OK')throw Error('unavailable');
+ assert.ok(parseNativePaperRiskReview(r,'scenario-a')?.exitPreview);
+ assert.equal(parseNativePaperRiskReview({...r,feesVerified:true},'scenario-a'),null);
+ assert.equal(parseNativePaperRiskReview({...r,risk:{...r.risk,brokerOrderInstruction:'SELL'}},'scenario-a'),null);
+ assert.equal(parseNativePaperRiskReview({...r,exitPreview:{...r.exitPreview,illustrativeNetPnlPaise:123456}},'scenario-a'),null);
+ assert.equal(parseNativePaperRiskReview(r,'other'),null);
+}));
