@@ -15,6 +15,21 @@ const valid=(i:DurableIntent)=>!!i&&id(i.accountScope)&&id(i.ownerId)&&id(i.inte
   ['I','D'].includes(i.product)&&['BUY','SELL'].includes(i.side)&&Number.isSafeInteger(i.quantity)&&i.quantity>0&&
   typeof i.tag==='string'&&/^[A-Za-z0-9_-]{1,40}$/.test(i.tag);
 type Row={owner_id:string;instrument_key:string;product:string;side:string;quantity:number;tag:string;broker_order_id:string|null;state:string;filled_quantity:number|null;terminal:number;observed_at:number};
+/** Existing persisted rows must be internally consistent before replay or mutation. */
+export function validStoredIntentState(r:{state:string;broker_order_id:string|null;filled_quantity:number|null;terminal:number;quantity:number;observed_at:number},now:number):boolean{
+ if(!Number.isSafeInteger(r.quantity)||r.quantity<=0||!Number.isSafeInteger(r.observed_at)||r.observed_at<=0||r.observed_at>now)return false;
+ if(r.state==='CLAIMED_UNRESOLVED')return r.broker_order_id===null&&r.filled_quantity===null&&r.terminal===0;
+ if(typeof r.broker_order_id!=='string'||!/^[A-Za-z0-9-]{1,128}$/.test(r.broker_order_id)||!Number.isSafeInteger(r.filled_quantity)||r.filled_quantity===null||r.filled_quantity<0||r.filled_quantity>r.quantity)return false;
+ const filled=r.filled_quantity;
+ switch(r.state){
+  case 'ACKNOWLEDGED':return filled===0&&r.terminal===0;
+  case 'PARTIAL_OPEN':return filled>0&&filled<r.quantity&&r.terminal===0;
+  case 'FILLED':return filled===r.quantity&&r.terminal===1;
+  case 'TERMINAL_PARTIAL':return filled>0&&filled<r.quantity&&r.terminal===1;
+  case 'TERMINAL_NO_FILL':return filled===0&&r.terminal===1;
+  default:return false;
+ }
+}
 const same=(r:Row,i:DurableIntent)=>r.owner_id===i.ownerId&&r.instrument_key===i.instrumentKey&&r.product===i.product&&r.side===i.side&&r.quantity===i.quantity&&r.tag===i.tag;
 const read=(db:Database.Database,i:DurableIntent)=>db.prepare('SELECT * FROM execution_intent_v1 WHERE account_scope=? AND intent_id=?').get(i.accountScope,i.intentId) as Row|undefined;
 export function initDurableOrderIntentLedger(db:Database.Database):void{
@@ -29,11 +44,11 @@ export function claimDurableIntent(db:Database.Database,i:DurableIntent,now:numb
   if(!valid(i)||!Number.isSafeInteger(now)||now<=0)return outcome('DENIED','INVALID_INTENT');
   try{return db.transaction(()=>{
     const old=read(db,i);
-    if(old)return same(old,i)?outcome('REPLAY','Existing durable intent; never resubmit'):outcome('DENIED','INTENT_CONFLICT');
+    if(old)return same(old,i)&&validStoredIntentState(old,now)?outcome('REPLAY','Existing durable intent; never resubmit'):outcome('DENIED','INTENT_CONFLICT');
     const w=db.prepare(`INSERT INTO execution_intent_v1(account_scope,owner_id,intent_id,instrument_key,product,side,quantity,tag,state,observed_at)
       VALUES(?,?,?,?,?,?,?,?,'CLAIMED_UNRESOLVED',?)`).run(i.accountScope,i.ownerId,i.intentId,i.instrumentKey,i.product,i.side,i.quantity,i.tag,now);
     const saved=read(db,i);
-    if(w.changes!==1||!saved||!same(saved,i))throw Error('UNCONFIRMED_WRITE');
+    if(w.changes!==1||!saved||!same(saved,i)||saved.state!=='CLAIMED_UNRESOLVED'||saved.observed_at!==now||!validStoredIntentState(saved,now))throw Error('UNCONFIRMED_WRITE');
     return outcome('CLAIMED','Durable unresolved intent; no dispatch authority');
   }).immediate();}catch{return outcome('DENIED','INTENT_STORAGE_OR_IDENTITY_CONFLICT');}
 }
@@ -46,14 +61,14 @@ export function recordIntentEvidence(db:Database.Database,i:DurableIntent,orderI
   if(evidence.status==='UNKNOWN'||evidence.filledQuantity===null)return outcome('DENIED','BROKER_EVIDENCE_UNVERIFIED');
   try{return db.transaction(()=>{
     const old=read(db,i);
-    if(!old||!same(old,i)||now<old.observed_at||(old.broker_order_id!==null&&old.broker_order_id!==orderId)||
+    if(!old||!same(old,i)||!validStoredIntentState(old,now)||now<old.observed_at||(old.broker_order_id!==null&&old.broker_order_id!==orderId)||
       (old.filled_quantity!==null&&evidence.filledQuantity!<old.filled_quantity))return outcome('DENIED','INTENT_EVIDENCE_CONFLICT');
     if(old.terminal===1)return old.state===evidence.status&&old.filled_quantity===evidence.filledQuantity?
       outcome('REPLAY','Terminal evidence already recorded'):outcome('DENIED','TERMINAL_EVIDENCE_CONFLICT');
     const w=db.prepare(`UPDATE execution_intent_v1 SET broker_order_id=?,state=?,filled_quantity=?,terminal=?,observed_at=?
       WHERE account_scope=? AND intent_id=? AND owner_id=? AND terminal=0`).run(orderId,evidence.status,evidence.filledQuantity,evidence.terminal?1:0,now,i.accountScope,i.intentId,i.ownerId);
     const saved=read(db,i);
-    if(w.changes!==1||!saved||saved.state!==evidence.status||saved.filled_quantity!==evidence.filledQuantity||saved.broker_order_id!==orderId||saved.terminal!==(evidence.terminal?1:0))throw Error('UNCONFIRMED_EVIDENCE');
+    if(w.changes!==1||!saved||!same(saved,i)||saved.observed_at!==now||!validStoredIntentState(saved,now)||saved.state!==evidence.status||saved.filled_quantity!==evidence.filledQuantity||saved.broker_order_id!==orderId||saved.terminal!==(evidence.terminal?1:0))throw Error('UNCONFIRMED_EVIDENCE');
     return outcome('RECORDED','Local order evidence only; no retry or release authority');
   }).immediate();}catch{return outcome('DENIED','EVIDENCE_STORAGE_OR_IDENTITY_CONFLICT');}
 }
