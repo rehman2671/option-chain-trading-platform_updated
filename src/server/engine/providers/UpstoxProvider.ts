@@ -12,6 +12,7 @@ import {
 } from './types.js';
 import { PracticeModeProvider } from './PracticeModeProvider.js';
 import {exactCivilDate,nativeTradeTimestamp,parseNativeOptionChain} from './nativeMarketDataValidation.js';
+import {validNativeGreekScope,parseNativeGreekObservation,type NativeGreekScope,type NativeGreekBatch} from '../../release/nativeGreekObservation.js';
 import {brokerNumber} from '../../release/brokerAccountRiskEvidence.js';
 import type { BrokerRiskSnapshot } from '../ema15m/brokerRiskGate.js';
 import { parseBrokerRiskResponse } from '../../release/brokerAccountRiskEvidence.js';
@@ -472,6 +473,25 @@ export class UpstoxProvider implements IMarketDataProvider {
 
   /** Read-only exact option identity under the same pinned broker account.
    * No nearest-expiry substitution or practice fallback. */
+  /** Account-pinned native Greek observation. Untimed and unit-unverified:
+   * deliberately not a GreekMark or an executable-risk input. */
+  public async getNativeGreekObservation(scope:NativeGreekScope):Promise<NativeGreekBatch|null>{
+    if(!validNativeGreekScope(scope))return null;
+    const frozen={...scope,instrumentKeys:[...scope.instrumentKeys]};
+    const session=this.captureRiskReadIdentity();
+    if(!session||session.accountId!==frozen.accountId||session.authEpoch!==frozen.authEpoch)return null;
+    const start=Date.now();
+    try{
+      const res=await fetch('https://api.upstox.com/v3/market-quote/option-greek?instrument_key='+encodeURIComponent(frozen.instrumentKeys.join(',')),{
+        headers:{Authorization:'Bearer '+session.bearerToken,Accept:'application/json'},
+        signal:AbortSignal.timeout(12000),redirect:'error'});
+      if(!res.ok||!this.currentRiskReadIdentity(session))return null;
+      const raw=await res.json();
+      if(!this.currentRiskReadIdentity(session))return null;
+      return parseNativeGreekObservation(frozen,raw,start,Date.now());
+    }catch{return null;}
+  }
+
   public async getExactListedOptionEvidence(request:ListedOptionRequest):Promise<ListedOptionEvidence|null>{
     if(!validListedOptionRequest(request))return null;
     const frozen={...request,identity:{...request.identity}};
