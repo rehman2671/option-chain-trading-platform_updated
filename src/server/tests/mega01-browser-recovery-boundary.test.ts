@@ -89,3 +89,18 @@ test('valid partial and terminal partial rows remain reviewable without release 
   assert.ok(result);assert.deepEqual(recoveryActionEligibility(result.items[0]),{reconcile:true,capitalReview:false});
  }
 });
+
+test('native receipt browser diagnostic preserves only safe status and defaults missing evidence to unknown',()=>{
+ const d={status:'LOCAL_RECEIPT_MATCHED',orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false,receipt_hash:'private'};
+ const view=parseRecoveryResponse({...envelope,nativeReceiptRecovery:d});
+ assert.equal(view?.nativeReceiptStatus,'LOCAL_RECEIPT_MATCHED');
+ assert.equal(JSON.stringify(view).includes('private'),false);
+ assert.equal(parseRecoveryResponse(envelope)?.nativeReceiptStatus,'UNKNOWN');
+ for(const status of ['EMPTY','LEGACY_RECEIPT_MISSING','REVIEW_REQUIRED','UNKNOWN'])
+  assert.equal(parseRecoveryResponse({...envelope,nativeReceiptRecovery:{...d,status}})?.nativeReceiptStatus,status);
+});
+test('native receipt browser diagnostic rejects unrecognized or authorizing evidence',()=>{
+ const d={status:'LOCAL_RECEIPT_MATCHED',orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false};
+ for(const patch of [{status:'CERTIFIED'},{orderAuthorized:true},{capitalReleaseAuthorized:true},{retryAuthorized:true},{accountFlatCertified:true}])
+  assert.equal(parseRecoveryResponse({...envelope,nativeReceiptRecovery:{...d,...patch}}),null);
+});
