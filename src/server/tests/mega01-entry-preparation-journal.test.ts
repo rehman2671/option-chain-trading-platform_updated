@@ -163,3 +163,66 @@ test('account journal fails closed on over-cap orphan intent rows',()=>{
   assert.equal(count(db,'capital_reservation_v1'),0);
  }finally{db.close();}
 });
+
+const rejectedDetail=(i:PreparationInput['intent'])=>({order_id:'order-a',instrument_token:i.instrumentKey,product:i.product,transaction_type:i.side,tag:i.tag,quantity:i.quantity,filled_quantity:0,pending_quantity:0,status:'REJECTED',average_price:0});
+test('evidence fence rolls back unrelated intent mutation during recording',()=>{
+ const db=new Database(':memory:');
+ try{init(db);prepareEntryJournal(db,fixture,now);prepareEntryJournal(db,other(1000),now);
+  db.exec("CREATE TRIGGER alter_sibling AFTER UPDATE ON execution_intent_v1 WHEN NEW.intent_id='i-a' BEGIN UPDATE execution_intent_v1 SET quantity=66 WHERE intent_id='i-b'; END");
+  assert.equal(recordPreparedEntryEvidence(db,fixture.intent,'order-a',rejectedDetail(fixture.intent),[],now+1).status,'DENIED');
+  assert.equal(db.prepare("SELECT quantity FROM execution_intent_v1 WHERE intent_id='i-b'").pluck().get(),65);
+  assert.equal(db.prepare("SELECT state FROM execution_intent_v1 WHERE intent_id='i-a'").pluck().get(),'CLAIMED_UNRESOLVED');
+  assert.equal(db.prepare("SELECT amount_paise FROM capital_reservation_v1 WHERE intent_id='i-a'").pluck().get(),6000);
+ }finally{db.close();}
+});
+test('evidence fence rolls back reservation amount mutation caused by intent update',()=>{
+ const db=new Database(':memory:');
+ try{init(db);prepareEntryJournal(db,fixture,now);
+  db.exec("CREATE TRIGGER alter_amount AFTER UPDATE ON execution_intent_v1 BEGIN UPDATE capital_reservation_v1 SET amount_paise=1 WHERE intent_id=NEW.intent_id; END");
+  assert.equal(recordPreparedEntryEvidence(db,fixture.intent,'order-a',rejectedDetail(fixture.intent),[],now+1).status,'DENIED');
+  assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),6000);
+  assert.equal(db.prepare('SELECT state FROM execution_intent_v1').pluck().get(),'CLAIMED_UNRESOLVED');
+ }finally{db.close();}
+});
+test('evidence fence rolls back intent mutation during UNKNOWN reservation retention',()=>{
+ const db=new Database(':memory:');
+ try{init(db);prepareEntryJournal(db,fixture,now);
+  db.exec("CREATE TRIGGER alter_intent AFTER UPDATE ON capital_reservation_v1 BEGIN UPDATE execution_intent_v1 SET quantity=66 WHERE intent_id=NEW.intent_id; END");
+  assert.equal(recordPreparedEntryEvidence(db,fixture.intent,'order-a',null,null,now+1).status,'DENIED');
+  assert.equal(db.prepare('SELECT quantity FROM execution_intent_v1').pluck().get(),65);
+  assert.equal(db.prepare('SELECT state FROM capital_reservation_v1').pluck().get(),'HELD');
+ }finally{db.close();}
+});
+test('evidence fence retains UNKNOWN on contradictory evidence and permits exact terminal replay',()=>{
+ const db=new Database(':memory:');
+ try{init(db);prepareEntryJournal(db,fixture,now);
+  const denied=recordPreparedEntryEvidence(db,fixture.intent,'order-a',null,null,now+1);
+  assert.equal(denied.reason,'UNRESOLVED_EVIDENCE_CAPITAL_RETAINED');
+  assert.equal(db.prepare('SELECT state FROM capital_reservation_v1').pluck().get(),'UNKNOWN');
+  const detail=rejectedDetail(fixture.intent);
+  assert.equal(recordPreparedEntryEvidence(db,fixture.intent,'order-a',detail,[],now+2).status,'RECORDED');
+  const replay=recordPreparedEntryEvidence(db,fixture.intent,'order-a',detail,[],now+3);
+  assert.equal(replay.status,'REPLAY');assert.equal(replay.orderAuthorized,false);assert.equal(replay.capitalReleaseAuthorized,false);
+  assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),6000);
+  assert.equal(db.prepare('SELECT state FROM capital_reservation_v1').pluck().get(),'UNKNOWN');
+ }finally{db.close();}
+});
+test('evidence fence rejects invalid target chronology without changing capital',()=>{
+ const db=new Database(':memory:');
+ try{init(db);prepareEntryJournal(db,fixture,now);
+  db.prepare('UPDATE capital_reservation_v1 SET created_at=?').run(now+1);
+  assert.equal(recordPreparedEntryEvidence(db,fixture.intent,'order-a',rejectedDetail(fixture.intent),[],now+2).status,'DENIED');
+  assert.equal(db.prepare('SELECT state FROM capital_reservation_v1').pluck().get(),'HELD');
+  assert.equal(db.prepare('SELECT state FROM execution_intent_v1').pluck().get(),'CLAIMED_UNRESOLVED');
+ }finally{db.close();}
+});
+test('evidence fence allows recovery of valid target while preserving an unrelated orphan',()=>{
+ const db=new Database(':memory:');
+ try{init(db);prepareEntryJournal(db,fixture,now);
+  const orphan=other(1000);assert.equal(claimDurableIntent(db,orphan.intent,now).status,'CLAIMED');
+  const recorded=recordPreparedEntryEvidence(db,fixture.intent,'order-a',rejectedDetail(fixture.intent),[],now+1);
+  assert.equal(recorded.status,'RECORDED');
+  assert.equal(inspectPreparedEntries(db,'a','owner-b').items[0]?.disposition,'ORPHAN_REVIEW_REQUIRED');
+  assert.equal(inspectAccountJournalIntegrity(db,'a',now+1).status,'RECOVERY_REQUIRED');
+ }finally{db.close();}
+});
