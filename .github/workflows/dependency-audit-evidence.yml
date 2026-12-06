@@ -5,6 +5,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'scripts/dependency_audit_report.mjs'
+      - 'scripts/dependency_audit_report.test.mjs'
       - '.github/workflows/dependency-audit-evidence.yml'
   workflow_dispatch:
 permissions:
