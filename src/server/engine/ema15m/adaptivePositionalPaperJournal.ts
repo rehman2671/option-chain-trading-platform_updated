@@ -374,6 +374,22 @@ export function replayAdaptivePositionalPaperJournal(
            event.quantity>quote.bidQty){
           errors.push('SIMULATED_FILL_LACKS_POST_REQUEST_L1_OR_DEPTH');break;
         }
+        // Validate the causal pre-fill snapshot, not just the final report.
+        // Replaying a persisted chain must enforce the same safeguards as
+        // the durable append adapter; later snapshots cannot repair an
+        // unsupported historical fill.
+        const calendar=sessionAudit(declaredSessions,t,position.expiry);
+        const snapshotAt=ts(snapshot?.checkedAt);
+        if(!calendar.valid||!snapshot||!Number.isFinite(snapshotAt)||
+           snapshotAt<=lastRestart||t-snapshotAt>policy.maxSnapshotAgeMinutes*MS_MIN||
+           (filledQuoteTime!==-Infinity&&snapshotAt<=filledQuoteTime)||
+           snapshot.netLongQuantity!==position.remaining||snapshot.netShortQuantity!==0||
+           snapshot.protectionStatus!=='ACTIVE_NATIVE_SELL'||
+           snapshot.protectedQuantity!==position.remaining||!snapshot.protectionOrderId||!snapshot.stopTrigger||
+           snapshot.unresolvedOtherSellOrders!==0||
+           quote.bidQty<position.remaining||t-ts(quote.observedAt)>policy.maxQuoteAgeMinutes*MS_MIN){
+          errors.push('SIMULATED_FILL_REQUIRES_CAUSAL_RECONCILIATION');break;
+        }
         position.remaining-=event.quantity;
         request.remaining-=event.quantity;
         filledQuoteTime=ts(quote.observedAt);
