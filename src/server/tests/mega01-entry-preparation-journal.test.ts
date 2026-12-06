@@ -226,3 +226,47 @@ test('evidence fence allows recovery of valid target while preserving an unrelat
   assert.equal(inspectAccountJournalIntegrity(db,'a',now+1).status,'RECOVERY_REQUIRED');
  }finally{db.close();}
 });
+
+test('owner recovery read model suppresses malformed intent evidence and does not modify storage',()=>{
+ const db=new Database(':memory:');try{init(db);prepareEntryJournal(db,fixture,now);
+  db.exec("UPDATE execution_intent_v1 SET filled_quantity=1");
+  const r=inspectPreparedEntries(db,'a','owner-a',now);
+  assert.equal(r.status,'UNKNOWN');assert.deepEqual(r.items,[]);assert.equal(r.capitalReleaseAuthorized,false);
+  assert.equal(db.prepare('SELECT filled_quantity FROM execution_intent_v1').pluck().get(),1);
+ }finally{db.close();}
+});
+test('owner recovery read model rejects future reservation chronology',()=>{
+ const db=new Database(':memory:');try{init(db);prepareEntryJournal(db,fixture,now);
+  db.prepare('UPDATE capital_reservation_v1 SET created_at=?').run(now+1);
+  assert.equal(inspectPreparedEntries(db,'a','owner-a',now+2).status,'UNKNOWN');
+  assert.equal(inspectPreparedEntries(db,'a','owner-a',now).status,'UNKNOWN');
+ }finally{db.close();}
+});
+test('owner recovery read model rejects broker-evidenced intent with held reservation',()=>{
+ const db=new Database(':memory:');try{init(db);prepareEntryJournal(db,fixture,now);
+  db.exec("UPDATE execution_intent_v1 SET state='TERMINAL_NO_FILL',broker_order_id='order-a',terminal=1,filled_quantity=0");
+  assert.equal(inspectPreparedEntries(db,'a','owner-a',now).status,'UNKNOWN');
+  db.exec("UPDATE capital_reservation_v1 SET state='UNKNOWN'");
+  assert.equal(inspectPreparedEntries(db,'a','owner-a',now).items[0]?.disposition,'TERMINAL_REVIEW_REQUIRED');
+ }finally{db.close();}
+});
+test('owner recovery view remains isolated even if a different owner row is malformed',()=>{
+ const db=new Database(':memory:');try{init(db);prepareEntryJournal(db,fixture,now);prepareEntryJournal(db,other(1000),now);
+  db.exec("UPDATE execution_intent_v1 SET filled_quantity=1 WHERE owner_id='owner-b'");
+  const a=inspectPreparedEntries(db,'a','owner-a',now),b=inspectPreparedEntries(db,'a','owner-b',now);
+  assert.equal(a.status,'REVIEW_REQUIRED');assert.equal(a.items.length,1);assert.equal(a.items[0].intentId,'i-a');
+  assert.equal(b.status,'UNKNOWN');assert.deepEqual(b.items,[]);
+ }finally{db.close();}
+});
+test('owner recovery rejects aggregate overflow without disclosing a partial amount',()=>{
+ const db=new Database(':memory:');try{init(db);prepareEntryJournal(db,fixture,now);
+  db.prepare("INSERT INTO capital_reservation_v1 VALUES('a','owner-a','orphan',?,'UNKNOWN',?)").run(Number.MAX_SAFE_INTEGER,now);
+  assert.equal(inspectPreparedEntries(db,'a','owner-a',now).status,'UNKNOWN');
+ }finally{db.close();}
+});
+test('owner recovery invalid clock or global owner denies read',()=>{
+ const db=new Database(':memory:');try{init(db);prepareEntryJournal(db,fixture,now);
+  assert.equal(inspectPreparedEntries(db,'a','owner-a',NaN).status,'UNKNOWN');
+  assert.equal(inspectPreparedEntries(db,'a','GLOBAL',now).status,'UNKNOWN');
+ }finally{db.close();}
+});

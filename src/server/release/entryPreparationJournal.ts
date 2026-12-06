@@ -176,26 +176,31 @@ export interface RecoveryItem {
 type RecoveryResult={status:'REVIEW_REQUIRED'|'EMPTY'|'UNKNOWN';items:RecoveryItem[];orderAuthorized:false;capitalReleaseAuthorized:false};
 /** Owner-scoped, bounded, read-only restart recovery. Never implies account flat,
  * retries or release. Account-wide access requires a separate supervisor policy. */
-export function inspectPreparedEntries(db:Database.Database,scope:string,ownerId:string):RecoveryResult{
+export function inspectPreparedEntries(db:Database.Database,scope:string,ownerId:string,now:number=Date.now()):RecoveryResult{
   const out=(status:RecoveryResult['status'],items:RecoveryItem[]=[]):RecoveryResult=>({status,items,orderAuthorized:false,capitalReleaseAuthorized:false});
-  if(!identifier(scope)||!identifier(ownerId))return out('UNKNOWN');
+  if(!identifier(scope)||!identifier(ownerId)||ownerId==='GLOBAL'||!Number.isSafeInteger(now)||now<=0)return out('UNKNOWN');
   try{return db.transaction(()=>{
-    const rows=db.prepare(`SELECT i.intent_id AS intentId,i.state AS intentState,i.broker_order_id AS brokerOrderId,
-      i.filled_quantity AS filledQuantity,r.amount_paise AS reservedPaise,r.state AS reservationState,i.terminal AS terminal,
-      CASE WHEN r.intent_id IS NULL THEN 1 ELSE 0 END AS orphan
-      FROM execution_intent_v1 i LEFT JOIN capital_reservation_v1 r
-        ON i.account_scope=r.account_scope AND i.intent_id=r.intent_id AND i.owner_id=r.owner_id
-      WHERE i.account_scope=? AND i.owner_id=?
-      UNION ALL
-      SELECT r.intent_id,NULL,NULL,NULL,r.amount_paise,r.state,0,1
-      FROM capital_reservation_v1 r LEFT JOIN execution_intent_v1 i
-        ON i.account_scope=r.account_scope AND i.intent_id=r.intent_id AND i.owner_id=r.owner_id
-      WHERE r.account_scope=? AND r.owner_id=? AND i.intent_id IS NULL
-      ORDER BY intentId LIMIT 501`).all(scope,ownerId,scope,ownerId) as
-        (Omit<RecoveryItem,'disposition'>&{terminal:number;orphan:number})[];
-    if(rows.length>500)return out('UNKNOWN');
-    const items=rows.map(({terminal,orphan,...row}):RecoveryItem=>({...row,disposition:orphan?'ORPHAN_REVIEW_REQUIRED':
-      terminal===1?'TERMINAL_REVIEW_REQUIRED':'RECONCILIATION_REQUIRED'}));
+    const intents=db.prepare('SELECT account_scope,owner_id,intent_id,instrument_key,product,side,quantity,tag,broker_order_id,state,filled_quantity,terminal,observed_at FROM execution_intent_v1 WHERE account_scope=? AND owner_id=? ORDER BY intent_id LIMIT ?').all(scope,ownerId,ACCOUNT_JOURNAL_LIMIT+1) as AccountIntentRow[];
+    const reservations=db.prepare('SELECT account_scope,owner_id,intent_id,amount_paise,state,created_at FROM capital_reservation_v1 WHERE account_scope=? AND owner_id=? ORDER BY intent_id LIMIT ?').all(scope,ownerId,ACCOUNT_JOURNAL_LIMIT+1) as AccountReservationRow[];
+    if(intents.length>ACCOUNT_JOURNAL_LIMIT||reservations.length>ACCOUNT_JOURNAL_LIMIT||
+       intents.some(r=>r.owner_id!==ownerId||!validIntentRow(r,scope,now))||
+       reservations.some(r=>r.owner_id!==ownerId||!validReservationRow(r,scope,now))||
+       new Set(intents.map(r=>r.intent_id)).size!==intents.length||
+       new Set(intents.map(r=>r.tag)).size!==intents.length||
+       new Set(intents.filter(r=>r.broker_order_id!==null).map(r=>r.broker_order_id)).size!==intents.filter(r=>r.broker_order_id!==null).length||
+       new Set(reservations.map(r=>r.intent_id)).size!==reservations.length||
+       reservations.reduce((a,r)=>a+BigInt(r.amount_paise),0n)>BigInt(Number.MAX_SAFE_INTEGER))return out('UNKNOWN');
+    const im=new Map(intents.map(r=>[r.intent_id,r])),rm=new Map(reservations.map(r=>[r.intent_id,r]));
+    const ids=[...new Set([...im.keys(),...rm.keys()])].sort();
+    if(ids.length>ACCOUNT_JOURNAL_LIMIT)return out('UNKNOWN');
+    const items:RecoveryItem[]=[];
+    for(const intentId of ids){
+      const i=im.get(intentId),r=rm.get(intentId);
+      if(i&&r&&(r.created_at>i.observed_at||(i.state!=='CLAIMED_UNRESOLVED'&&r.state!=='UNKNOWN')))return out('UNKNOWN');
+      items.push({intentId,intentState:i?.state??null,brokerOrderId:i?.broker_order_id??null,
+        filledQuantity:i?.filled_quantity??null,reservedPaise:r?.amount_paise??null,reservationState:r?.state??null,
+        disposition:!i||!r?'ORPHAN_REVIEW_REQUIRED':i.terminal===1?'TERMINAL_REVIEW_REQUIRED':'RECONCILIATION_REQUIRED'});
+    }
     return out(items.length?'REVIEW_REQUIRED':'EMPTY',items);
   })();}catch{return out('UNKNOWN');}
 }

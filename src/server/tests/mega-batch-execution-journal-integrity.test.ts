@@ -121,3 +121,36 @@ test('capital review refuses impossible reservation chronology without a native 
   assert.equal(result.status,'DENIED');assert.equal(reads,0);assert.equal(result.capitalReleaseAuthorized,false);
  }finally{if(previous===undefined)delete process.env.BROKER_PREPARATION_OWNER_MAP;else process.env.BROKER_PREPARATION_OWNER_MAP=previous;db.close();}
 });
+
+test('joined audit rejects impossible candidate expiry dates without certifying historical expiry',()=>{
+ const db=fixture();try{seed(db);
+  for(const expiry of ['2026-02-30','2026-13-01','not-a-date']){
+   db.prepare('UPDATE candidate_preparation_v1 SET expiry=?').run(expiry);
+   assert.ok(inspectExecutionJournalIntegrity(db,'account-a','owner-a',now).items[0].issues.includes('CANDIDATE_MISMATCH'));
+  }
+ }finally{db.close();}
+});
+test('joined audit rejects underlying segment and unknown underlying mismatches',()=>{
+ const db=fixture();try{seed(db);
+  for(const underlying of ['SENSEX','UNKNOWN']){
+   db.prepare('UPDATE candidate_preparation_v1 SET underlying=?').run(underlying);
+   assert.equal(inspectExecutionJournalIntegrity(db,'account-a','owner-a',now).status,'REVIEW_REQUIRED');
+  }
+ }finally{db.close();}
+});
+test('joined audit rejects invalid option type and strike',()=>{
+ const db=fixture();try{seed(db);
+  db.exec("UPDATE candidate_preparation_v1 SET option_type='FUT'");
+  assert.equal(inspectExecutionJournalIntegrity(db,'account-a','owner-a',now).status,'REVIEW_REQUIRED');
+  db.exec("UPDATE candidate_preparation_v1 SET option_type='CE',strike=0");
+  assert.equal(inspectExecutionJournalIntegrity(db,'account-a','owner-a',now).status,'REVIEW_REQUIRED');
+ }finally{db.close();}
+});
+test('joined audit rejects invalid policy version labels without overwriting historical receipt',()=>{
+ const db=fixture();try{seed(db);
+  db.exec("UPDATE candidate_preparation_v1 SET policy_version='bad policy'");
+  const r=inspectExecutionJournalIntegrity(db,'account-a','owner-a',now);
+  assert.equal(r.status,'REVIEW_REQUIRED');assert.equal(r.reservedPaise,null);
+  assert.equal(db.prepare('SELECT policy_version FROM candidate_preparation_v1').pluck().get(),'bad policy');
+ }finally{db.close();}
+});
