@@ -18,6 +18,33 @@ export function parsePositionalPaperList(raw:unknown):Item[]|null{
  }
  return items;
 }
+type ExposureRow={scenarioCount:number;openScenarios:number;closedScenarios:number;assumedOpeningDebitPaise:number;simulatedExitProceedsPaise:number;simulatedGrossClosedPnlPaise:number;remainingPremiumCostPaise:number};
+type Exposure={totals:ExposureRow;byHorizon:(ExposureRow&{horizon:string})[]};
+const exposureFields=['scenarioCount','openScenarios','closedScenarios','assumedOpeningDebitPaise','simulatedExitProceedsPaise','simulatedGrossClosedPnlPaise','remainingPremiumCostPaise'] as const;
+function parseExposureRow(r:unknown):ExposureRow|null{
+ if(!object(r)||exposureFields.some(k=>k==='simulatedGrossClosedPnlPaise'?!Number.isSafeInteger(r[k]):!qty(r[k])))return null;
+ if(r.scenarioCount>100||r.openScenarios+r.closedScenarios!==r.scenarioCount||
+ BigInt(r.simulatedExitProceedsPaise)-BigInt(r.assumedOpeningDebitPaise)+BigInt(r.remainingPremiumCostPaise)!==BigInt(r.simulatedGrossClosedPnlPaise))return null;
+ return Object.fromEntries(exposureFields.map(k=>[k,r[k]])) as ExposureRow;
+}
+export function parsePositionalExposure(raw:unknown):Exposure|null{
+ const items=parsePositionalPaperList(raw);
+ if(!items||items.some(i=>i.status!=='STORED_SIMULATION')||!object(raw)||!object(raw.exposure))return null;
+ const e=raw.exposure;
+ if(e.status!=='HYPOTHETICAL_COMPLETE'||e.source!=='VALIDATED_HYPOTHETICAL_SCENARIO_JOURNALS'||e.invalidCount!==0||
+ e.sharedCapitalLedger!==false||e.feesVerified!==false||e.calendarAuthenticated!==false||e.actualRealizedPnlPaise!==null||
+ e.brokerMarginPaise!==null||e.capitalReleaseAuthorized!==false||e.orderAuthorized!==false||!Array.isArray(e.byHorizon)||e.byHorizon.length!==4)return null;
+ const totals=parseExposureRow(e.totals);
+ if(!totals||totals.scenarioCount!==items.length)return null;
+ const byHorizon:Exposure['byHorizon']=[];
+ for(const [i,horizon] of ['1W','2W','4W','8W'].entries()){
+  const r=e.byHorizon[i],parsed=parseExposureRow(r);
+  if(!parsed||r.horizon!==horizon||parsed.scenarioCount!==items.filter(x=>x.horizon===horizon).length)return null;
+  byHorizon.push({...parsed,horizon});
+ }
+ if(exposureFields.some(k=>byHorizon.reduce((a,r)=>a+BigInt(r[k]),0n)!==BigInt(totals[k])))return null;
+ return {totals,byHorizon};
+}
 export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
  if(!safe(raw)||!object(raw)||raw.scenarioId!==id||!['1W','2W','4W','8W'].includes(raw.horizon)||!['CE','PE'].includes(raw.optionType)||!object(raw.report)||!qty(raw.revision)||raw.revision<1||raw.revision>256||typeof raw.tailHash!=='string'||!/^[a-f0-9]{64}$/.test(raw.tailHash)||typeof raw.simulatedScope!=='string'||!/^SIMULATED_[a-f0-9]{64}$/.test(raw.simulatedScope))return null;
  const cash=raw.simulatedCashFlow;
@@ -32,6 +59,7 @@ export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
 }
 export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>{
  const [items,setItems]=useState<Item[]|null>(null),[detail,setDetail]=useState<Report|null>(null),[error,setError]=useState(''),[selected,setSelected]=useState('');
+ const [exposure,setExposure]=useState<Exposure|null>(null);
  const pending=useRef<AbortController|null>(null);
  const mutation=useRef<AbortController|null>(null);
  const [busy,setBusy]=useState(false),[newId,setNewId]=useState(''),[createJson,setCreateJson]=useState(''),[eventJson,setEventJson]=useState(''),[fillAt,setFillAt]=useState(''),[fillId,setFillId]=useState('');
@@ -41,14 +69,14 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
   if(mutation.current)return;
   setEventJson('');setFillAt('');setFillId('');
   pending.current?.abort();const controller=new AbortController();pending.current=controller;setError('');setDetail(null);
-  if(!id){setItems(null);setSelected('');}else setSelected(id);
+  if(!id){setItems(null);setSelected('');setExposure(null);}else setSelected(id);
   try{
    const res=await apiFetch('/api/auth/positional-paper'+(id?'/'+encodeURIComponent(id):''),{signal:controller.signal});
    if(!res.ok)throw Error('unavailable');
    const raw:unknown=await res.json();
    if(controller.signal.aborted)return;
    if(id){const value=parsePositionalPaperReport(raw,id);if(!value)throw Error('invalid');setDetail(value);}
-   else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);}
+   else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));}
   }catch{if(!controller.signal.aborted)setError('Hypothetical scenario evidence unavailable. No execution authority.');}
  };
  const mutate=async(action:'create'|'batch'|'simulate')=>{
@@ -71,7 +99,7 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
     payload={expectedRevision:detail!.revision,expectedTailHash:detail!.tailHash,eventId:fillId.trim(),at:fillAt.trim()};
    }
   }catch{setError('Invalid paper-only input. Use the documented JSON schema and explicit event timestamps.');return;}
-  pending.current?.abort();
+  pending.current?.abort();setExposure(null);
   const controller=new AbortController();mutation.current=controller;setBusy(true);setError('');setNotice('');
   try{
    const suffix=action==='batch'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
@@ -94,6 +122,14 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
   {notice&&<p role="status" className="text-xs text-emerald-300">{notice}</p>}
   {error&&<p role="status" className="text-xs text-amber-300">{error}</p>}
   {items===null&&!error&&<p className="text-xs text-slate-400">Loading scenario evidence…</p>}
+  {items!==null&&<div className="border border-slate-700 rounded p-3 space-y-2 text-xs">
+   <h3 className="font-semibold text-slate-100">Hypothetical scenario capital exposure</h3>
+   <p className="text-amber-300">Independent scenarios may overlap. Not shared account capital, broker margin, or verified returns. Fees excluded.</p>
+   {exposure?<><p>Remaining premium cost: ₹{(exposure.totals.remainingPremiumCostPaise/100).toLocaleString('en-IN')} · simulated gross closed P&amp;L: ₹{(exposure.totals.simulatedGrossClosedPnlPaise/100).toLocaleString('en-IN')}</p>
+    <div className="overflow-x-auto"><table className="w-full text-left"><thead><tr><th>Horizon</th><th>Open / closed</th><th>Remaining premium</th><th>Gross closed P&amp;L</th></tr></thead><tbody>
+    {exposure.byHorizon.map(r=><tr key={r.horizon}><td>{r.horizon}</td><td>{r.openScenarios} / {r.closedScenarios}</td><td>₹{(r.remainingPremiumCostPaise/100).toLocaleString('en-IN')}</td><td>₹{(r.simulatedGrossClosedPnlPaise/100).toLocaleString('en-IN')}</td></tr>)}
+    </tbody></table></div></>:<p role="status" className="text-amber-300">Complete exposure unavailable or stale. Refresh to obtain a new owner snapshot.</p>}
+  </div>}
   {items?.length===0&&<p className="text-xs text-slate-400">No stored scenarios. Create a hypothetical scenario below.</p>}
   {items?.map(x=><div key={x.scenarioId} className="flex items-center justify-between gap-2 border-b border-slate-800 py-2 text-xs"><span>{x.scenarioId} · {x.horizon||'Unknown'} {x.optionType||''} · revision {x.revision??'—'}</span><button type="button" disabled={busy||x.status!=='STORED_SIMULATION'} className="border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void request(x.scenarioId)}>Review</button></div>)}
   <details className="border border-slate-700 rounded p-3 text-xs space-y-2"><summary>Create hypothetical scenario (advanced JSON)</summary>
