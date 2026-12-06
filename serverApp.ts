@@ -18,6 +18,7 @@ import {installNativePaperObservationWorker} from './src/server/engine/ema15m/na
 import type {NativePaperQuoteProvider} from './src/server/engine/ema15m/nativePaperObservationArchive.js';
 import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.js';
 import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLeg} from './src/server/engine/paperManualMutation.js';
+import {deriveManualPaperMark,manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvidence.js';
 import {randomUUID} from 'node:crypto';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
@@ -160,86 +161,22 @@ function updatePaperPositionsMTM(targetUserId?: string | null) {
   const toUpdate: Array<{ id: string; currentPrice: number; pnl: number }> = [];
   const toClose: Array<{ id: string; exitPrice: number; pnl: number; reason: string }> = [];
 
+  const now=Date.now();
   for (const pos of openPositions) {
     try {
-      const snap = globalMarketFeed.getSnapshot(pos.symbol);
-      if (snap) {
-        if (pos.strikePrice && pos.strikePrice > 0) {
-          // Option contract lookup
-          if (snap.strikes && snap.strikes.length > 0) {
-            const row = snap.strikes.find(s => s.strikePrice === pos.strikePrice);
-            if (row) {
-              const contract = pos.type === 'CE' ? row.ce : row.pe;
-              const isAvailable = !!contract && contract.available === true && contract.ltpAvailable === true;
-              if (isAvailable && contract.ltp > 0) {
-                pos.currentPrice = contract.ltp;
-              }
-            }
-          }
-        } else {
-          // Equity / Future / Spot instrument lookup
-          if (snap.spotPrice && snap.spotPrice > 0) {
-            pos.currentPrice = snap.spotPrice;
-          }
-        }
-
-        // Calculate PnL
-        if (pos.currentPrice > 0) {
-          if (pos.action === 'BUY') {
-            pos.pnl = Number(((pos.currentPrice - pos.entryPrice) * pos.quantity).toFixed(2));
-            pos.pnlPercent = pos.entryPrice > 0 ? Number((((pos.currentPrice - pos.entryPrice) / pos.entryPrice) * 100).toFixed(2)) : 0;
-          } else {
-            pos.pnl = Number(((pos.entryPrice - pos.currentPrice) * pos.quantity).toFixed(2));
-            pos.pnlPercent = pos.entryPrice > 0 ? Number((((pos.entryPrice - pos.currentPrice) / pos.entryPrice) * 100).toFixed(2)) : 0;
-          }
-        }
+      const expiry=manualPaperSnapshotExpiry(pos);
+      if(expiry===null)continue;
+      const mark=deriveManualPaperMark(pos,globalMarketFeed.peekCachedPaperSnapshot(pos.symbol,expiry),now);
+      if(!mark)continue; // Do not re-evaluate risk against a retained stale price.
+      if(mark.autoCloseReason){
+        toClose.push({id:pos.id,exitPrice:mark.currentPrice,pnl:mark.pnl,reason:mark.autoCloseReason});
+        try{
+          tradeReviewEngine.recordFromPaperPosition(pos,mark.currentPrice,mark.pnl,mark.autoCloseReason,new Date(now).toISOString());
+        }catch{console.error('[MTM AUTO-CLOSE] Trade review unavailable');}
+      }else{
+        toUpdate.push({id:pos.id,currentPrice:mark.currentPrice,pnl:mark.pnl});
       }
-    } catch (e) {
-      // Ignore calculation errors
-    }
-
-    // Auto SL / TP check with domain consistency guard
-    let autoCloseReason: string | null = null;
-    const isOption = pos.strikePrice && pos.strikePrice > 0;
-    
-    // Guard against corrupt spot SL placed on option premium (e.g. SL = 24800 on an option worth 100)
-    const isSaneStopLoss = pos.stopLoss && pos.stopLoss > 0 && (!isOption || pos.stopLoss < pos.entryPrice * 3.5);
-    const isSaneTarget = pos.targetPrice && pos.targetPrice > 0 && (!isOption || pos.targetPrice < pos.entryPrice * 10);
-
-    if (isSaneStopLoss && pos.stopLoss && pos.currentPrice > 0) {
-      if (pos.action === 'BUY' && pos.currentPrice <= pos.stopLoss) autoCloseReason = 'Stop Loss Hit';
-      if (pos.action === 'SELL' && pos.currentPrice >= pos.stopLoss) autoCloseReason = 'Stop Loss Hit';
-    }
-    if (isSaneTarget && pos.targetPrice && pos.currentPrice > 0) {
-      if (pos.action === 'BUY' && pos.currentPrice >= pos.targetPrice) autoCloseReason = 'Target Hit';
-      if (pos.action === 'SELL' && pos.currentPrice <= pos.targetPrice) autoCloseReason = 'Target Hit';
-    }
-
-    if (autoCloseReason) {
-      toClose.push({
-        id: pos.id,
-        exitPrice: pos.currentPrice,
-        pnl: pos.pnl,
-        reason: autoCloseReason
-      });
-      try {
-        tradeReviewEngine.recordFromPaperPosition(
-          pos,
-          pos.currentPrice,
-          pos.pnl,
-          autoCloseReason,
-          new Date().toISOString()
-        );
-      } catch (err) {
-        console.error('[MTM AUTO-CLOSE] Error recording trade review:', err);
-      }
-    } else {
-      toUpdate.push({
-        id: pos.id,
-        currentPrice: pos.currentPrice,
-        pnl: pos.pnl
-      });
-    }
+    }catch{/* Unavailable contract evidence must not trigger a mutation. */}
   }
 
   dbEngine.batchUpdatePaperPositionsMtm({ toUpdate, toClose });
