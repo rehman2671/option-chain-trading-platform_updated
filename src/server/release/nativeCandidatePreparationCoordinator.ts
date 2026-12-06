@@ -1,12 +1,12 @@
 import type Database from 'better-sqlite3';
-import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
+import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity,type BrokerOwnerBinding} from './serverBrokerOwnerBinding.js';
 import {readServerPreparationPolicy} from './serverPreparationPolicy.js';
 import {validListedOptionRequest,type ListedOptionRequest,type ListedOptionEvidence} from './exactListedOptionEvidence.js';
 import type {BrokerEntryIdentity,BoundBrokerEntryEvidence} from './boundBrokerEntryEvidence.js';
 import {prepareAuthenticatedCandidate} from './authenticatedCandidateJournal.js';
 import {fingerprintOwnerAccountJournal} from './entryPreparationJournal.js';
 import {fingerprintSignedEquityForPreparation} from './signedEquityObservation.js';
-import type {GreekMark} from './portfolioGreekEvidence.js';
+import {verifySignedGreekBatch,type SignedGreekBatch} from './signedGreekEvidence.js';
 
 export interface NativeCandidatePreparationProvider{
  getLiveConnectionStatus:()=>{isConnected:boolean;userId?:string};
@@ -18,8 +18,8 @@ export interface NativeCandidatePreparationInput{
  intentId:string;tag:string;instrumentKey:string;quantity:number;product:'I'|'D';
  underlying:ListedOptionRequest['underlying'];optionType:'CE'|'PE';strike:number;expiry:string;
  limitPricePaise:number;
- // INTERNAL trusted server marks only; no client or synthetic fallback.
- currentMarks:GreekMark[];candidateMark:GreekMark;
+ // INTERNAL issuer-attested marks only; no client or synthetic fallback.
+ greekBatch:SignedGreekBatch;
 }
 type Result=ReturnType<typeof prepareAuthenticatedCandidate>;
 const deny=(reason:string):Result=>({status:'DENIED',reason,orderAuthorized:false,capitalReleaseAuthorized:false});
@@ -39,9 +39,9 @@ export async function prepareFromNativeCandidateReads(db:Database.Database,princ
   const start=clock();
   if(!clockValid(start)||db.inTransaction||!principal||!id(principal.userId)||!input||!id(input.intentId)||
     typeof input.tag!=='string'||!/^[A-Za-z0-9_-]{1,40}$/.test(input.tag)||!Number.isSafeInteger(input.limitPricePaise)||input.limitPricePaise<=0||
-    !Array.isArray(input.currentMarks)||input.currentMarks.length>5000||!input.candidateMark)return deny('INVALID_NATIVE_PREPARATION_INPUT');
+    !input.greekBatch||!Array.isArray(input.greekBatch.marks)||input.greekBatch.marks.length>50)return deny('INVALID_NATIVE_PREPARATION_INPUT');
   // Copy only primitive request and mark data before the asynchronous boundary.
-  const x={...input,currentMarks:input.currentMarks.map(m=>({...m})),candidateMark:{...input.candidateMark}};
+  const x={...input,greekBatch:{...input.greekBatch,marks:input.greekBatch.marks.map(m=>({...m}))}};
   const p={...principal};
   const bind=(now:number)=>{
    const c=connection(provider);
@@ -57,8 +57,12 @@ export async function prepareFromNativeCandidateReads(db:Database.Database,princ
   if(!initial)return deny('NATIVE_PREPARATION_BINDING_UNAVAILABLE');
   const identity:BrokerEntryIdentity={accountId:initial.b.accountId,authEpoch:initial.b.authEpoch,instrumentKey:x.instrumentKey,quantity:x.quantity,product:x.product};
   const request:ListedOptionRequest={identity,underlying:x.underlying,optionType:x.optionType,strike:x.strike,expiry:x.expiry};
-  if(!validListedOptionRequest(request)||x.candidateMark.instrumentKey!==identity.instrumentKey||x.candidateMark.underlying!==x.underlying||
-     x.candidateMark.sessionEpoch!==String(identity.authEpoch))return deny('NATIVE_CANDIDATE_IDENTITY_INVALID');
+  if(!validListedOptionRequest(request))return deny('NATIVE_CANDIDATE_IDENTITY_INVALID');
+  const verifyGreeks=(b:BrokerOwnerBinding,keys:readonly string[],now:number)=>
+   verifySignedGreekBatch(x.greekBatch,b,p.sessionVersion,keys,now,process.env.BROKER_GREEK_ISSUER_KEYS);
+  const initialGreek=verifyGreeks(initial.b,x.greekBatch.marks.map(m=>m.instrumentKey),start);
+  if(!initialGreek||!initialGreek.marks.some(m=>m.instrumentKey===identity.instrumentKey&&m.underlying===x.underlying))
+   return deny('SIGNED_GREEK_EVIDENCE_REQUIRED');
   const same=(current:ReturnType<typeof bind>)=>!!current&&current.b.accountId===initial.b.accountId&&current.b.ownerId===initial.b.ownerId&&
     current.b.authEpoch===initial.b.authEpoch&&JSON.stringify(current.policy)===JSON.stringify(initial.policy)&&current.fingerprint===initial.fingerprint&&current.equity===initial.equity;
   const [listing,broker]=await Promise.all([
@@ -77,9 +81,18 @@ export async function prepareFromNativeCandidateReads(db:Database.Database,princ
   return db.transaction(()=>{
    const current=bind(end);
    if(!current||!same(current))return deny('NATIVE_PREPARATION_BINDING_CHANGED');
+   if(!Array.isArray(broker.reportedOptionPositions)||broker.reportedOptionPositions.length>5000)return deny('SIGNED_GREEK_POSITION_SCOPE_INVALID');
+   const positionKeys=[...new Set(broker.reportedOptionPositions.filter(p=>p.netQuantity!==0).map(p=>p.instrumentKey))];
+   const keys=[...new Set([...positionKeys,identity.instrumentKey])];
+   const greeks=verifyGreeks(current.b,keys,end);
+   if(!greeks||greeks.fingerprint!==initialGreek.fingerprint)return deny('SIGNED_GREEK_EVIDENCE_CHANGED_OR_INCOMPLETE');
+   const candidateMark=greeks.marks.find(m=>m.instrumentKey===identity.instrumentKey);
+   if(!candidateMark||candidateMark.underlying!==x.underlying)return deny('SIGNED_GREEK_CANDIDATE_MISMATCH');
+   const currentMarks=greeks.marks.filter(m=>positionKeys.includes(m.instrumentKey));
    const result=prepareAuthenticatedCandidate(db,p,current.c,{intentId:x.intentId,tag:x.tag,listing,
-    risk:{broker,expected:identity,sessionEpoch:String(identity.authEpoch),currentMarks:x.currentMarks,candidateMark:x.candidateMark,limitPricePaise:x.limitPricePaise}},end);
+    risk:{broker,expected:identity,sessionEpoch:String(identity.authEpoch),currentMarks,candidateMark,limitPricePaise:x.limitPricePaise}},end);
    if(fingerprintSignedEquityForPreparation(db,p,connection(provider),end)!==initial.equity)throw Error('SIGNED_EQUITY_CHANGED_DURING_PREPARATION');
+   if(verifyGreeks(current.b,keys,end)?.fingerprint!==initialGreek.fingerprint)throw Error('SIGNED_GREEK_TRUST_CHANGED_DURING_PREPARATION');
    return result;
   }).immediate();
  }catch{return deny('NATIVE_PREPARATION_UNAVAILABLE');}
