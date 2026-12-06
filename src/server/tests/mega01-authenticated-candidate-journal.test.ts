@@ -1,3 +1,4 @@
+import {inspectNativeReceiptRecovery} from '../release/nativeCandidateEvidenceReceipt.js';
 import {greekBatchSigningBytes} from '../release/signedGreekEvidence.js';
 import {generateKeyPairSync,sign} from 'node:crypto';
 import {recordSignedEquityObservation,equityObservationSigningBytes} from '../release/signedEquityObservation.js';
@@ -323,4 +324,23 @@ test('native receipt corruption and candidate drift deny future preparation read
  db.exec('UPDATE candidate_preparation_v1 SET strike=strike+1');
  assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,()=>now+2)).status,'DENIED');
  assert.equal(calls,0);assert.deepEqual(counts(db),[1,1,1]);
+}));
+
+test('native receipt recovery reports empty, matching and corrupt evidence without raw identifiers',()=>nativeFixture(async(db,p,x)=>{
+ const inspect=()=>inspectNativeReceiptRecovery(db,'account-a',principal.userId,now+1);
+ assert.equal(inspect().status,'EMPTY');
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'PREPARED');
+ assert.deepEqual(inspect(),{status:'LOCAL_RECEIPT_MATCHED',orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false});
+ db.exec("UPDATE native_candidate_evidence_v1 SET greek_hash='bad'");
+ assert.equal(inspect().status,'REVIEW_REQUIRED');
+}));
+test('native receipt recovery distinguishes legacy and cross-owner evidence',()=>nativeFixture(async(db,p,x)=>{
+ assert.equal(prepareAuthenticatedCandidate(db,principal,connection,candidate(),now+1).status,'PREPARED');
+ assert.equal(inspectNativeReceiptRecovery(db,'account-a',principal.userId,now+1).status,'LEGACY_RECEIPT_MISSING');
+ assert.equal(inspectNativeReceiptRecovery(db,'account-a','different-owner',now+1).status,'UNKNOWN');
+}));
+test('native receipt recovery reports orphan receipt without granting authority',()=>nativeFixture(async(db,p,x)=>{
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'PREPARED');
+ db.exec('DELETE FROM candidate_preparation_v1');
+ assert.equal(inspectNativeReceiptRecovery(db,'account-a',principal.userId,now+1).status,'REVIEW_REQUIRED');
 }));
