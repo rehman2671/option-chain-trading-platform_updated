@@ -20,7 +20,7 @@ export function parseStoredPremiumReview(raw:unknown,scenarioId:string,revision:
  return {status:r.status as string,alerts:r.alerts as string[],cashAtRisk:r.maximumLongOptionCashAtRiskINR as number,mark:r.latestIndicativeBidMarkINR as number|null,pnl:r.latestIndicativePnLAfterFeesINR as number|null,peak:r.confirmedPeakPremiumGainPoints as number|null,trail:r.hypotheticalTrailAlertPremiumPoints as number|null};
 }
 type Props={scenarioId:string;revision:number;tailHash:string};
-export function StoredPremiumReviewPanel(props:Props){
+export const StoredPremiumReviewPanel:React.FC<Props>=(props)=>{
  const [asOf,setAsOf]=useState(''),[policy,setPolicy]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const [result,setResult]=useState<ReturnType<typeof parseStoredPremiumReview>>(null);
  const request=useRef<AbortController|null>(null);
