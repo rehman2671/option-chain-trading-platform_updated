@@ -17,7 +17,7 @@ test('verified paper batch preserves exact legs, rejects duplicate and wildcard 
   assert.deepEqual(saved,[{id:'a',user_id:'owner-a',option_type:'CE',action:'BUY',strategy_group_id:'group',expiry:'2026-12-10'},{id:'b',user_id:'owner-a',option_type:'PE',action:'SELL',strategy_group_id:'group',expiry:'2026-12-10'}]);
   assert.throws(()=>insertVerifiedPaperBatch(db,'owner-b',[leg('a')]),/DUPLICATE/);
   assert.throws(()=>insertVerifiedPaperBatch(db,'GLOBAL',[leg('c')]),/INVALID_PAPER_BATCH/);
-  assert.throws(()=>insertVerifiedPaperBatch(db,'owner-a',[leg('c'),leg('c')]),/INVALID_PAPER_BATCH/);
+  assert.throws(()=>insertVerifiedPaperBatch(db,'owner-a',[leg('c'),leg('c')]),/INVALID_PAPER_BATCH_DUPLICATE_ID/);
   assert.equal(db.prepare('SELECT COUNT(*) FROM paper_positions').pluck().get(),2);
  }finally{db.close();}
 });

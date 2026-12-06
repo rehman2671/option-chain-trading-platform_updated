@@ -6,8 +6,8 @@ import {PAPER_ADMISSION_ROW_LIMIT} from './paperAdmissionSnapshot.js';
 /** Owner-only insert path for new modeled paper legs. No upsert or broker
  * transport. Read the whole owner snapshot before and after the batch. */
 export function insertVerifiedPaperBatch(db:Database.Database,owner:string,positions:PaperPosition[]){
- if(!paperId(owner)||owner==='GLOBAL'||!Array.isArray(positions)||positions.length<1||positions.length>20||
-  new Set(positions.map(p=>p?.id)).size!==positions.length)throw Error('INVALID_PAPER_BATCH');
+ if(!paperId(owner)||owner==='GLOBAL'||!Array.isArray(positions)||positions.length<1||positions.length>20)throw Error('INVALID_PAPER_BATCH');
+ if(new Set(positions.map(p=>p?.id)).size!==positions.length)throw Error('INVALID_PAPER_BATCH_DUPLICATE_ID');
  return db.transaction(()=>{
   const read=()=>db.prepare('SELECT * FROM paper_positions WHERE user_id=? ORDER BY id LIMIT ?').all(owner,PAPER_ADMISSION_ROW_LIMIT+1) as Record<string,unknown>[];
   const before=read();
