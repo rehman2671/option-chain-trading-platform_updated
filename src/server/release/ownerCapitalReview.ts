@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import {fingerprintRecoveryCandidateEvidence} from './nativeCandidateEvidenceReceipt.js';
 import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
 import {validOrderIntent,type OrderIntentEvidence} from './brokerOrderReconciliationEvidence.js';
 import {validStoredIntentState} from './durableOrderIntentLedger.js';
@@ -17,7 +18,7 @@ const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9:_-]{1,128}$/
 function connection(p:OwnerCapitalReviewProvider):NativeConnectionIdentity{
  const s=p.getLiveConnectionStatus();return {isConnected:s.isConnected,userId:s.userId,authEpoch:p.getBrokerAuthEpoch()};
 }
-type Target={account:string;epoch:number;owner:string;intent:OrderIntentEvidence;observedAt:number;amount:number;reservationState:string;reservationCreatedAt:number;accountFingerprint:string};
+type Target={account:string;epoch:number;owner:string;intent:OrderIntentEvidence;observedAt:number;amount:number;reservationState:string;reservationCreatedAt:number;accountFingerprint:string;candidateFingerprint:string};
 function target(db:Database.Database,p:VerifiedPrincipal,c:NativeConnectionIdentity,intentId:string,now:number):Target|null{
  const user=db.prepare('SELECT session_version FROM users WHERE id=? AND is_active=1').get(p.userId) as {session_version:number}|undefined;
  const b=resolveServerBrokerOwnerBinding(p,user?.session_version??null,c,process.env.BROKER_PREPARATION_OWNER_MAP,now);
@@ -31,8 +32,9 @@ function target(db:Database.Database,p:VerifiedPrincipal,c:NativeConnectionIdent
  const intent:OrderIntentEvidence={orderId:r.broker_order_id,instrumentKey:r.instrument_key,product:r.product,side:r.side,quantity:r.quantity,tag:r.tag};
  if(!validOrderIntent(intent))return null;
  const accountFingerprint=fingerprintOwnerAccountJournal(db,b.accountId,b.ownerId,now);
- if(!accountFingerprint)return null;
- return {account:b.accountId,epoch:b.authEpoch,owner:b.ownerId,intent,observedAt:r.observed_at,amount:r.amount_paise,reservationState:r.reservation_state,reservationCreatedAt:r.reservation_created_at,accountFingerprint};
+ const candidateFingerprint=fingerprintRecoveryCandidateEvidence(db,b.accountId,b.ownerId);
+ if(!accountFingerprint||!candidateFingerprint)return null;
+ return {account:b.accountId,epoch:b.authEpoch,owner:b.ownerId,intent,observedAt:r.observed_at,amount:r.amount_paise,reservationState:r.reservation_state,reservationCreatedAt:r.reservation_created_at,accountFingerprint,candidateFingerprint};
 }
 export function initOwnerCapitalReview(db:Database.Database){
  db.exec(`CREATE TABLE IF NOT EXISTS owner_capital_review_v1(
