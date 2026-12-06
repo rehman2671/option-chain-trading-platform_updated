@@ -22,7 +22,7 @@ import {manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvide
 import {applyVerifiedManualPaperMark} from './src/server/engine/verifiedManualPaperMark.js';
 import {readBoundedPaperMtmPage} from './src/server/engine/boundedPaperMtmPage.js';
 import {pruneOrphanPaperMarkWatermarks} from './src/server/engine/paperMarkWatermarkMaintenance.js';
-import {deliverManualPaperReviews} from './src/server/engine/manualPaperReviewOutbox.js';
+import {deliverManualPaperReviews,inspectOwnerPaperReviewReceipts} from './src/server/engine/manualPaperReviewOutbox.js';
 import {randomUUID} from 'node:crypto';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
@@ -924,6 +924,17 @@ async function startServer() {
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
+  });
+
+  // Historical local modeled review evidence, not global quant reviews.
+  app.get('/api/paper-trading/review-receipts',expensiveApiLimiter,(req,res)=>{
+    res.setHeader('Cache-Control','no-store');
+    const owner=getUserFromRequest(req)?.id;
+    if(!owner)return res.status(401).json({error:'Authentication required'});
+    try{
+      const summary=inspectOwnerPaperReviewReceipts(dbEngine.getRawDatabase(),owner);
+      return res.status(summary.status==='UNAVAILABLE'?503:200).json(summary);
+    }catch{return res.status(503).json({error:'Paper review receipt evidence unavailable'});}
   });
 
   // BUG 6 & BUG 5: /start endpoint replaces /order with margin gate and multi-leg group placement
