@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {initEntryPreparationJournal,prepareEntryJournal,recordPreparedEntryEvidence,inspectPreparedEntries,type PreparationInput} from '../release/entryPreparationJournal.js';
+import {initEntryPreparationJournal,prepareEntryJournal,recordPreparedEntryEvidence,inspectPreparedEntries,inspectAccountJournalIntegrity,type PreparationInput} from '../release/entryPreparationJournal.js';
 import {observeDurableDrawdown} from '../release/durableDrawdownLedger.js';
 import {claimDurableIntent} from '../release/durableOrderIntentLedger.js';
 import {reserveCapitalReadOnlyAuthority} from '../release/capitalReservationLedger.js';
@@ -101,4 +101,65 @@ test('unresolved reservations quarantine new preparations across owners and conn
   observeDurableDrawdown(second,{accountScope:'b',equityPaise:100000,observedAt:now},now);
   assert.equal(prepareEntryJournal(second,b,now+2).status,'PREPARED');
  }finally{first.close();second.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('account journal consistency fences corrupted sibling intent states and keeps other accounts independent',()=>{
+ const db=new Database(':memory:');
+ try{init(db);assert.equal(prepareEntryJournal(db,fixture,now).status,'PREPARED');
+  assert.equal(inspectAccountJournalIntegrity(db,'a',now).status,'LOCAL_CONSISTENT');
+  db.prepare("UPDATE execution_intent_v1 SET state='INVALID' WHERE intent_id='i-a'").run();
+  assert.equal(inspectAccountJournalIntegrity(db,'a',now).status,'UNKNOWN');
+  assert.equal(prepareEntryJournal(db,other(1000),now).reason,'ACCOUNT_RECOVERY_REQUIRED');
+  assert.equal(prepareEntryJournal(db,fixture,now).status,'DENIED');
+  assert.equal(count(db,'execution_intent_v1'),1);assert.equal(count(db,'capital_reservation_v1'),1);
+  assert.equal(inspectAccountJournalIntegrity(db,'b',now).status,'LOCAL_CONSISTENT');
+ }finally{db.close();}
+});
+test('account journal rejects future reservation time or impossible acknowledged state with held reservation',()=>{
+ const db=new Database(':memory:');
+ try{init(db);prepareEntryJournal(db,fixture,now);
+  db.prepare("UPDATE capital_reservation_v1 SET created_at=?").run(now+1);
+  assert.equal(inspectAccountJournalIntegrity(db,'a',now).status,'UNKNOWN');
+  db.prepare("UPDATE capital_reservation_v1 SET created_at=?").run(now);
+  db.exec("UPDATE execution_intent_v1 SET state='ACKNOWLEDGED',broker_order_id='order-a',filled_quantity=0");
+  assert.equal(inspectAccountJournalIntegrity(db,'a',now).status,'RECOVERY_REQUIRED');
+  assert.equal(prepareEntryJournal(db,other(1000),now).status,'DENIED');
+ }finally{db.close();}
+});
+test('account preparation rolls back if intent trigger changes an unrelated row',()=>{
+ const db=new Database(':memory:');
+ try{init(db);prepareEntryJournal(db,fixture,now);
+  db.exec("CREATE TRIGGER mutate_sibling_intent AFTER INSERT ON execution_intent_v1 WHEN NEW.intent_id='i-b' BEGIN UPDATE execution_intent_v1 SET quantity=66 WHERE intent_id='i-a'; END");
+  assert.equal(prepareEntryJournal(db,other(1000),now).status,'DENIED');
+  assert.equal(db.prepare("SELECT quantity FROM execution_intent_v1 WHERE intent_id='i-a'").pluck().get(),65);
+  assert.equal(count(db,'execution_intent_v1'),1);assert.equal(count(db,'capital_reservation_v1'),1);
+ }finally{db.close();}
+});
+test('account preparation rolls back if reservation trigger mutates new intent identity',()=>{
+ const db=new Database(':memory:');
+ try{init(db);
+  db.exec("CREATE TRIGGER mutate_claim AFTER INSERT ON capital_reservation_v1 BEGIN UPDATE execution_intent_v1 SET quantity=1 WHERE intent_id=NEW.intent_id; END");
+  assert.equal(prepareEntryJournal(db,fixture,now).status,'DENIED');
+  assert.equal(count(db,'execution_intent_v1'),0);assert.equal(count(db,'capital_reservation_v1'),0);
+ }finally{db.close();}
+});
+test('account journal detects unmatched owners and retains false authority flags',()=>{
+ const db=new Database(':memory:');
+ try{init(db);prepareEntryJournal(db,fixture,now);
+  db.exec("UPDATE capital_reservation_v1 SET owner_id='owner-b'");
+  const r=inspectAccountJournalIntegrity(db,'a',now);
+  assert.equal(r.status,'RECOVERY_REQUIRED');
+  assert.equal(r.orderAuthorized,false);assert.equal(r.capitalReleaseAuthorized,false);assert.equal(r.retryAuthorized,false);assert.equal(r.brokerCapitalVerified,false);
+  assert.equal(prepareEntryJournal(db,other(1000),now).status,'DENIED');
+  assert.equal(prepareEntryJournal(db,fixture,now).status,'DENIED');
+ }finally{db.close();}
+});
+test('account journal fails closed on over-cap orphan intent rows',()=>{
+ const db=new Database(':memory:');
+ try{init(db);
+  db.transaction(()=>{for(let i=0;i<501;i++)assert.equal(claimDurableIntent(db,{...fixture.intent,intentId:'id-'+i,tag:'tag-'+i},now).status,'CLAIMED');})();
+  assert.equal(inspectAccountJournalIntegrity(db,'a',now).status,'UNKNOWN');
+  assert.equal(prepareEntryJournal(db,fixture,now).status,'DENIED');
+  assert.equal(count(db,'capital_reservation_v1'),0);
+ }finally{db.close();}
 });

@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import {initCapitalReservationLedger,reserveCapitalReadOnlyAuthority,markReservationUnknown} from './capitalReservationLedger.js';
-import {initDurableOrderIntentLedger,claimDurableIntent,recordIntentEvidence,type DurableIntent} from './durableOrderIntentLedger.js';
+import {initDurableOrderIntentLedger,claimDurableIntent,recordIntentEvidence,validStoredIntentState,type DurableIntent} from './durableOrderIntentLedger.js';
 import {initDurableDrawdownLedger,readDurableDrawdown} from './durableDrawdownLedger.js';
 import {aggregatePortfolioGreekEvidence,type PortfolioGreekInput} from './portfolioGreekEvidence.js';
 
@@ -21,6 +21,50 @@ type Reservation={owner_id:string;amount_paise:number;state:string};
 function reservation(db:Database.Database,i:DurableIntent):Reservation|undefined{
   return db.prepare('SELECT owner_id,amount_paise,state FROM capital_reservation_v1 WHERE account_scope=? AND intent_id=?').get(i.accountScope,i.intentId) as Reservation|undefined;
 }
+
+const ACCOUNT_JOURNAL_LIMIT=500;
+type AccountIntentRow={account_scope:string;owner_id:string;intent_id:string;instrument_key:string;product:string;side:string;quantity:number;tag:string;broker_order_id:string|null;state:string;filled_quantity:number|null;terminal:number;observed_at:number};
+type AccountReservationRow={account_scope:string;owner_id:string;intent_id:string;amount_paise:number;state:string;created_at:number};
+type AccountSnapshot={intents:AccountIntentRow[];reservations:AccountReservationRow[]};
+const validIntentRow=(r:AccountIntentRow,scope:string,now:number)=>r.account_scope===scope&&identifier(r.owner_id)&&identifier(r.intent_id)&&
+ typeof r.instrument_key==='string'&&/^(NSE_FO|BSE_FO)\\|[0-9]+$/.test(r.instrument_key)&&['I','D'].includes(r.product)&&['BUY','SELL'].includes(r.side)&&
+ typeof r.tag==='string'&&/^[A-Za-z0-9_-]{1,40}$/.test(r.tag)&&validStoredIntentState(r,now);
+const validReservationRow=(r:AccountReservationRow,scope:string,now:number)=>r.account_scope===scope&&identifier(r.owner_id)&&identifier(r.intent_id)&&
+ Number.isSafeInteger(r.amount_paise)&&r.amount_paise>0&&['HELD','UNKNOWN'].includes(r.state)&&Number.isSafeInteger(r.created_at)&&r.created_at>0&&r.created_at<=now;
+function readAccountSnapshot(db:Database.Database,scope:string,now:number):AccountSnapshot|null{
+ const intents=db.prepare('SELECT account_scope,owner_id,intent_id,instrument_key,product,side,quantity,tag,broker_order_id,state,filled_quantity,terminal,observed_at FROM execution_intent_v1 WHERE account_scope=? ORDER BY intent_id LIMIT ?').all(scope,ACCOUNT_JOURNAL_LIMIT+1) as AccountIntentRow[];
+ const reservations=db.prepare('SELECT account_scope,owner_id,intent_id,amount_paise,state,created_at FROM capital_reservation_v1 WHERE account_scope=? ORDER BY intent_id LIMIT ?').all(scope,ACCOUNT_JOURNAL_LIMIT+1) as AccountReservationRow[];
+ if(intents.length>ACCOUNT_JOURNAL_LIMIT||reservations.length>ACCOUNT_JOURNAL_LIMIT||
+ !intents.every(r=>validIntentRow(r,scope,now))||!reservations.every(r=>validReservationRow(r,scope,now))||
+ new Set(intents.map(r=>r.intent_id)).size!==intents.length||new Set(intents.map(r=>r.tag)).size!==intents.length||
+ new Set(intents.filter(r=>r.broker_order_id!==null).map(r=>r.broker_order_id)).size!==intents.filter(r=>r.broker_order_id!==null).length||
+ new Set(reservations.map(r=>r.intent_id)).size!==reservations.length||
+ reservations.reduce((a,r)=>a+BigInt(r.amount_paise),0n)>BigInt(Number.MAX_SAFE_INTEGER))return null;
+ return {intents,reservations};
+}
+function pairedAccountSnapshot(s:AccountSnapshot):boolean{
+ const byId=new Map(s.reservations.map(r=>[r.intent_id,r]));
+ return s.intents.length===s.reservations.length&&s.intents.every(i=>{
+  const r=byId.get(i.intent_id);
+  return !!r&&r.owner_id===i.owner_id&&r.created_at<=i.observed_at&&
+    (i.state==='CLAIMED_UNRESOLVED'||r.state==='UNKNOWN');
+ });
+}
+const sameSnapshot=(a:AccountSnapshot,b:AccountSnapshot)=>JSON.stringify(a)===JSON.stringify(b);
+const withoutIntent=(s:AccountSnapshot,id:string):AccountSnapshot=>({intents:s.intents.filter(r=>r.intent_id!==id),reservations:s.reservations.filter(r=>r.intent_id!==id)});
+/** Internal account-wide consistency fence; never return other owners' rows
+ * or infer actual broker balance, dispatch authority or capital release. */
+export function inspectAccountJournalIntegrity(db:Database.Database,scope:string,now:number){
+ const flags={orderAuthorized:false as const,capitalReleaseAuthorized:false as const,retryAuthorized:false as const,brokerCapitalVerified:false as const};
+ const unknown=()=>({...flags,status:'UNKNOWN' as const});
+ if(!identifier(scope)||!Number.isSafeInteger(now)||now<=0)return unknown();
+ try{return db.transaction(()=>{
+  const s=readAccountSnapshot(db,scope,now);
+  if(!s)return unknown();
+  return {...flags,status:!pairedAccountSnapshot(s)||s.reservations.some(r=>r.state==='UNKNOWN')?'RECOVERY_REQUIRED' as const:'LOCAL_CONSISTENT' as const};
+ })();}catch{return unknown();}
+}
+
 export function initEntryPreparationJournal(db:Database.Database):void{
   db.transaction(()=>{initCapitalReservationLedger(db);initDurableOrderIntentLedger(db);initDurableDrawdownLedger(db);}).immediate();
 }
@@ -32,6 +76,8 @@ export function prepareEntryJournal(db:Database.Database,x:PreparationInput,now:
   try{return db.transaction(()=>{
     // Both ledgers are inside the same outer immediate transaction. A failed
     // child operation rolls back both; an orphan is never silently repaired.
+    const original=readAccountSnapshot(db,x.accountScope,now);
+    if(!original||!pairedAccountSnapshot(original))throw Error('ACCOUNT_RECOVERY_REQUIRED');
     const before=reservation(db,x.intent);
     const claim=claimDurableIntent(db,x.intent,now);
     if(claim.status==='REPLAY'){
@@ -59,11 +105,17 @@ export function prepareEntryJournal(db:Database.Database,x:PreparationInput,now:
     const held=reserveCapitalReadOnlyAuthority(db,{accountScope:x.accountScope,ownerId:x.ownerId,intentId:x.intent.intentId,
       amountPaise:x.amountPaise,budgetPaise:x.budget.availablePaise,budgetObservedAt:x.budget.observedAt},now);
     if(held.status!=='HELD')throw Error('CAPITAL_RESERVATION_DENIED');
+    const final=readAccountSnapshot(db,x.accountScope,now);
+    const saved=final?.intents.find(r=>r.intent_id===x.intent.intentId);
+    const reserve=final?.reservations.find(r=>r.intent_id===x.intent.intentId);
+    if(!final||!pairedAccountSnapshot(final)||!sameSnapshot(original,withoutIntent(final,x.intent.intentId))||
+       !saved||saved.owner_id!==x.ownerId||saved.instrument_key!==x.intent.instrumentKey||saved.product!==x.intent.product||saved.side!==x.intent.side||saved.quantity!==x.intent.quantity||saved.tag!==x.intent.tag||saved.state!=='CLAIMED_UNRESOLVED'||saved.observed_at!==now||
+       !reserve||reserve.amount_paise!==x.amountPaise||reserve.state!=='HELD'||reserve.created_at!==now)throw Error('ACCOUNT_JOURNAL_WRITE_UNCONFIRMED');
     return result('PREPARED','Atomic intent and reservation recorded; no dispatch authority');
   }).immediate();}catch(e){
     const code=e instanceof Error?e.message:'';
     return result('DENIED',['REPLAY_RESERVATION_CONFLICT','INTENT_OR_RESERVATION_CONFLICT','DRAWDOWN_EVIDENCE_BLOCKED',
-      'PORTFOLIO_EVIDENCE_BLOCKED','CAPITAL_RESERVATION_DENIED','ACCOUNT_RECOVERY_REQUIRED'].includes(code)?code:'PREPARATION_STORAGE_UNAVAILABLE');
+      'PORTFOLIO_EVIDENCE_BLOCKED','CAPITAL_RESERVATION_DENIED','ACCOUNT_RECOVERY_REQUIRED','ACCOUNT_JOURNAL_WRITE_UNCONFIRMED'].includes(code)?code:'PREPARATION_STORAGE_UNAVAILABLE');
   }
 }
 /** Reconcile a previously journaled intent and retain all reserved capital.
