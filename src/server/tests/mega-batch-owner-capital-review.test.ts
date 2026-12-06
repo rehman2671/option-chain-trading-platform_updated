@@ -68,3 +68,47 @@ test('stale or malformed authority response cannot record review; browser refuse
  assert.equal(parseRecoveryAction({...base,accountFlatCertified:true},'capital-review'),null);
  assert.ok(parseRecoveryAction({...base,status:'RECORDED'},'reconcile'));
 }));
+
+test('capital review rejects orphaned or cross-owner account journal before native read',()=>fixture(async(db,p)=>{
+ let calls=0;p.getBrokerCapitalReleaseReview=async()=>{calls++;return {status:'REVIEW_REQUIRED',reason:'fixture',...flags}};
+ db.prepare("INSERT INTO capital_reservation_v1 VALUES('account-a','owner-b','orphan',1,'UNKNOWN',?)").run(now);
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'DENIED');
+ assert.equal(calls,0);
+ assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
+}));
+test('capital review refuses account journal changed during native read even if selected target is unchanged',()=>fixture(async(db,p)=>{
+ p.getBrokerCapitalReleaseReview=async()=>{
+  db.prepare("INSERT INTO capital_reservation_v1 VALUES('account-a','owner-a','orphan',1,'UNKNOWN',?)").run(now);
+  return {status:'REVIEW_REQUIRED',reason:'fixture',...flags};
+ };
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'DENIED');
+ assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
+ assert.equal(db.prepare("SELECT amount_paise FROM capital_reservation_v1 WHERE intent_id='intent-a'").pluck().get(),10000);
+}));
+test('capital review rolls back receipt and trigger-induced capital mutation',()=>fixture(async(db,p)=>{
+ db.exec("CREATE TRIGGER change_capital AFTER INSERT ON owner_capital_review_v1 BEGIN UPDATE capital_reservation_v1 SET amount_paise=1 WHERE intent_id=NEW.intent_id; END");
+ const x=await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2);
+ assert.equal(x.status,'UNKNOWN');assert.equal(x.capitalReleaseAuthorized,false);
+ assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+}));
+test('capital review rolls back receipt and trigger-induced session revocation',()=>fixture(async(db,p)=>{
+ db.exec("CREATE TRIGGER revoke_session AFTER INSERT ON owner_capital_review_v1 BEGIN UPDATE users SET session_version=3 WHERE id=NEW.owner_id; END");
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'UNKNOWN');
+ assert.equal(db.prepare("SELECT session_version FROM users WHERE id='owner-a'").pluck().get(),2);
+ assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
+}));
+test('capital review rejects corrupted previous metadata rather than overwriting it',()=>fixture(async(db,p)=>{
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'REVIEW_REQUIRED');
+ db.exec("UPDATE owner_capital_review_v1 SET recorded_at=-1");
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+3)).status,'UNKNOWN');
+ assert.equal(db.prepare('SELECT recorded_at FROM owner_capital_review_v1').pluck().get(),-1);
+}));
+test('capital review rollback preserves prior receipt when update mutates intent evidence',()=>fixture(async(db,p)=>{
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'REVIEW_REQUIRED');
+ db.exec("CREATE TRIGGER change_intent AFTER UPDATE ON owner_capital_review_v1 BEGIN UPDATE execution_intent_v1 SET observed_at=NEW.recorded_at WHERE intent_id=NEW.intent_id; END");
+ p.getBrokerCapitalReleaseReview=async()=>({status:'BLOCKED',reason:'fixture',...flags});
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+3)).status,'UNKNOWN');
+ assert.equal(db.prepare('SELECT status FROM owner_capital_review_v1').pluck().get(),'REVIEW_REQUIRED');
+ assert.equal(db.prepare('SELECT observed_at FROM execution_intent_v1').pluck().get(),now+1);
+}));
