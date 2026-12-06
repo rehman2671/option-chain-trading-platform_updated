@@ -50,3 +50,26 @@ test('impossible terminal state or still-held broker-evidenced intent requires r
   assert.ok(inspectExecutionJournalIntegrity(db,'account-a','owner-a',now).items[0].issues.includes('INVALID_INTENT'));
  }finally{db.close();}
 });
+
+test('missing candidate receipt is review-required even when intent and reservation match',()=>{
+ const db=fixture();try{
+  seed(db);db.prepare('DELETE FROM candidate_preparation_v1').run();
+  const result=inspectExecutionJournalIntegrity(db,'account-a','owner-a',now);
+  assert.equal(result.status,'REVIEW_REQUIRED');
+  assert.deepEqual(result.items,[{intentId:'intent-a',issues:['CANDIDATE_MISSING']}]);
+  assert.equal(result.reservedPaise,null);
+  assert.equal(result.orderAuthorized,false);
+ }finally{db.close();}
+});
+test('joined audit rejects reservation below exact premium and fee floor and future evidence',()=>{
+ const db=fixture();try{
+  seed(db);
+  db.prepare('UPDATE candidate_preparation_v1 SET reserved_paise=5099').run();
+  db.prepare('UPDATE capital_reservation_v1 SET amount_paise=5099').run();
+  const result=inspectExecutionJournalIntegrity(db,'account-a','owner-a',now);
+  assert.equal(result.status,'REVIEW_REQUIRED');assert.ok(result.items[0].issues.includes('CANDIDATE_MISMATCH'));
+  db.prepare('UPDATE candidate_preparation_v1 SET reserved_paise=6000,observed_at=?').run(now+1);
+  db.prepare('UPDATE capital_reservation_v1 SET amount_paise=6000').run();
+  assert.ok(inspectExecutionJournalIntegrity(db,'account-a','owner-a',now).items[0].issues.includes('CANDIDATE_MISMATCH'));
+ }finally{db.close();}
+});
