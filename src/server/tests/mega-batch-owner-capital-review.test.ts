@@ -1,7 +1,8 @@
+import {initAuthenticatedCandidateJournal} from '../release/authenticatedCandidateJournal.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import {initEntryPreparationJournal,prepareEntryJournal,recordPreparedEntryEvidence,inspectPreparedEntries} from '../release/entryPreparationJournal.js';
+import {prepareEntryJournal,recordPreparedEntryEvidence,inspectPreparedEntries} from '../release/entryPreparationJournal.js';
 import {observeDurableDrawdown} from '../release/durableDrawdownLedger.js';
 import {reviewOwnerCapital,initOwnerCapitalReview,type OwnerCapitalReviewProvider} from '../release/ownerCapitalReview.js';
 import {parseRecoveryAction} from '../../lib/brokerRecoveryView.js';
@@ -16,7 +17,7 @@ async function fixture(fn:(db:Database.Database,p:OwnerCapitalReviewProvider)=>P
  try{
   process.env.BROKER_PREPARATION_OWNER_MAP=JSON.stringify([{ownerId:'owner-a',accountId:'account-a'},{ownerId:'owner-b',accountId:'account-b'}]);
   db.exec('CREATE TABLE users(id TEXT PRIMARY KEY,is_active INTEGER,session_version INTEGER);INSERT INTO users VALUES(\'owner-a\',1,2),(\'owner-b\',1,2)');
-  initEntryPreparationJournal(db);initOwnerCapitalReview(db);
+  initAuthenticatedCandidateJournal(db);initOwnerCapitalReview(db);
   observeDurableDrawdown(db,{accountScope:'account-a',equityPaise:1000000,observedAt:now},now);
   assert.equal(prepareEntryJournal(db,{intent,accountScope:'account-a',ownerId:'owner-a',sessionEpoch:'2',amountPaise:10000,
    budget:{accountScope:'account-a',sessionEpoch:'2',availablePaise:100000,observedAt:now},
@@ -111,4 +112,20 @@ test('capital review rollback preserves prior receipt when update mutates intent
  assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+3)).status,'UNKNOWN');
  assert.equal(db.prepare('SELECT status FROM owner_capital_review_v1').pluck().get(),'REVIEW_REQUIRED');
  assert.equal(db.prepare('SELECT observed_at FROM execution_intent_v1').pluck().get(),now+1);
+}));
+
+test('capital review rejects newly appearing candidate evidence during native read',()=>fixture(async(db,p)=>{
+ p.getBrokerCapitalReleaseReview=async()=>{db.prepare('INSERT INTO candidate_preparation_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('account-a','intent-a','owner-a','v1','a'.repeat(64),2,2,'NSE_FO|123','I',65,'tag-a','2026-12-31','NIFTY','CE',25000,65,5,100,100,10000,now); return {status:'REVIEW_REQUIRED',reason:'fixture',...flags};};
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'DENIED');
+ assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+}));
+test('capital review rolls back trigger-induced receipt change while preserving reservations',()=>fixture(async(db,p)=>{
+ db.prepare('INSERT INTO candidate_preparation_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('account-a','intent-a','owner-a','v1','a'.repeat(64),2,2,'NSE_FO|123','I',65,'tag-a','2026-12-31','NIFTY','CE',25000,65,5,100,100,10000,now);
+ db.prepare('INSERT INTO native_candidate_evidence_v1 VALUES(?,?,?,?,?,?,?,?,?,?)').run('account-a','intent-a','owner-a',2,2,'a'.repeat(64),'b'.repeat(64),'c'.repeat(64),now,'d'.repeat(64));
+ db.exec("CREATE TRIGGER change_receipt AFTER INSERT ON owner_capital_review_v1 BEGIN UPDATE native_candidate_evidence_v1 SET greek_hash='changed'; END");
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'UNKNOWN');
+ assert.equal(db.prepare('SELECT greek_hash FROM native_candidate_evidence_v1').pluck().get(),'c'.repeat(64));
+ assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
 }));
