@@ -357,3 +357,46 @@ test('durable closing-instant quote receipt rejects without advancing revision',
   }
  }finally{db.close();}
 });
+
+test('paper trail confirmation needs observed-time separation, not delayed delivery alone',async()=>{
+ const {reviewPhase76NrmlPaperRisk}=await import('../engine/ema15m/adaptivePhase76NrmlPaperRiskMonitor.js');
+ const position={source:'HYPOTHETICAL_LONG_OPTION_NOT_BROKER_POSITION' as const,instrumentKey:key,horizon:'1W' as const,optionType:'CE' as const,enteredAt:at(0),assumedExchangeExpiryDateIST:'2026-12-02',lotSize:65,lots:2,assumedEntryAskPremiumPoints:100,assumedNonRecoverableFeesINR:0};
+ const policy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP' as const,armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+ const q=(observedAt:string,receivedAt:string,bid:number)=>({source:'MANUAL_OR_SYNTHETIC_PAPER_MARK_NOT_VERIFIED_L1' as const,observedAt,receivedAt,bestBidPremiumPoints:bid,displayedBestBidDepthLots:2});
+ const evaluate=(quotes:ReturnType<typeof q>[],evaluationAt:string)=>reviewPhase76NrmlPaperRisk({mode:'OFFLINE_NRML_PAPER_RISK_REVIEW_V1',position,policy,quotes,evaluationAt});
+ const first=q(at(10),at(10),160);
+ const burst=q(new Date(Date.parse(at(10))+1000).toISOString(),at(11),160);
+ const result=evaluate([first,burst],at(11));
+ assert.equal(result.hypotheticalTrailAlertPremiumPoints,null);
+ assert.equal(result.paperConfirmationCount,0);
+ assert.ok(result.alerts.includes('UNCONFIRMED_PREMIUM_SPIKE_IGNORED'));
+ const confirmed=evaluate([first,burst,q(at(12),at(12),160)],at(12));
+ assert.equal(confirmed.hypotheticalTrailAlertPremiumPoints,140);
+ assert.equal(confirmed.paperConfirmationCount,2);
+ const raised=evaluate([first,q(at(11),at(11),160),q(at(12),at(12),190),q(new Date(Date.parse(at(12))+1000).toISOString(),at(13),190)],at(13));
+ assert.equal(raised.hypotheticalTrailAlertPremiumPoints,140);
+ assert.equal(raised.paperConfirmationCount,2);
+ assert.equal(raised.liveExecutionAuthorized,false);
+});
+test('paper trail confirmation expires from original observation rather than receipt',async()=>{
+ const {reviewPhase76NrmlPaperRisk}=await import('../engine/ema15m/adaptivePhase76NrmlPaperRiskMonitor.js');
+ const q=(o:number,r:number)=>({source:'MANUAL_OR_SYNTHETIC_PAPER_MARK_NOT_VERIFIED_L1' as const,observedAt:at(o),receivedAt:at(r),bestBidPremiumPoints:160,displayedBestBidDepthLots:2});
+ const result=reviewPhase76NrmlPaperRisk({mode:'OFFLINE_NRML_PAPER_RISK_REVIEW_V1',evaluationAt:at(16),
+  position:{source:'HYPOTHETICAL_LONG_OPTION_NOT_BROKER_POSITION',instrumentKey:key,horizon:'1W',optionType:'CE',enteredAt:at(0),assumedExchangeExpiryDateIST:'2026-12-02',lotSize:65,lots:2,assumedEntryAskPremiumPoints:100,assumedNonRecoverableFeesINR:0},
+  policy:{source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2},quotes:[q(10,14),q(16,16)]});
+ assert.equal(result.hypotheticalTrailAlertPremiumPoints,null);
+ assert.equal(result.paperConfirmationCount,0);
+});
+test('standalone risk review never treats previous IST day quote as current mark under long age policy',async()=>{
+ const {reviewPhase76NrmlPaperRisk}=await import('../engine/ema15m/adaptivePhase76NrmlPaperRiskMonitor.js');
+ const next='2026-11-26T09:16:00+05:30';
+ const result=reviewPhase76NrmlPaperRisk({mode:'OFFLINE_NRML_PAPER_RISK_REVIEW_V1',evaluationAt:next,
+  position:{source:'HYPOTHETICAL_LONG_OPTION_NOT_BROKER_POSITION',instrumentKey:key,horizon:'1W',optionType:'CE',enteredAt:at(0),assumedExchangeExpiryDateIST:'2026-12-02',lotSize:65,lots:2,assumedEntryAskPremiumPoints:100,assumedNonRecoverableFeesINR:0},
+  policy:{source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:86400,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2},
+  quotes:[{source:'MANUAL_OR_SYNTHETIC_PAPER_MARK_NOT_VERIFIED_L1',observedAt:at(359),receivedAt:at(359),bestBidPremiumPoints:160,displayedBestBidDepthLots:2}]});
+ assert.equal(result.latestIndicativeBidMarkINR,null);
+ assert.equal(result.latestIndicativePnLAfterFeesINR,null);
+ assert.ok(result.alerts.includes('STALE_OR_MISSING_QUOTE_REVIEW'));
+ assert.equal(result.alerts.includes('UNCONFIRMED_PREMIUM_SPIKE_IGNORED'),false);
+ assert.equal(result.brokerOrderInstruction,null);
+});
