@@ -410,12 +410,12 @@ test('stored premium browser parser binds actual paper review to scenario, revis
   r=ok(append(db,r,'high2',quote(12,160)));
   const policy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
   const raw=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(12),policy},now);
-  const parsed=parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(12));
+  const parsed=parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(12),policy);
   assert.ok(parsed);assert.equal(parsed.trail,140);assert.equal(parsed.cashAtRisk,13000);
-  assert.equal(parseStoredPremiumReview(raw,id,r.revision+1,r.tailHash,at(12)),null);
-  assert.equal(parseStoredPremiumReview(raw,id,r.revision,'0'.repeat(64),at(12)),null);
-  assert.equal(parseStoredPremiumReview(raw,'another',r.revision,r.tailHash,at(12)),null);
-  assert.equal(parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(13)),null);
+  assert.equal(parseStoredPremiumReview(raw,id,r.revision+1,r.tailHash,at(12),policy),null);
+  assert.equal(parseStoredPremiumReview(raw,id,r.revision,'0'.repeat(64),at(12),policy),null);
+  assert.equal(parseStoredPremiumReview(raw,'another',r.revision,r.tailHash,at(12),policy),null);
+  assert.equal(parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(13),policy),null);
   assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(12),now)).revision,r.revision);
  }finally{db.close();}
 });
@@ -427,8 +427,13 @@ test('stored premium browser parser refuses execution authority and contradictor
   const policy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
   const raw=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(11),policy},now);
   assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('unavailable');
-  const parse=(x:unknown)=>parseStoredPremiumReview(x,id,r.revision,r.tailHash,at(11));
+  const parse=(x:unknown)=>parseStoredPremiumReview(x,id,r.revision,r.tailHash,at(11),policy);
   assert.ok(parse(raw));
+  assert.equal(parse({...raw,evaluatedPolicy:{...policy,armGainPremiumPoints:60}}),null);
+  assert.equal(parse({...raw,evaluatedPolicy:{...policy,extra:true}}),null);
+  assert.equal(parse({...raw,evaluatedPolicy:undefined}),null);
+  assert.equal(parse({...raw,evaluatedPolicy:{...policy,maximumQuoteAgeSeconds:'300'}}),null);
+  assert.equal(parse({...raw,evaluatedPolicy:Object.fromEntries(Object.entries(policy).reverse())})!==null,true);
   for(const bad of [{...raw,orderAuthorized:true},{...raw,markInDeclaredSession:false},{...raw,review:{...raw.review,liveExecutionAuthorized:true}},{...raw,review:{...raw.review,realizedPnLINR:10}},{...raw,review:{...raw.review,alerts:['UNKNOWN_ALERT']}}])assert.equal(parse(bad),null);
  }finally{db.close();}
 });
