@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import {paperId,paperPremium,paperReason} from './paperManualMutation.js';
+import {enqueueManualPaperReview} from './manualPaperReviewOutbox.js';
 import {readPaperAdmissionSnapshot,standalonePaperRequirement,PAPER_ADMISSION_ROW_LIMIT} from './paperAdmissionSnapshot.js';
 import type {MarginCheckRequest} from '../../types.js';
 
@@ -46,12 +47,12 @@ export async function buildPaperPortfolioLedger(evidence:ReturnType<typeof readP
 
 type CloseRow={id:string;user_id:string;status:string;symbol:string;strategy_group_id:string|null;entry_price:number;current_price:number;quantity:number;action:'BUY'|'SELL';[key:string]:unknown};
 /** Manual paper group close is independent of portfolio pagination and financial snapshot limits. */
-export function closeOwnedPaperGroup(db:Database.Database,owner:string,groupId:string,reason:string){
+export function closeOwnedPaperGroup(db:Database.Database,owner:string,groupId:string,reason:string,queueReview=false){
  if(!paperId(owner)||owner==='GLOBAL'||!paperId(groupId)||!paperReason(reason))throw Error('PAPER_GROUP_INVALID_REQUEST');
  return db.transaction(()=>{
   const rows=db.prepare("SELECT * FROM paper_positions WHERE user_id=? AND COALESCE(NULLIF(strategy_group_id,''),id)=? AND status='OPEN' ORDER BY id LIMIT ?").all(owner,groupId,PAPER_ADMISSION_ROW_LIMIT+1) as CloseRow[];
   if(rows.length>PAPER_ADMISSION_ROW_LIMIT)throw Error('PAPER_GROUP_TOO_LARGE');
-  const calculated=settleOpenPaperRows(db,owner,rows,reason);
+  const calculated=settleOpenPaperRows(db,owner,rows,reason,undefined,queueReview);
   if(db.prepare("SELECT id FROM paper_positions WHERE user_id=? AND COALESCE(NULLIF(strategy_group_id,''),id)=? AND status='OPEN' LIMIT 1").get(owner,groupId))
    throw Error('PAPER_GROUP_RESIDUAL_OPEN');
   return calculated;
@@ -60,7 +61,7 @@ export function closeOwnedPaperGroup(db:Database.Database,owner:string,groupId:s
 
 /** Shared single/group settlement, called only inside an immediate transaction.
  * Explicit user exits are hypothetical, never broker-confirmed or market-authenticated. */
-function settleOpenPaperRows(db:Database.Database,owner:string,rows:CloseRow[],reason:string,explicitExit?:number){
+function settleOpenPaperRows(db:Database.Database,owner:string,rows:CloseRow[],reason:string,explicitExit?:number,queueReview=false){
   const timestamp=new Date().toISOString();
   const calculated=rows.map(row=>{
    if(!paperId(row.id)||row.user_id!==owner||row.status!=='OPEN'||!paperPremium(row.current_price)||!paperPremium(row.entry_price)||row.entry_price<=0||
@@ -75,6 +76,16 @@ function settleOpenPaperRows(db:Database.Database,owner:string,rows:CloseRow[],r
   for(const item of calculated){
    if(update.run(timestamp,item.exitPrice,item.pnl,reason,item.row.id,owner).changes!==1)throw Error('PAPER_GROUP_WRITE_UNCONFIRMED');
   }
+  if(queueReview){
+   for(const {row,exitPrice,pnl} of calculated){
+    if(typeof row.opened_at!=='string'||typeof row.symbol!=='string'||
+       (row.stop_loss!=null&&!paperPremium(row.stop_loss)))throw Error('PAPER_REVIEW_RECEIPT_INVALID');
+    enqueueManualPaperReview(db,{id:row.id,userId:owner,openedAt:row.opened_at,symbol:row.symbol,
+      strategyName:typeof row.strategy_name==='string'?row.strategy_name:'Paper Position',
+      legLabel:typeof row.leg_label==='string'?row.leg_label:undefined,
+      entryPrice:row.entry_price,stopLoss:typeof row.stop_loss==='number'?row.stop_loss:undefined},exitPrice,pnl,reason,timestamp);
+   }
+  }
   for(const item of calculated){
    const saved=read.get(item.row.id,owner) as Record<string,unknown>|undefined;
    if(!saved||saved.user_id!==owner||saved.status!=='CLOSED'||saved.closed_at!==timestamp||saved.exit_price!==item.exitPrice||saved.pnl!==item.pnl||saved.close_reason!==reason)
@@ -88,7 +99,7 @@ export function closeOwnedPaperLeg(db:Database.Database,owner:string,id:string,r
  return db.transaction(()=>{
   const row=db.prepare("SELECT * FROM paper_positions WHERE user_id=? AND id=? AND status='OPEN'").get(owner,id) as CloseRow|undefined;
   if(!row)return null;
-  return settleOpenPaperRows(db,owner,[row],reason,explicitExit)[0];
+  return settleOpenPaperRows(db,owner,[row],reason,explicitExit,queueReview)[0];
  }).immediate();
 }
 /** Account reset does not delete durable idempotency receipts or other owners. */
