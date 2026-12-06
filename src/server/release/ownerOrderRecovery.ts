@@ -43,6 +43,14 @@ function target(db:Database.Database,principal:VerifiedPrincipal,connection:Nati
 function connection(p:NativeProvider):NativeConnectionIdentity{
  const s=p.getLiveConnectionStatus();return {isConnected:s.isConnected,userId:s.userId,authEpoch:p.getBrokerAuthEpoch()};
 }
+/** Current-day order-book discovery cannot establish the identity of an
+ * unbound earlier-day claim. IST civil date is only a conservative boundary,
+ * not exchange-session proof, order timestamp proof or a trading calendar. */
+export function sameRecoveryDiscoveryDate(claimedAt:number,readAt:number):boolean{
+ const valid=(n:number)=>Number.isSafeInteger(n)&&n>0&&n<4102444800000;
+ const day=(n:number)=>Math.floor((n+19800000)/86400000);
+ return valid(claimedAt)&&valid(readAt)&&readAt>=claimedAt&&day(claimedAt)===day(readAt);
+}
 /** Only a unique exact current-day tag match may discover an unbound order.
  * No match is UNKNOWN, never a proof that no order was sent. */
 export function resolveRecoveryOrderId(i:DurableIntent,raw:unknown):string|null{
@@ -68,7 +76,10 @@ export async function reconcileOwnerPreparedOrder(db:Database.Database,principal
   const initial=db.transaction(()=>target(db,principal,connection(provider),intentId,start))();
   if(!initial)return out('DENIED','RECOVERY_TARGET_UNAVAILABLE');
   let orderId=initial.orderId;
-  if(!orderId)orderId=resolveRecoveryOrderId(initial.intent,await provider.getOrderBook());
+  if(!orderId){
+   if(!sameRecoveryDiscoveryDate(initial.reservationCreatedAt,start))return out('UNKNOWN','HISTORICAL_UNBOUND_ORDER_REQUIRES_REVIEW');
+   orderId=resolveRecoveryOrderId(initial.intent,await provider.getOrderBook());
+  }
   if(!orderId)return out('UNKNOWN','ORDER_IDENTITY_UNRESOLVED');
   // Do not continue reading if the native session changed during discovery.
   const interim=connection(provider);
@@ -76,6 +87,8 @@ export async function reconcileOwnerPreparedOrder(db:Database.Database,principal
    return out('UNKNOWN','BROKER_SESSION_CHANGED');
   const mid=clock();
   if(!Number.isSafeInteger(mid)||mid<start||mid-start>15000)return out('UNKNOWN','RECOVERY_EVIDENCE_STALE');
+  if(!initial.orderId&&!sameRecoveryDiscoveryDate(initial.reservationCreatedAt,mid))
+   return out('UNKNOWN','RECOVERY_DISCOVERY_DATE_CHANGED');
   const stillOwned=db.transaction(()=>target(db,principal,interim,intentId,mid))();
   if(!stillOwned||JSON.stringify(stillOwned)!==JSON.stringify(initial))return out('DENIED','RECOVERY_TARGET_OR_SESSION_CHANGED');
   const expected:OrderIntentEvidence={orderId,instrumentKey:initial.intent.instrumentKey,product:initial.intent.product,
@@ -83,6 +96,9 @@ export async function reconcileOwnerPreparedOrder(db:Database.Database,principal
   const [detail,trades]=await Promise.all([provider.getOrderDetails(orderId),provider.getOrderTrades(orderId)]);
   const now=clock();
   if(!Number.isSafeInteger(start)||!Number.isSafeInteger(now)||now<start||now-start>15000)return out('UNKNOWN','RECOVERY_EVIDENCE_STALE');
+  if(now<mid)return out('UNKNOWN','RECOVERY_EVIDENCE_STALE');
+  if(!initial.orderId&&!sameRecoveryDiscoveryDate(initial.reservationCreatedAt,now))
+   return out('UNKNOWN','RECOVERY_DISCOVERY_DATE_CHANGED');
   return db.transaction(()=>{
    const current=target(db,principal,connection(provider),intentId,now);
    if(!current||JSON.stringify(current)!==JSON.stringify(initial))return out('DENIED','RECOVERY_TARGET_OR_SESSION_CHANGED');
