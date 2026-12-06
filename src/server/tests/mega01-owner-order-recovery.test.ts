@@ -1,7 +1,8 @@
+import {initAuthenticatedCandidateJournal} from '../release/authenticatedCandidateJournal.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
-import {initEntryPreparationJournal,prepareEntryJournal,inspectPreparedEntries} from '../release/entryPreparationJournal.js';
+import {prepareEntryJournal,inspectPreparedEntries} from '../release/entryPreparationJournal.js';
 import {observeDurableDrawdown} from '../release/durableDrawdownLedger.js';
 import {resolveRecoveryOrderId,reconcileOwnerPreparedOrder,type OwnerRecoveryProvider} from '../release/ownerOrderRecovery.js';
 import type {DurableIntent} from '../release/durableOrderIntentLedger.js';
@@ -16,7 +17,7 @@ function init(db:Database.Database){
  db.exec('CREATE TABLE users(id TEXT PRIMARY KEY,is_active INTEGER,session_version INTEGER)');
  db.prepare('INSERT INTO users VALUES(?,?,?)').run('owner-a',1,2);
  db.prepare('INSERT INTO users VALUES(?,?,?)').run('owner-b',1,2);
- initEntryPreparationJournal(db);
+ initAuthenticatedCandidateJournal(db);
  observeDurableDrawdown(db,{accountScope:'account-a',equityPaise:1000000,observedAt:now},now);
  assert.equal(prepareEntryJournal(db,{accountScope:'account-a',ownerId:'owner-a',sessionEpoch:'2',intent,amountPaise:10000,
   budget:{accountScope:'account-a',sessionEpoch:'2',availablePaise:100000,observedAt:now},
@@ -120,4 +121,28 @@ test('owner recovery rolls back contradictory evidence retention when a trigger 
  assert.equal(x.status,'UNKNOWN');assert.equal(x.retryAuthorized,false);
  assert.equal(db.prepare("SELECT session_version FROM users WHERE id='owner-a'").pluck().get(),2);
  assert.equal(db.prepare("SELECT state FROM capital_reservation_v1 WHERE intent_id='intent-a'").pluck().get(),'HELD');
+}));
+
+test('owner recovery refuses candidate drift during order discovery',()=>withDb(async db=>{
+ db.prepare('INSERT INTO candidate_preparation_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('account-a','intent-a','owner-a','v1','a'.repeat(64),2,2,'NSE_FO|123','I',65,'tag-a','2026-12-31','NIFTY','CE',25000,65,5,100,100,10000,now);
+ const p=fixture();let details=0;
+ p.getOrderBook=async()=>{db.exec('UPDATE candidate_preparation_v1 SET strike=strike+1');return [base]};
+ p.getOrderDetails=async()=>{details++;return base};
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'DENIED');
+ assert.equal(details,0);
+ assert.equal(db.prepare('SELECT state FROM capital_reservation_v1').pluck().get(),'HELD');
+}));
+test('owner recovery rolls back native receipt mutation caused by evidence write',()=>withDb(async db=>{
+ db.prepare('INSERT INTO candidate_preparation_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('account-a','intent-a','owner-a','v1','a'.repeat(64),2,2,'NSE_FO|123','I',65,'tag-a','2026-12-31','NIFTY','CE',25000,65,5,100,100,10000,now);
+ db.exec("CREATE TRIGGER corrupt_candidate AFTER UPDATE ON execution_intent_v1 BEGIN UPDATE candidate_preparation_v1 SET strike=1; END");
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,fixture(),intent.intentId,()=>now+1)).status,'UNKNOWN');
+ assert.equal(db.prepare('SELECT strike FROM candidate_preparation_v1').pluck().get(),25000);
+ assert.equal(db.prepare('SELECT state FROM capital_reservation_v1').pluck().get(),'HELD');
+}));
+test('owner recovery rejects foreign candidate rows before any native read',()=>withDb(async db=>{
+ db.prepare('INSERT INTO candidate_preparation_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('account-a','intent-a','owner-a','v1','a'.repeat(64),2,2,'NSE_FO|123','I',65,'tag-a','2026-12-31','NIFTY','CE',25000,65,5,100,100,10000,now);
+ db.exec("UPDATE candidate_preparation_v1 SET owner_id='owner-b'");
+ const p=fixture();let calls=0;p.getOrderBook=async()=>{calls++;return [base]};
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'DENIED');
+ assert.equal(calls,0);
 }));
