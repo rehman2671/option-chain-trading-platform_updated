@@ -378,3 +378,46 @@ it('replacement review cannot reuse the previous request quote or old request ID
  const old=add(j,'oldfill',{kind:'SIMULATED_EXIT_FILL',at:iso(16,16),requestId:'X',quantity:130,quoteObservedAt:iso(16,16),bid:105});
  assert.equal(audit(old,iso(16,16)).status,'INVALID_JOURNAL');
 });
+
+it('pure replay rejects historical simulated fills without prior fresh matching protection',()=>{
+ for(const override of [null,{protectionStatus:'CANCEL_PENDING' as const},{protectedQuantity:65},{netLongQuantity:65},{netShortQuantity:65},{unresolvedOtherSellOrders:1}]){
+  let j=journalBase();
+  if(override)j=add(j,'broker',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,10),snapshot:snap(iso(16,10),130,override)});
+  j=add(j,'req',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,13),requestId:'X',quantity:130,reason:'TEST'});
+  j=add(j,'quote',{kind:'OPTION_L1_OBSERVED',at:iso(16,14),quote:bid(iso(16,14))});
+  j=add(j,'fill',{kind:'SIMULATED_EXIT_FILL',at:iso(16,14),requestId:'X',quantity:65,quoteObservedAt:iso(16,14),bid:105});
+  j=add(j,'later',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,15),snapshot:snap(iso(16,15),65)});
+  const result=audit(j,iso(16,15));
+  assert.equal(result.status,'INVALID_JOURNAL');
+  assert.ok(result.errors.includes('SIMULATED_FILL_REQUIRES_CAUSAL_RECONCILIATION'));
+  assert.equal(result.orderInstruction,null);
+ }
+});
+it('pure replay rejects stale pre-fill snapshot even if post-request quote is current',()=>{
+ let j=evidence();
+ j=add(j,'req',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,29),requestId:'X',quantity:130,reason:'TEST'});
+ j=add(j,'quote',{kind:'OPTION_L1_OBSERVED',at:iso(16,30),quote:bid(iso(16,30))});
+ j=add(j,'fill',{kind:'SIMULATED_EXIT_FILL',at:iso(16,30),requestId:'X',quantity:130,quoteObservedAt:iso(16,30),bid:105});
+ assert.ok(audit(j,iso(16,30)).errors.includes('SIMULATED_FILL_REQUIRES_CAUSAL_RECONCILIATION'));
+});
+it('pure replay rejects a partial fill against insufficient full-residual depth',()=>{
+ let j=evidence();
+ j=add(j,'req',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,13),requestId:'X',quantity:65,reason:'TEST'});
+ j=add(j,'quote',{kind:'OPTION_L1_OBSERVED',at:iso(16,14),quote:bid(iso(16,14),105,65)});
+ j=add(j,'fill',{kind:'SIMULATED_EXIT_FILL',at:iso(16,14),requestId:'X',quantity:65,quoteObservedAt:iso(16,14),bid:105});
+ assert.ok(audit(j,iso(16,14)).errors.includes('SIMULATED_FILL_REQUIRES_CAUSAL_RECONCILIATION'));
+});
+it('second fill requires a new snapshot observed strictly after first fill, not merely after its quote',()=>{
+ let j=evidence();
+ j=add(j,'req',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,13),requestId:'X',quantity:130,reason:'TEST'});
+ j=add(j,'quote',{kind:'OPTION_L1_OBSERVED',at:iso(16,14),quote:bid(iso(16,14))});
+ j=add(j,'fill',{kind:'SIMULATED_EXIT_FILL',at:iso(16,15),requestId:'X',quantity:65,quoteObservedAt:iso(16,14),bid:105});
+ j=add(j,'oldSnapshot',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,16),snapshot:snap(iso(16,15),65)});
+ j=add(j,'nextQuote',{kind:'OPTION_L1_OBSERVED',at:iso(16,17),quote:bid(iso(16,17),105,65)});
+ assert.equal(audit(j,iso(16,17)).status,'WAITING_FOR_RECONCILIATION');
+ const invalid=add(j,'second',{kind:'SIMULATED_EXIT_FILL',at:iso(16,17),requestId:'X',quantity:65,quoteObservedAt:iso(16,17),bid:105});
+ assert.ok(audit(invalid,iso(16,17)).errors.includes('SIMULATED_FILL_REQUIRES_CAUSAL_RECONCILIATION'));
+ j=add(j,'freshSnapshot',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,18),snapshot:snap(iso(16,18),65)});
+ j=add(j,'second',{kind:'SIMULATED_EXIT_FILL',at:iso(16,18),requestId:'X',quantity:65,quoteObservedAt:iso(16,17),bid:105});
+ assert.equal(audit(j,iso(16,18)).status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+});
