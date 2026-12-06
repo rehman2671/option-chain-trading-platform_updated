@@ -19,6 +19,7 @@ import {inspectCapitalReservations} from './release/capitalReservationLedger.js'
 import {initAuthenticatedCandidateJournal,prepareAuthenticatedCandidate,type AuthenticatedCandidateInput} from './release/authenticatedCandidateJournal.js';
 import {prepareFromNativeCandidateReads,type NativeCandidatePreparationProvider,type NativeCandidatePreparationInput} from './release/nativeCandidatePreparationCoordinator.js';
 import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './release/serverBrokerOwnerBinding.js';
+import {recordSignedEquityObservation,type SignedEquityObservation} from './release/signedEquityObservation.js';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -2943,6 +2944,11 @@ class DatabaseEngine {
 
   /** Internal native evidence acquisition; only server-authenticated callers
    * with independently sourced marks may invoke this non-dispatch adapter. */
+  public recordAuthorizedSignedEquity(principal:VerifiedPrincipal,connection:NativeConnectionIdentity,input:SignedEquityObservation){
+    if(!this.db)return {status:'DENIED' as const,reason:'SIGNED_EQUITY_STORAGE_UNAVAILABLE',orderAuthorized:false as const,capitalReleaseAuthorized:false as const,externalNavIndependentlyVerified:false as const};
+    return recordSignedEquityObservation(this.db,principal,connection,input,Date.now());
+  }
+
   public async prepareAuthorizedNativeCandidate(principal:VerifiedPrincipal,provider:NativeCandidatePreparationProvider,input:NativeCandidatePreparationInput){
     if(!this.db)return {status:'DENIED' as const,reason:'NATIVE_PREPARATION_UNAVAILABLE',orderAuthorized:false as const,capitalReleaseAuthorized:false as const};
     return prepareFromNativeCandidateReads(this.db,principal,provider,input);
