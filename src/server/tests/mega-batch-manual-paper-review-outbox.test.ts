@@ -138,3 +138,30 @@ test('owner receipt ledger refuses over-cap history without silently truncating'
   assert.deepEqual(readOwnerPaperReviewLedger(db,'owner-b').items,[]);
  }finally{db.close();}
 });
+
+test('review ledger snapshot fence detects receipt insertion and keeps foreign-owner changes isolated',()=>{
+ const db=fixture();try{
+  seed(db,'first');seed(db,'second');
+  const a=readOwnerPaperReviewLedger(db,'owner-a',1,0);
+  assert.match(a.snapshotHash??'',/^[a-f0-9]{64}$/);
+  db.transaction(()=>enqueueManualPaperReview(db,{...pos,id:'foreign',userId:'owner-b'},75,-1250,'Manual close',closed)).immediate();
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,1,a.snapshotHash!).status,'LOCAL_LEDGER');
+  assert.notEqual(readOwnerPaperReviewLedger(db,'owner-b',1,0).snapshotHash,a.snapshotHash);
+  seed(db,'third');
+  const stale=readOwnerPaperReviewLedger(db,'owner-a',1,1,a.snapshotHash!);
+  assert.equal(stale.status,'SNAPSHOT_CHANGED');assert.equal(stale.items,null);
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,0).totalRows,3);
+ }finally{db.close();}
+});
+test('review delivery state or receipt contents changing invalidate ledger navigation snapshot',()=>{
+ const db=fixture();try{
+  seed(db,'first');seed(db,'second');
+  const a=readOwnerPaperReviewLedger(db,'owner-a',1,0);
+  deliverManualPaperReviews(db,null,writer(db));
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,1,a.snapshotHash!).status,'SNAPSHOT_CHANGED');
+  const b=readOwnerPaperReviewLedger(db,'owner-a',1,0);
+  db.prepare("UPDATE manual_paper_review_outbox_v1 SET pnl=1 WHERE position_id='second'").run();
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,1,b.snapshotHash!).status,'SNAPSHOT_CHANGED');
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,0,'invalid').status,'UNAVAILABLE');
+ }finally{db.close();}
+});
