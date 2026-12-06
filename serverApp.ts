@@ -24,6 +24,7 @@ import {readBoundedPaperMtmPage} from './src/server/engine/boundedPaperMtmPage.j
 import {pruneOrphanPaperMarkWatermarks} from './src/server/engine/paperMarkWatermarkMaintenance.js';
 import {deliverManualPaperReviews,inspectOwnerPaperReviewReceipts,readOwnerPaperReviewLedger,backfillOwnerModeledPaperReviews,inspectOwnerModeledReviewCoverage} from './src/server/engine/manualPaperReviewOutbox.js';
 import {randomUUID} from 'node:crypto';
+import {runSharedPaperMaintenanceTick,PAPER_MAINTENANCE_INTERVAL_MS} from './src/server/engine/sharedPaperMaintenanceTick.js';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
 import {readPaperAdmissionSnapshot,modeledPaperAdmissionAvailable,standalonePaperRequirement,commitUnchangedPaperAdmission,PAPER_ADMISSION_ROW_LIMIT} from './src/server/engine/paperAdmissionSnapshot.js';
@@ -158,16 +159,14 @@ async function getPaperPortfolioData(userId?: string | null, limit?: number, off
       complete:!!evidence&&pageOffset===0&&allPositions.length===evidence.snapshot.rows.length}};
 }
 
-let globalPaperMtmCursor:string|null=null;
-function updatePaperPositionsMTM(targetUserId?: string | null) {
+function updatePaperPositionsMTM(targetUserId?: string | null,globalCursor:string|null=null):string|null {
   const db=dbEngine.getRawDatabase();
   const global=targetUserId===undefined;
-  if(!global&&!targetUserId)return;
-  const page=readBoundedPaperMtmPage(db,global?null:targetUserId!,global?globalPaperMtmCursor:null);
-  if(global)globalPaperMtmCursor=page.nextCursor;
+  if(!global&&!targetUserId)return null;
+  const page=readBoundedPaperMtmPage(db,global?null:targetUserId!,global?globalCursor:null);
   // An owner with an unexpectedly oversized legacy ledger requires review;
   // do not treat a partial owner refresh as a complete portfolio mutation.
-  else if(!page.complete)return;
+  if(!global&&!page.complete)return null;
   const openPositions=page.positions;
   const processedGroups=new Set<string>();
   for(const pos of openPositions){
@@ -187,32 +186,32 @@ function updatePaperPositionsMTM(targetUserId?: string | null) {
       applyVerifiedManualPaperMark(db,pos,globalMarketFeed.peekCachedPaperSnapshot(pos.symbol,expiry),Date.now());
     }catch{/* Unavailable evidence does not settle a position. */}
   }
+  return global?page.nextCursor:null;
 }
 
-let paperReviewDeliveryCursor:number|null=null;
-let ownerReviewBackfillCursor:number|null=null;
-let watermarkMaintenanceCursor:number|null=null;
-let lastWatermarkMaintenanceMs=0;
-// Background MTM interval every 5 seconds (5000ms)
+// Shared DB-only tick: no broker calls or network awaits inside this transaction.
 setInterval(() => {
   try {
-    updatePaperPositionsMTM();
-    const reviews=deliverManualPaperReviews(dbEngine.getRawDatabase(),paperReviewDeliveryCursor,(pos,exitPrice,pnl,reason,closedAt)=>{
-      dbEngine.saveTradeReviewFromPaperPosition(pos,exitPrice,pnl,reason,closedAt);
-    });
-    if(reviews.status==='OK')paperReviewDeliveryCursor=reviews.nextCursor;
-    const backfill=backfillOwnerModeledPaperReviews(dbEngine.getRawDatabase(),ownerReviewBackfillCursor);
-    if(backfill.status==='OK')ownerReviewBackfillCursor=backfill.nextCursor;
+    const db=dbEngine.getRawDatabase();
     const now=Date.now();
-    if(now-lastWatermarkMaintenanceMs>=60000){
-      lastWatermarkMaintenanceMs=now;
-      const result=pruneOrphanPaperMarkWatermarks(dbEngine.getRawDatabase(),watermarkMaintenanceCursor,now);
-      if(result.status==='OK')watermarkMaintenanceCursor=result.nextCursor;
-    }
+    runSharedPaperMaintenanceTick(db,now,cursor=>{
+      const next={...cursor,mtmCursor:updatePaperPositionsMTM(undefined,cursor.mtmCursor)};
+      const reviews=deliverManualPaperReviews(db,cursor.reviewCursor,(pos,exitPrice,pnl,reason,closedAt)=>{
+        dbEngine.saveTradeReviewFromPaperPosition(pos,exitPrice,pnl,reason,closedAt);
+      });
+      if(reviews.status==='OK')next.reviewCursor=reviews.nextCursor;
+      const backfill=backfillOwnerModeledPaperReviews(db,cursor.backfillCursor);
+      if(backfill.status==='OK')next.backfillCursor=backfill.nextCursor;
+      if(now-cursor.lastWatermarkMs>=60000){
+        const result=pruneOrphanPaperMarkWatermarks(db,cursor.watermarkCursor,now);
+        if(result.status==='OK'){next.watermarkCursor=result.nextCursor;next.lastWatermarkMs=now;}
+      }
+      return next;
+    });
   } catch (err) {
     console.error('Error in paper trading MTM loop:', err);
   }
-}, 5000);
+}, PAPER_MAINTENANCE_INTERVAL_MS);
 
 async function startServer() {
   // Main/Google AI Studio application keeps its ordinary startup path.
