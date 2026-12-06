@@ -17,15 +17,16 @@ export function insertVerifiedPaperBatch(db:Database.Database,owner:string,posit
    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   const expected=new Map<string,Record<string,unknown>>();
   for(const p of positions){
+   const lotSize=p?.lotSize??50;
    if(!p||!paperId(p.id)||exists.get(p.id)||!paperId(p.strategyGroupId||p.id)||p.status!=='OPEN'||
-    !Number.isSafeInteger(p.quantity)||p.quantity<=0||p.quantity>1000000||!Number.isSafeInteger(p.lotSize)||p.lotSize<=0||p.lotSize>10000||p.quantity%p.lotSize!==0||
+    !Number.isSafeInteger(p.quantity)||p.quantity<=0||p.quantity>1000000||!Number.isSafeInteger(lotSize)||lotSize<=0||lotSize>10000||p.quantity%lotSize!==0||
     !paperPremium(p.entryPrice)||p.entryPrice===0||p.currentPrice!==p.entryPrice||p.pnl!==0||
     !paperPremium(p.strikePrice)||p.strikePrice===0||!['BUY','SELL'].includes(p.action)||!['CE','PE'].includes(p.type)||
     typeof p.symbol!=='string'||!p.symbol.trim()||p.symbol.length>40||typeof p.strategyName!=='string'||!p.strategyName.trim()||
     typeof p.openedAt!=='string'||!Number.isFinite(Date.parse(p.openedAt))||p.closedAt!=null||p.exitPrice!=null||p.exitReason!=null||
     (p.stopLoss!=null&&!paperPremium(p.stopLoss))||(p.targetPrice!=null&&!paperPremium(p.targetPrice)))throw Error('INVALID_OR_DUPLICATE_PAPER_LEG');
    const row={id:p.id,strategy_group_id:p.strategyGroupId||p.id,leg_label:p.legLabel||null,symbol:p.symbol,strategy_name:p.strategyName,strike_price:p.strikePrice,
-    option_type:p.type,action:p.action,quantity:p.quantity,lot_size:p.lotSize,entry_price:p.entryPrice,current_price:p.currentPrice,pnl:p.pnl,
+    option_type:p.type,action:p.action,quantity:p.quantity,lot_size:lotSize,entry_price:p.entryPrice,current_price:p.currentPrice,pnl:p.pnl,
     stop_loss:p.stopLoss||null,target_price:p.targetPrice||null,status:'OPEN',opened_at:p.openedAt,closed_at:null,exit_price:null,close_reason:null,expiry:p.expiry||'CURRENT',user_id:owner};
    if(insert.run(...Object.values(row)).changes!==1)throw Error('PAPER_BATCH_WRITE_UNCONFIRMED');
    expected.set(p.id,row);
