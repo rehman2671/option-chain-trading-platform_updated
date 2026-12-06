@@ -193,6 +193,7 @@ export default function App() {
 
         {activeTab === 'strategy' && (
           <StrategyBuilder
+            ownerId={user?.id}
             snapshot={snapshot}
             selectedLegs={strategyLegs}
             onUpdateLegs={setStrategyLegs}
