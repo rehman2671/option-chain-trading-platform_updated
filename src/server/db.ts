@@ -15,6 +15,7 @@ import {initOwnerCapitalReview,reviewOwnerCapital,type OwnerCapitalReviewProvide
 import {reconcileOwnerPreparedOrder,type OwnerRecoveryProvider} from './release/ownerOrderRecovery.js';
 import {inspectPreparedEntries} from './release/entryPreparationJournal.js';
 import {inspectExecutionJournalIntegrity} from './release/executionJournalIntegrity.js';
+import {inspectNativeReceiptRecovery} from './release/nativeCandidateEvidenceReceipt.js';
 import {inspectCapitalReservations} from './release/capitalReservationLedger.js';
 import {initAuthenticatedCandidateJournal,prepareAuthenticatedCandidate,type AuthenticatedCandidateInput} from './release/authenticatedCandidateJournal.js';
 import {prepareFromNativeCandidateReads,type NativeCandidatePreparationProvider,type NativeCandidatePreparationInput} from './release/nativeCandidatePreparationCoordinator.js';
@@ -2930,7 +2931,8 @@ class DatabaseEngine {
       const recovery=inspectPreparedEntries(this.db!,binding.accountId,binding.ownerId,now);
       const reservationEvidence=inspectCapitalReservations(this.db!,binding.accountId,binding.ownerId,now);
       const journalIntegrity=inspectExecutionJournalIntegrity(this.db!,binding.accountId,binding.ownerId,now);
-      return {...recovery,reservationEvidence,journalIntegrity};
+      const nativeReceiptRecovery=inspectNativeReceiptRecovery(this.db!,binding.accountId,binding.ownerId,now);
+      return {...recovery,reservationEvidence,journalIntegrity,nativeReceiptRecovery};
     })();}catch{return null;}
   }
 
