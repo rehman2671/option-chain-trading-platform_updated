@@ -7,6 +7,7 @@ import {prepareAuthenticatedCandidate} from './authenticatedCandidateJournal.js'
 import {fingerprintOwnerAccountJournal} from './entryPreparationJournal.js';
 import {fingerprintSignedEquityForPreparation} from './signedEquityObservation.js';
 import {verifySignedGreekBatch,type SignedGreekBatch} from './signedGreekEvidence.js';
+import {readNativeCandidateEvidence,writeNativeCandidateEvidence} from './nativeCandidateEvidenceReceipt.js';
 
 export interface NativeCandidatePreparationProvider{
  getLiveConnectionStatus:()=>{isConnected:boolean;userId?:string};
@@ -51,7 +52,8 @@ export async function prepareFromNativeCandidateReads(db:Database.Database,princ
    const policy=readServerPreparationPolicy(process.env.BROKER_PREPARATION_RISK_POLICY,b.accountId);
    const fingerprint=fingerprintOwnerAccountJournal(db,b.accountId,b.ownerId,now);
    const equity=fingerprintSignedEquityForPreparation(db,p,c,now);
-   return policy&&fingerprint&&equity?{c,b,policy,fingerprint,equity}:null;
+   const receipt=readNativeCandidateEvidence(db,b.accountId,b.ownerId,now);
+   return policy&&fingerprint&&equity&&receipt?{c,b,policy,fingerprint,equity,receipt}:null;
   };
   const initial=db.transaction(()=>bind(start))();
   if(!initial)return deny('NATIVE_PREPARATION_BINDING_UNAVAILABLE');
@@ -64,7 +66,7 @@ export async function prepareFromNativeCandidateReads(db:Database.Database,princ
   if(!initialGreek||!initialGreek.marks.some(m=>m.instrumentKey===identity.instrumentKey&&m.underlying===x.underlying))
    return deny('SIGNED_GREEK_EVIDENCE_REQUIRED');
   const same=(current:ReturnType<typeof bind>)=>!!current&&current.b.accountId===initial.b.accountId&&current.b.ownerId===initial.b.ownerId&&
-    current.b.authEpoch===initial.b.authEpoch&&JSON.stringify(current.policy)===JSON.stringify(initial.policy)&&current.fingerprint===initial.fingerprint&&current.equity===initial.equity;
+    current.b.authEpoch===initial.b.authEpoch&&JSON.stringify(current.policy)===JSON.stringify(initial.policy)&&current.fingerprint===initial.fingerprint&&current.equity===initial.equity&&JSON.stringify(current.receipt)===JSON.stringify(initial.receipt);
   const [listing,broker]=await Promise.all([
    provider.getExactListedOptionEvidence({...request,identity:{...identity}}),
    provider.getBoundBrokerEntryEvidence({...identity})
@@ -91,6 +93,19 @@ export async function prepareFromNativeCandidateReads(db:Database.Database,princ
    const currentMarks=greeks.marks.filter(m=>positionKeys.includes(m.instrumentKey));
    const result=prepareAuthenticatedCandidate(db,p,current.c,{intentId:x.intentId,tag:x.tag,listing,
     risk:{broker,expected:identity,sessionEpoch:String(identity.authEpoch),currentMarks,candidateMark,limitPricePaise:x.limitPricePaise}},end);
+   if(result.status==='PREPARED'){
+    if(current.receipt.status!=='EMPTY')throw Error('NATIVE_EVIDENCE_ALREADY_RECORDED');
+    const preparedFingerprint=fingerprintOwnerAccountJournal(db,current.b.accountId,current.b.ownerId,end);
+    if(!preparedFingerprint)throw Error('NATIVE_PREPARED_JOURNAL_UNCONFIRMED');
+    writeNativeCandidateEvidence(db,current.b.accountId,current.b.ownerId,x.intentId,current.b.authEpoch,p.sessionVersion,initial.equity,initialGreek.fingerprint,end);
+    if(fingerprintOwnerAccountJournal(db,current.b.accountId,current.b.ownerId,end)!==preparedFingerprint||
+     JSON.stringify(readServerPreparationPolicy(process.env.BROKER_PREPARATION_RISK_POLICY,current.b.accountId))!==JSON.stringify(current.policy))
+      throw Error('NATIVE_EVIDENCE_WRITE_CHANGED_PREREQUISITES');
+   }else if(result.status==='REPLAY'){
+    if(current.receipt.status!=='RECORDED'||current.receipt.row.intent_id!==x.intentId||
+     JSON.stringify(readNativeCandidateEvidence(db,current.b.accountId,current.b.ownerId,end))!==JSON.stringify(current.receipt))
+      throw Error('NATIVE_EVIDENCE_REPLAY_UNCONFIRMED');
+   }
    if(fingerprintSignedEquityForPreparation(db,p,connection(provider),end)!==initial.equity)throw Error('SIGNED_EQUITY_CHANGED_DURING_PREPARATION');
    if(verifyGreeks(current.b,keys,end)?.fingerprint!==initialGreek.fingerprint)throw Error('SIGNED_GREEK_TRUST_CHANGED_DURING_PREPARATION');
    return result;
