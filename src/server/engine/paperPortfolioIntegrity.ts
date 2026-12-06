@@ -97,7 +97,7 @@ function settleOpenPaperRows(db:Database.Database,owner:string,rows:CloseRow[],r
  return calculated;
 }
 /** Owner-only single close. Preserve explicit hypothetical exit support; no caller P&L. */
-export function closeOwnedPaperLeg(db:Database.Database,owner:string,id:string,reason:string,explicitExit?:number){
+export function closeOwnedPaperLeg(db:Database.Database,owner:string,id:string,reason:string,explicitExit?:number,queueReview=false){
  if(!paperId(owner)||owner==='GLOBAL'||!paperId(id)||!paperReason(reason)||(explicitExit!==undefined&&!paperPremium(explicitExit)))throw Error('PAPER_LEG_INVALID_REQUEST');
  return db.transaction(()=>{
   const row=db.prepare("SELECT * FROM paper_positions WHERE user_id=? AND id=? AND status='OPEN'").get(owner,id) as CloseRow|undefined;
