@@ -3,7 +3,8 @@ export interface RecoveryItemView{
  disposition:'RECONCILIATION_REQUIRED'|'TERMINAL_REVIEW_REQUIRED'|'ORPHAN_REVIEW_REQUIRED';
 }
 export type NativeReceiptRecoveryStatus='EMPTY'|'LOCAL_RECEIPT_MATCHED'|'LEGACY_RECEIPT_MISSING'|'REVIEW_REQUIRED'|'UNKNOWN';
-export interface RecoveryView{status:'EMPTY'|'UNKNOWN'|'REVIEW_REQUIRED';items:RecoveryItemView[];nativeReceiptStatus:NativeReceiptRecoveryStatus}
+export type TerminalReceiptRecoveryStatus='EMPTY'|'LOCAL_RECEIPTS_LINKED'|'LEGACY_RECEIPT_MISSING'|'REVIEW_REQUIRED'|'UNKNOWN';
+export interface RecoveryView{terminalReceiptStatus:TerminalReceiptRecoveryStatus;linkedTerminalIntentIds:string[];status:'EMPTY'|'UNKNOWN'|'REVIEW_REQUIRED';items:RecoveryItemView[];nativeReceiptStatus:NativeReceiptRecoveryStatus}
 const object=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const states=['CLAIMED_UNRESOLVED','ACKNOWLEDGED','PARTIAL_OPEN','FILLED','TERMINAL_PARTIAL','TERMINAL_NO_FILL'];
 const stateOrNull=(v:unknown):v is string|null=>v===null||typeof v==='string'&&states.includes(v);
@@ -20,9 +21,9 @@ function coherent(r:RecoveryItemView):boolean{
  return r.disposition===(terminal(r.intentState)?'TERMINAL_REVIEW_REQUIRED':'RECONCILIATION_REQUIRED');
 }
 /** UI affordances only; server must independently reauthenticate and revalidate. */
-export function recoveryActionEligibility(r:RecoveryItemView){
+export function recoveryActionEligibility(r:RecoveryItemView,view?:RecoveryView){
  const reconcile=coherent(r)&&r.disposition!=='ORPHAN_REVIEW_REQUIRED';
- return {reconcile,capitalReview:reconcile&&r.intentState==='TERMINAL_NO_FILL'&&r.filledQuantity===0&&r.reservationState==='UNKNOWN'};
+ return {reconcile,capitalReview:reconcile&&(view?.linkedTerminalIntentIds.includes(r.intentId)===true)&&r.intentState==='TERMINAL_NO_FILL'&&r.filledQuantity===0&&r.reservationState==='UNKNOWN'};
 }
 const qty=(v:unknown):v is number|null=>v===null||(typeof v==='number'&&Number.isSafeInteger(v)&&v>=0);
 export function parseRecoveryResponse(raw:unknown):RecoveryView|null{
@@ -52,7 +53,26 @@ export function parseRecoveryResponse(raw:unknown):RecoveryView|null{
   if(d.status!=='EMPTY'&&d.status!=='LOCAL_RECEIPT_MATCHED'&&d.status!=='LEGACY_RECEIPT_MISSING'&&d.status!=='REVIEW_REQUIRED'&&d.status!=='UNKNOWN')return null;
   nativeReceiptStatus=d.status;
  }
- return {status:raw.status,items,nativeReceiptStatus};
+ let terminalReceiptStatus:TerminalReceiptRecoveryStatus='UNKNOWN';
+ let linkedTerminalIntentIds:string[]=[];
+ if(raw.terminalReceiptRecovery!==undefined){
+  const d=raw.terminalReceiptRecovery;
+  if(!object(d)||d.orderAuthorized!==false||d.capitalReleaseAuthorized!==false||d.retryAuthorized!==false||d.accountFlatCertified!==false||
+    !Array.isArray(d.linkedIntentIds)||d.linkedIntentIds.length>500)return null;
+  if(d.status!=='EMPTY'&&d.status!=='LOCAL_RECEIPTS_LINKED'&&d.status!=='LEGACY_RECEIPT_MISSING'&&d.status!=='REVIEW_REQUIRED'&&d.status!=='UNKNOWN')return null;
+  const linked=new Set<string>();
+  for(const id of d.linkedIntentIds){
+   if(typeof id!=='string'||linked.has(id)||!items.some(r=>r.intentId===id&&terminal(r.intentState)))return null;
+   linked.add(id);
+  }
+  const terminalCount=items.filter(r=>terminal(r.intentState)).length;
+  if((d.status==='EMPTY'&&(terminalCount!==0||linked.size!==0))||
+    (d.status==='LOCAL_RECEIPTS_LINKED'&&(terminalCount===0||linked.size!==terminalCount))||
+    (d.status==='LEGACY_RECEIPT_MISSING'&&linked.size>=terminalCount)||
+    ((d.status==='UNKNOWN'||d.status==='REVIEW_REQUIRED')&&linked.size!==0))return null;
+  terminalReceiptStatus=d.status;linkedTerminalIntentIds=[...linked];
+ }
+ return {status:raw.status,items,nativeReceiptStatus,terminalReceiptStatus,linkedTerminalIntentIds};
 }
 
 export function parseRecoveryAction(raw:unknown,kind:'reconcile'|'capital-review'):{status:string;message:string}|null{

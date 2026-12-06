@@ -79,7 +79,7 @@ test('valid orphan intent and reservation display but never offer evidence actio
 });
 test('zero-fill capital review is offered only for a coherent paired terminal row',()=>{
  const result=parseItems([{...item,intentState:'TERMINAL_NO_FILL',filledQuantity:0,reservationState:'UNKNOWN',disposition:'TERMINAL_REVIEW_REQUIRED'}]);
- assert.ok(result);assert.deepEqual(recoveryActionEligibility(result.items[0]),{reconcile:true,capitalReview:true});
+ assert.ok(result);assert.deepEqual(recoveryActionEligibility(result.items[0],result),{reconcile:true,capitalReview:false});
  assert.deepEqual(recoveryActionEligibility({...result.items[0],reservedPaise:null,reservationState:null,disposition:'ORPHAN_REVIEW_REQUIRED'}),{reconcile:false,capitalReview:false});
  const normal=parseRecoveryResponse(envelope);assert.ok(normal);assert.deepEqual(recoveryActionEligibility(normal.items[0]),{reconcile:true,capitalReview:false});
 });
@@ -103,4 +103,25 @@ test('native receipt browser diagnostic rejects unrecognized or authorizing evid
  const d={status:'LOCAL_RECEIPT_MATCHED',orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false};
  for(const patch of [{status:'CERTIFIED'},{orderAuthorized:true},{capitalReleaseAuthorized:true},{retryAuthorized:true},{accountFlatCertified:true}])
   assert.equal(parseRecoveryResponse({...envelope,nativeReceiptRecovery:{...d,...patch}}),null);
+});
+
+const terminalItem={...item,intentState:'TERMINAL_NO_FILL',filledQuantity:0,reservationState:'UNKNOWN',disposition:'TERMINAL_REVIEW_REQUIRED'};
+const terminalEnvelope={...envelope,items:[terminalItem]};
+const linkedReceipt={status:'LOCAL_RECEIPTS_LINKED',linkedIntentIds:['intent-a'],orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false};
+test('linked terminal receipt permits review affordance only for its exact intent',()=>{
+ const view=parseRecoveryResponse({...terminalEnvelope,terminalReceiptRecovery:{...linkedReceipt,evidence_hash:'private'}});
+ assert.ok(view);assert.equal(view.terminalReceiptStatus,'LOCAL_RECEIPTS_LINKED');
+ assert.equal(JSON.stringify(view).includes('private'),false);
+ assert.deepEqual(recoveryActionEligibility(view.items[0],view),{reconcile:true,capitalReview:true});
+ const missing=parseRecoveryResponse({...terminalEnvelope,terminalReceiptRecovery:{...linkedReceipt,status:'LEGACY_RECEIPT_MISSING',linkedIntentIds:[]}});
+ assert.ok(missing);assert.deepEqual(recoveryActionEligibility(missing.items[0],missing),{reconcile:true,capitalReview:false});
+});
+test('terminal receipt inventory rejects contradictory status and unknown, duplicate or nonterminal IDs',()=>{
+ for(const patch of [{linkedIntentIds:['wrong']},{linkedIntentIds:['intent-a','intent-a']},{status:'EMPTY'},{status:'REVIEW_REQUIRED'},{capitalReleaseAuthorized:true},{retryAuthorized:true}])
+  assert.equal(parseRecoveryResponse({...terminalEnvelope,terminalReceiptRecovery:{...linkedReceipt,...patch}}),null);
+ assert.equal(parseRecoveryResponse({...envelope,terminalReceiptRecovery:linkedReceipt}),null);
+});
+test('missing terminal inventory from an older server never enables capital review',()=>{
+ const view=parseRecoveryResponse(terminalEnvelope);assert.ok(view);assert.equal(view.terminalReceiptStatus,'UNKNOWN');
+ assert.equal(recoveryActionEligibility(view.items[0],view).capitalReview,false);
 });

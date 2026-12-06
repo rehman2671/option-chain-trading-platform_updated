@@ -1,3 +1,4 @@
+import {inspectTerminalReceiptRecovery} from '../release/durableOrderIntentLedger.js';
 import {initAuthenticatedCandidateJournal} from '../release/authenticatedCandidateJournal.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
@@ -251,4 +252,21 @@ test('recovery refuses orphan terminal receipt before native reads',()=>withDb(a
  const p=fixture();let calls=0;p.getOrderBook=async()=>{calls++;return [base]};
  assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'DENIED');
  assert.equal(calls,0);
+}));
+
+test('terminal receipt inventory distinguishes empty, linked and missing legacy receipts',()=>withDb(async db=>{
+ const inspect=()=>inspectTerminalReceiptRecovery(db,'account-a','owner-a',now+2);
+ assert.equal(inspect().status,'EMPTY');
+ const p=fixture();p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0});
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'RECORDED');
+ assert.deepEqual(inspect(),{status:'LOCAL_RECEIPTS_LINKED',linkedIntentIds:['intent-a'],orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false});
+ db.exec('DELETE FROM execution_terminal_evidence_v1');
+ assert.equal(inspect().status,'LEGACY_RECEIPT_MISSING');assert.deepEqual(inspect().linkedIntentIds,[]);
+}));
+test('terminal receipt inventory suppresses foreign owner and malformed or orphan receipt IDs',()=>withDb(async db=>{
+ const inspect=()=>inspectTerminalReceiptRecovery(db,'account-a','owner-a',now+2);
+ db.prepare('INSERT INTO execution_terminal_evidence_v1 VALUES(?,?,?,?,?,?)').run('account-a','orphan','owner-b','order-b','a'.repeat(64),now);
+ assert.equal(inspect().status,'UNKNOWN');assert.deepEqual(inspect().linkedIntentIds,[]);
+ db.exec("UPDATE execution_terminal_evidence_v1 SET owner_id='owner-a'");
+ assert.equal(inspect().status,'REVIEW_REQUIRED');assert.deepEqual(inspect().linkedIntentIds,[]);
 }));

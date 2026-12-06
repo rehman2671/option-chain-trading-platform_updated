@@ -29,7 +29,7 @@ const OwnerRecoveryPanel:React.FC<{ownerId:string}>=({ownerId})=>{
   if(mutation.current||status==='LOADING'||view?.status!=='REVIEW_REQUIRED')return;
   const selected=view.items.find(r=>r.intentId===intentId);
   if(!selected)return;
-  const eligible=recoveryActionEligibility(selected);
+  const eligible=recoveryActionEligibility(selected,view);
   if(kind==='reconcile'?!eligible.reconcile:!eligible.capitalReview)return;
   const controller=new AbortController();mutation.current=controller;setBusy(true);setOutcome(null);
   try{
@@ -65,6 +65,13 @@ const OwnerRecoveryPanel:React.FC<{ownerId:string}>=({ownerId})=>{
    REVIEW_REQUIRED:'Receipt mismatch or orphan; independent review required',
    UNKNOWN:'Receipt state unavailable; do not infer absence or release eligibility'
   } as const)[view.nativeReceiptStatus]}.</p>}
+  {view&&<p role="status" className="text-xs text-amber-300">Terminal evidence: {({
+   EMPTY:'No terminal intent recorded',
+   LOCAL_RECEIPTS_LINKED:'Original receipt metadata linked (not independent broker certification)',
+   LEGACY_RECEIPT_MISSING:'One or more terminal intents lack original receipts; independent review required',
+   REVIEW_REQUIRED:'Terminal evidence inconsistent; independent review required',
+   UNKNOWN:'Terminal receipt state unavailable'
+  } as const)[view.terminalReceiptStatus]}.</p>}
   {view?.status==='EMPTY'&&<p className="text-xs text-slate-300">No records in this owner’s preparation journal at last check. This does not establish broker account flatness.</p>}
   {view?.status==='REVIEW_REQUIRED'&&<div className="overflow-x-auto">
    <table className="w-full text-xs text-left">
@@ -74,8 +81,8 @@ const OwnerRecoveryPanel:React.FC<{ownerId:string}>=({ownerId})=>{
      <td className="p-2 text-amber-300">{r.disposition.replaceAll('_',' ')}</td>
      <td className="p-2">{r.filledQuantity??'Unknown'}</td><td className="p-2">{r.reservedPaise===null?'Unknown':(r.reservedPaise/100).toLocaleString('en-IN',{style:'currency',currency:'INR'})}</td>
      <td className="p-2">{r.reservationState??'Unknown'}</td>
-     <td className="p-2 space-y-1">{recoveryActionEligibility(r).reconcile&&<button type="button" disabled={busy||status==='LOADING'} className="block border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void act(r.intentId,'reconcile')}>Reconcile evidence</button>}
-     {recoveryActionEligibility(r).capitalReview&&<button type="button" disabled={busy||status==='LOADING'} className="block border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void act(r.intentId,'capital-review')}>Review zero-fill capital</button>}</td>
+     <td className="p-2 space-y-1">{recoveryActionEligibility(r,view).reconcile&&<button type="button" disabled={busy||status==='LOADING'} className="block border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void act(r.intentId,'reconcile')}>Reconcile evidence</button>}
+     {recoveryActionEligibility(r,view).capitalReview&&<button type="button" disabled={busy||status==='LOADING'} className="block border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void act(r.intentId,'capital-review')}>Review zero-fill capital</button>}</td>
     </tr>)}</tbody>
    </table>
   </div>}
