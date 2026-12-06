@@ -121,3 +121,81 @@ export function readOwnerPaperReviewLedger(db:Database.Database,owner:string,lim
   return {...flags,status:'LOCAL_LEDGER' as const,items,totalRows:rows.length,hasMore:offset+items.length<rows.length,snapshotHash};
  })();}catch{return unavailable();}
 }
+
+/** Owner-local modeled review projection. Legacy global reviews are never
+ * read or assigned an owner by this backfill. No simulated fees or excursion
+ * statistics are invented. The receipt remains the canonical source. */
+export const OWNER_PAPER_REVIEW_BACKFILL_LIMIT=20;
+const ownerReviewFields=['owner_id','position_id','opened_at','closed_at','symbol','strategy_name','leg_label','entry_price','stop_loss','exit_price','pnl','reason'] as const;
+const ownerReviewValues=(r:Receipt)=>ownerReviewFields.map(k=>r[k]);
+const ownerReviewDigest=(r:Receipt)=>createHash('sha256').update(JSON.stringify(['owner-modeled-review-v1',...ownerReviewValues(r)])).digest('hex');
+const ownerReviewValid=(r:Receipt)=>typeof r.opened_at==='string'&&r.opened_at.length<=64&&typeof r.closed_at==='string'&&r.closed_at.length<=64&&valid(r);
+const tableExists=(db:Database.Database,name:string)=>!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+const initOwnerReviews=(db:Database.Database)=>db.exec(`CREATE TABLE IF NOT EXISTS owner_modeled_paper_reviews_v1(
+ owner_id TEXT NOT NULL,position_id TEXT NOT NULL,opened_at TEXT NOT NULL,closed_at TEXT NOT NULL,
+ symbol TEXT NOT NULL,strategy_name TEXT NOT NULL,leg_label TEXT NOT NULL,entry_price REAL NOT NULL,stop_loss REAL,
+ exit_price REAL NOT NULL,pnl REAL NOT NULL,reason TEXT NOT NULL,receipt_digest TEXT NOT NULL,
+ PRIMARY KEY(owner_id,position_id,opened_at))`);
+const projectionMatches=(saved:Record<string,unknown>|undefined,r:Receipt)=>!!saved&&ownerReviewFields.every(k=>saved[k]===r[k])&&saved.receipt_digest===ownerReviewDigest(r);
+type BackfillResult={status:'OK'|'UNAVAILABLE';nextCursor:number|null;scanned:number;inserted:number;alreadyPresent:number;blocked:number};
+/** One bounded page per invocation; each receipt commits separately. A
+ * conflicting or corrupt row remains blocked, never overwritten. Repeated
+ * passes are idempotent and also revisit failed rows after cursor wrap. */
+export function backfillOwnerModeledPaperReviews(db:Database.Database,cursor:number|null):BackfillResult{
+ const unavailable:BackfillResult={status:'UNAVAILABLE',nextCursor:cursor,scanned:0,inserted:0,alreadyPresent:0,blocked:0};
+ if(cursor!==null&&(!Number.isSafeInteger(cursor)||cursor<=0))return unavailable;
+ try{
+  if(!tableExists(db,'manual_paper_review_outbox_v1'))return {status:'OK',nextCursor:null,scanned:0,inserted:0,alreadyPresent:0,blocked:0};
+  const rows=db.prepare('SELECT rowid AS row_id,* FROM manual_paper_review_outbox_v1 WHERE rowid>? ORDER BY rowid LIMIT ?').all(cursor??0,OWNER_PAPER_REVIEW_BACKFILL_LIMIT+1) as DeliveryRow[];
+  if(rows.some(r=>!Number.isSafeInteger(r.row_id)||r.row_id<=0))return unavailable;
+  const page=rows.slice(0,OWNER_PAPER_REVIEW_BACKFILL_LIMIT);
+  let inserted=0,alreadyPresent=0,blocked=0;
+  for(const item of page){
+   try{
+    const result=db.transaction(()=>{
+     const r=db.prepare('SELECT * FROM manual_paper_review_outbox_v1 WHERE rowid=?').get(item.row_id) as Receipt|undefined;
+     if(!r||!ownerReviewValid(r)||!ownerReviewFields.every(k=>r[k]===item[k]))throw Error('OWNER_REVIEW_SOURCE_CHANGED');
+     initOwnerReviews(db);
+     const read=db.prepare('SELECT * FROM owner_modeled_paper_reviews_v1 WHERE owner_id=? AND position_id=? AND opened_at=?');
+     const key=[r.owner_id,r.position_id,r.opened_at];
+     const existing=read.get(...key) as Record<string,unknown>|undefined;
+     if(existing){
+      if(!projectionMatches(existing,r))throw Error('OWNER_REVIEW_CONFLICT');
+      return 'EXISTING';
+     }
+     const w=db.prepare('INSERT INTO owner_modeled_paper_reviews_v1('+ownerReviewFields.join(',')+',receipt_digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(...ownerReviewValues(r),ownerReviewDigest(r));
+     if(w.changes!==1||!projectionMatches(read.get(...key) as Record<string,unknown>|undefined,r))throw Error('OWNER_REVIEW_WRITE_UNCONFIRMED');
+     const after=db.prepare('SELECT * FROM manual_paper_review_outbox_v1 WHERE rowid=?').get(item.row_id) as Receipt|undefined;
+     if(!after||!ownerReviewValid(after)||!ownerReviewFields.every(k=>after[k]===r[k]))throw Error('OWNER_REVIEW_SOURCE_CHANGED');
+     return 'INSERTED';
+    }).immediate();
+    if(result==='INSERTED')inserted++;else alreadyPresent++;
+   }catch{blocked++;}
+  }
+  return {status:'OK',nextCursor:rows.length>OWNER_PAPER_REVIEW_BACKFILL_LIMIT?page[page.length-1].row_id:null,scanned:page.length,inserted,alreadyPresent,blocked};
+ }catch{return unavailable;}
+}
+/** Coverage is owner-local, bounded and verifies exact source/readback.
+ * Conflicts/orphans are not reported as complete; missing means backfill
+ * has not yet materialized that receipt. This grants no trading authority. */
+export function inspectOwnerModeledReviewCoverage(db:Database.Database,owner:string){
+ const flags={source:'LOCAL_MODELED_REVIEW_PROJECTION' as const,legacyReviewOwnerCertified:false as const,brokerFillVerified:false as const,feesVerified:false as const,orderAuthorized:false as const,capitalReleaseAuthorized:false as const};
+ const unavailable=()=>({...flags,status:'UNAVAILABLE' as const,receiptCount:null,matchingCount:null,missingCount:null,conflictCount:null,orphanCount:null});
+ if(!paperId(owner)||owner==='GLOBAL')return unavailable();
+ try{return db.transaction(()=>{
+  const receipts=tableExists(db,'manual_paper_review_outbox_v1')?db.prepare('SELECT * FROM manual_paper_review_outbox_v1 WHERE owner_id=? LIMIT 1001').all(owner) as Receipt[]:[];
+  const projected=tableExists(db,'owner_modeled_paper_reviews_v1')?db.prepare('SELECT * FROM owner_modeled_paper_reviews_v1 WHERE owner_id=? LIMIT 1001').all(owner) as Record<string,unknown>[]:[];
+  if(receipts.length>1000||projected.length>1000||receipts.some(r=>r.owner_id!==owner||!ownerReviewValid(r))||projected.some(r=>r.owner_id!==owner))return unavailable();
+  const key=(r:{position_id:unknown;opened_at:unknown})=>JSON.stringify([r.position_id,r.opened_at]);
+  const byKey=new Map(projected.map(r=>[key({position_id:r.position_id,opened_at:r.opened_at}),r]));
+  if(byKey.size!==projected.length)return unavailable();
+  let matchingCount=0,missingCount=0,conflictCount=0;
+  for(const r of receipts){
+   const k=key(r),saved=byKey.get(k);
+   if(!saved)missingCount++;else if(projectionMatches(saved,r))matchingCount++;else conflictCount++;
+   byKey.delete(k);
+  }
+  const orphanCount=byKey.size;
+  return {...flags,status:conflictCount||orphanCount?'CONFLICT' as const:missingCount?'INCOMPLETE' as const:'LOCAL_COVERAGE_COMPLETE' as const,receiptCount:receipts.length,matchingCount,missingCount,conflictCount,orphanCount};
+ })();}catch{return unavailable();}
+}
