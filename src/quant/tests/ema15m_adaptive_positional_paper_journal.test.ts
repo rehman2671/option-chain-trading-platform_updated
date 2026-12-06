@@ -300,3 +300,43 @@ it('shallow residual bid depth cannot certify a full-position paper hold or stre
  assert.ok(r.reasons.includes('FULL_REMAINING_BID_DEPTH_UNAVAILABLE'));
  assert.equal(r.executionAuthorized,false);
 });
+
+it('does not promote a recent closing-session quote to an overnight current mark',()=>{
+ const t='2026-11-16T09:59:00Z';
+ let j=journalBase();
+ j=add(j,'b',{kind:'MOCK_BROKER_SNAPSHOT',at:t,snapshot:snap(t,130)});
+ j=add(j,'q',{kind:'OPTION_L1_OBSERVED',at:t,quote:bid(t)});
+ assert.equal(audit(j,t).status,'RECONCILED_PAPER_HOLD');
+ const r=audit(j,'2026-11-16T10:00:00Z');
+ assert.equal(r.status,'WAITING_FOR_RECONCILIATION');
+ assert.equal(r.simulatedStressedLossINR,null);
+ assert.equal(r.paperRemainingQuantity,130);
+ assert.ok(r.reasons.includes('DECLARED_TRADING_SESSION_INACTIVE'));
+ assert.equal(r.orderInstruction,null);
+});
+it('expired residual stays unresolved despite fresh hypothetical broker snapshot',()=>{
+ const t='2026-11-30T09:59:00Z';
+ let j=journalBase();
+ j=add(j,'b',{kind:'MOCK_BROKER_SNAPSHOT',at:t,snapshot:snap(t,130)});
+ j=add(j,'q',{kind:'OPTION_L1_OBSERVED',at:t,quote:bid(t)});
+ const r=audit(j,'2026-11-30T10:00:00Z');
+ assert.equal(r.status,'WAITING_FOR_RECONCILIATION');
+ assert.ok(r.reasons.includes('EXPIRED_RESIDUAL_REQUIRES_SETTLEMENT_REVIEW'));
+ assert.equal(r.paperRemainingQuantity,130);
+ assert.equal(r.orderInstruction,null);
+});
+it('rejects a hypothetical fill exactly at session close even with a recent quote',()=>{
+ let j=evidence();
+ j=add(j,'req',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:'2026-11-16T09:58:00Z',requestId:'X',quantity:130,reason:'TEST'});
+ j=add(j,'q2',{kind:'OPTION_L1_OBSERVED',at:'2026-11-16T09:59:30Z',quote:bid('2026-11-16T09:59:30Z')});
+ j=add(j,'fill',{kind:'SIMULATED_EXIT_FILL',at:'2026-11-16T10:00:00Z',requestId:'X',quantity:130,quoteObservedAt:'2026-11-16T09:59:30Z',bid:105});
+ assert.equal(audit(j,'2026-11-16T10:00:00Z').status,'INVALID_JOURNAL');
+});
+it('rejects hypothetical fills on a declared session after contract expiry',()=>{
+ let j=evidence();
+ j=add(j,'req',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,13),requestId:'X',quantity:130,reason:'TEST'});
+ j=add(j,'q2',{kind:'OPTION_L1_OBSERVED',at:'2026-12-01T04:00:00Z',quote:bid('2026-12-01T04:00:00Z')});
+ j=add(j,'fill',{kind:'SIMULATED_EXIT_FILL',at:'2026-12-01T04:00:01Z',requestId:'X',quantity:130,quoteObservedAt:'2026-12-01T04:00:00Z',bid:105});
+ const extended=[...sessions,{sessionDate:'2026-12-01',openAt:'2026-12-01T03:45:00Z',closeAt:'2026-12-01T10:00:00Z',sourceRecordId:'FIXTURE_AFTER_EXPIRY'}];
+ assert.equal(audit(j,'2026-12-01T04:00:01Z',policy,extended).status,'INVALID_JOURNAL');
+});

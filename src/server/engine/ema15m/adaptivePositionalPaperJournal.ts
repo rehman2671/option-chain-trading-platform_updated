@@ -195,6 +195,12 @@ function sessionAudit(declared:DeclaredTradingSession[]|undefined,
   if(nowDay>expiry)return {valid:true,remaining:0,reason:null};
   return {valid:true,remaining,reason:null};
 }
+/** Declared fixture session only; excludes the closing instant. */
+function activeDeclaredWindow(sessions:DeclaredTradingSession[],at:number,expiry:string){
+ if(!Number.isFinite(at)||!Array.isArray(sessions))return null;
+ return sessions.find(s=>s&&s.sessionDate===istDay(at)&&s.sessionDate<=expiry&&
+   ts(s.openAt)<=at&&at<ts(s.closeAt))??null;
+}
 interface JournalPosition {
   positionId:string;accountScopeId:string;instrumentKey:string;expiry:string;
   quantity:number;remaining:number;lotSize:number;entryAsk:number;
@@ -334,7 +340,9 @@ export function replayAdaptivePositionalPaperJournal(
         break;
       }
       case 'SIMULATED_EXIT_FILL':{
-        if(!position||!request||event.requestId!==request.requestId||
+        const fillWindow=position?activeDeclaredWindow(declaredSessions,t,position.expiry):null;
+        if(!fillWindow||!quote||ts(quote.observedAt)<ts(fillWindow.openAt)||
+           !position||!request||event.requestId!==request.requestId||
            !Number.isInteger(event.quantity)||event.quantity<=0||
            event.quantity%position.lotSize!==0||
            event.quantity>request.remaining||
@@ -372,12 +380,17 @@ export function replayAdaptivePositionalPaperJournal(
   if(!calendar.valid)reasons.push(calendar.reason!);
   const brokerFresh=!!s&&evalAt-ts(s.checkedAt)<=
     policy.maxSnapshotAgeMinutes*MS_MIN;
-  const quoteFresh=!!q&&evalAt-ts(q.observedAt)<=
-    policy.maxQuoteAgeMinutes*MS_MIN;
+  const currentWindow=calendar.valid?activeDeclaredWindow(declaredSessions,evalAt,p.expiry):null;
+  const expiryWindow=calendar.valid?declaredSessions.find(x=>x.sessionDate===p.expiry):undefined;
+  const expiryEnded=!!expiryWindow&&evalAt>=ts(expiryWindow.closeAt);
+  const quoteFresh=!!q&&!!currentWindow&&ts(q.observedAt)>=ts(currentWindow.openAt)&&
+    evalAt-ts(q.observedAt)<=policy.maxQuoteAgeMinutes*MS_MIN;
   const fullBidDepth=!!q&&q.bidQty>=p.remaining;
   const recovered=!!s&&ts(s.checkedAt)>lastRestart&&brokerFresh;
   if(!brokerFresh)reasons.push('MOCK_BROKER_RECONCILIATION_MISSING_OR_STALE');
   if(!quoteFresh&&p.remaining>0)reasons.push('OPTION_BID_MISSING_OR_STALE');
+  if(!currentWindow&&p.remaining>0)reasons.push('DECLARED_TRADING_SESSION_INACTIVE');
+  if(expiryEnded&&p.remaining>0)reasons.push('EXPIRED_RESIDUAL_REQUIRES_SETTLEMENT_REVIEW');
   if(!fullBidDepth&&p.remaining>0)reasons.push('FULL_REMAINING_BID_DEPTH_UNAVAILABLE');
   if(s&&(s.netLongQuantity!==p.remaining||s.netShortQuantity!==0))
     reasons.push('MOCK_BROKER_POSITION_QUANTITY_MISMATCH');
@@ -417,6 +430,7 @@ export function replayAdaptivePositionalPaperJournal(
       'PAPER_CLOSED_PENDING_RECONCILIATION',
       reasons:clean?[]:[...reasons,'POST_EXIT_SIMULATED_BROKER_CLEARANCE_REQUIRED']};
   }
+  if(expiryEnded)return{...result,status:'WAITING_FOR_RECONCILIATION'};
   if(!brokerFresh||!quoteFresh||!fullBidDepth||!calendar.valid||
      (lastRestart!==-Infinity&&!recovered)||
      !!s&&(s.netLongQuantity!==p.remaining||s.netShortQuantity!==0))
