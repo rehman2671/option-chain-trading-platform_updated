@@ -171,3 +171,93 @@ test('stored premium review derives marks from owner journal and clears confirma
   assert.equal(reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(14),policy:reviewPolicy,quotes:[]},now).status,'INVALID');
  }finally{db.close();}
 });
+
+test('positional creation rolls back if insert revokes owner session',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  db.exec("CREATE TRIGGER revoke_create AFTER INSERT ON positional_paper_scenario_v1 BEGIN UPDATE users SET session_version=3 WHERE id=NEW.owner_id; END");
+  assert.equal(create(db).status,'UNAVAILABLE');
+  assert.equal(db.prepare('SELECT COUNT(*) FROM positional_paper_scenario_v1').pluck().get(),0);
+  assert.equal(db.prepare("SELECT session_version FROM users WHERE id='owner-a'").pluck().get(),2);
+ }finally{db.close();}
+});
+test('positional append rolls back when a trigger revokes the session',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const original=ok(create(db));
+  db.exec("CREATE TRIGGER revoke_append AFTER UPDATE ON positional_paper_scenario_v1 BEGIN UPDATE users SET is_active=0 WHERE id=NEW.owner_id; END");
+  assert.equal(append(db,original,'broker',snapshot(original.simulatedScope,10)).status,'UNAVAILABLE');
+  assert.equal(db.prepare("SELECT is_active FROM users WHERE id='owner-a'").pluck().get(),1);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(10),now)).revision,1);
+ }finally{db.close();}
+});
+test('positional append rolls back sibling scenario modification',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const original=ok(create(db));const sibling=ok(createPositionalPaperScenario(db,principal,'sibling',input(),now));
+  db.exec("CREATE TRIGGER damage_sibling AFTER UPDATE ON positional_paper_scenario_v1 WHEN NEW.scenario_id='scenario-a' BEGIN UPDATE positional_paper_scenario_v1 SET payload_json='{}' WHERE owner_id=NEW.owner_id AND scenario_id='sibling'; END");
+  assert.equal(append(db,original,'broker',snapshot(original.simulatedScope,10)).status,'UNAVAILABLE');
+  assert.equal(ok(readPositionalPaperScenario(db,principal,'sibling',at(10),now)).tailHash,sibling.tailHash);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(10),now)).revision,1);
+ }finally{db.close();}
+});
+test('positional create rolls back sibling deletion caused by insert trigger',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const original=ok(create(db));
+  db.exec("CREATE TRIGGER delete_sibling AFTER INSERT ON positional_paper_scenario_v1 WHEN NEW.scenario_id='sibling' BEGIN DELETE FROM positional_paper_scenario_v1 WHERE owner_id=NEW.owner_id AND scenario_id='scenario-a'; END");
+  assert.equal(createPositionalPaperScenario(db,principal,'sibling',input(),now).status,'UNAVAILABLE');
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(10),now)).tailHash,original.tailHash);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM positional_paper_scenario_v1').pluck().get(),1);
+ }finally{db.close();}
+});
+test('positional batch rolls back earlier valid events if later event revokes session',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const original=ok(create(db));
+  db.exec("CREATE TRIGGER revoke_later AFTER UPDATE ON positional_paper_scenario_v1 WHEN NEW.revision=3 BEGIN UPDATE users SET session_version=3 WHERE id=NEW.owner_id; END");
+  const result=appendPositionalPaperBatch(db,principal,id,{expectedRevision:original.revision,expectedTailHash:original.tailHash,events:[
+    {eventId:'broker',event:snapshot(original.simulatedScope,10)},{eventId:'quote',event:quote(11)}]},now);
+  assert.equal(result.status,'UNAVAILABLE');
+  assert.equal(db.prepare("SELECT session_version FROM users WHERE id='owner-a'").pluck().get(),2);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(12),now)).revision,1);
+ }finally{db.close();}
+});
+
+test('closed declared session suppresses current indicative PnL without erasing confirmed paper trail or closing position',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const lateNow=Date.parse(at(361));
+  for(const [eventId,event] of [['high1',quote(358,160)],['high2',quote(359,160)]] as const){
+   r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId,event},lateNow));
+  }
+  const reviewPolicy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,
+   minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+  const during=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(359),policy:reviewPolicy},lateNow);
+  assert.equal(during.status,'OK');if(during.status!=='OK')throw Error('review unavailable');
+  assert.equal(during.markInDeclaredSession,true);assert.equal(during.review.latestIndicativeBidMarkINR,20800);
+  const after=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(361),policy:reviewPolicy},lateNow);
+  assert.equal(after.status,'OK');if(after.status!=='OK')throw Error('review unavailable');
+  assert.equal(after.markInDeclaredSession,false);assert.equal(after.review.latestIndicativeBidMarkINR,null);
+  assert.equal(after.review.latestIndicativePnLAfterFeesINR,null);assert.equal(after.review.hypotheticalTrailAlertPremiumPoints,140);
+  assert.ok(after.review.alerts.includes('STALE_OR_MISSING_QUOTE_REVIEW'));
+  assert.equal(after.review.forced1515NrmlExit,false);assert.equal(after.review.liveExecutionAuthorized,false);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(361),lateNow)).report.paperRemainingQuantity,130);
+ }finally{db.close();}
+});
+test('next session does not inherit yesterday bid as a current mark even under 24-hour freshness policy',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const next='2026-11-26T09:16:00+05:30',later=Date.parse(next);
+  r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId:'previous',event:quote(359,160)},later));
+  const reviewPolicy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,
+   minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:86400,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+  const before=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:next,policy:reviewPolicy},later);
+  assert.equal(before.status,'OK');if(before.status!=='OK')throw Error('review unavailable');
+  assert.equal(before.markInDeclaredSession,false);assert.equal(before.review.latestIndicativeBidMarkINR,null);
+  r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId:'fresh',event:{...quote(0,110),at:next,quote:{...quote(0,110).quote,observedAt:next}}},later));
+  const after=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:next,policy:reviewPolicy},later);
+  assert.equal(after.status,'OK');if(after.status!=='OK')throw Error('review unavailable');
+  assert.equal(after.markInDeclaredSession,true);assert.equal(after.review.latestIndicativeBidMarkINR,14300);
+ }finally{db.close();}
+});
