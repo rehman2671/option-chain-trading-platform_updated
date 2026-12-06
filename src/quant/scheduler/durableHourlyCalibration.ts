@@ -38,3 +38,19 @@ export function runDurableHourlyCalibration(db:Database.Database,key:string,comp
   }).immediate();
  }catch{return {status:'UNAVAILABLE'};}
 }
+
+/** Current IST-hour checkpoint presence; no model reliability authorization. */
+export function inspectHourlyCalibration(db:Database.Database,now:number){
+ const unknown={status:'UNKNOWN' as const,recordedAt:null};
+ try{
+  if(!clockValid(now))return unknown;
+  const key=hourKey(now);
+  return db.transaction(()=>{
+   if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quant_hourly_calibration_v1'").get())return {status:'EMPTY' as const,recordedAt:null};
+   const row=db.prepare('SELECT hour_key,as_of,score,reliability,recorded_ms FROM quant_hourly_calibration_v1 WHERE hour_key=?').get(key) as Row|undefined;
+   if(!row)return {status:'EMPTY' as const,recordedAt:null};
+   if(row.hour_key!==key||!clockValid(row.recorded_ms)||row.recorded_ms>now||hourKey(row.recorded_ms)!==key||!validSummary(decode(row),key,row.recorded_ms))return unknown;
+   return {status:'RECORDED' as const,recordedAt:row.recorded_ms};
+  })();
+ }catch{return unknown;}
+}

@@ -42,6 +42,7 @@ import { rollEngine } from '../position/rollEngine.js';
 import { positionMonitor } from '../position/positionMonitor.js';
 import { continuousResearchEngine } from '../learning/continuousResearch.js';
 import { quantScheduler } from '../scheduler/quantScheduler.js';
+import {inspectSchedulerOperationalState} from '../scheduler/schedulerOperationalState.js';
 import { strategyMutationEngine } from '../research/strategyMutation.js';
 import { marginAdapter } from '../adapters/marginAdapter.js';
 import { positionAdapter } from '../adapters/positionAdapter.js';
@@ -717,6 +718,17 @@ quantRouter.get(['/research-cycle/status', '/continuous-research/status'], (req,
     res.json(quantScheduler.getStatus());
   } catch (err: any) {
     res.status(500).json({ error: { code: 'SCHEDULER_STATUS_ERROR', message: err.message } });
+  }
+});
+
+// Global scheduler diagnostics are supervisor-only; no mutation or reset.
+quantRouter.get('/scheduler/operational-status', requireSuperAdmin as any, (req,res)=>{
+  res.setHeader('Cache-Control','no-store');
+  try{
+    const result=inspectSchedulerOperationalState(dbEngine.getRawDatabase(),Date.now());
+    return res.status(result.status==='UNKNOWN'?503:200).json(result);
+  }catch{
+    return res.status(503).json({status:'UNKNOWN',orderAuthorized:false,automaticTakeoverAuthorized:false,recoveryAuthorized:false});
   }
 });
 

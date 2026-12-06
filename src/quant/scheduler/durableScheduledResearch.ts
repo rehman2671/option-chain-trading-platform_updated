@@ -60,3 +60,19 @@ export function runDurableScheduledResearch(db:Database.Database,day:string,run:
   }).immediate();
  }catch{return unavailable();}
 }
+
+/** Current IST-day read-only claim status, not a research-quality certificate. */
+export function inspectDailyScheduledResearch(db:Database.Database,now:number){
+ const unknown={status:'UNKNOWN' as const,claimedAt:null,completedAt:null};
+ try{
+  if(!validClock(now))return unknown;
+  const day=istDay(now);
+  return db.transaction(()=>{
+   if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quant_daily_scheduler_claim_v1'").get())return {status:'EMPTY' as const,claimedAt:null,completedAt:null};
+   const row=read(db,day);
+   if(!row)return {status:'EMPTY' as const,claimedAt:null,completedAt:null};
+   if(!validClaim(row,day,now))return unknown;
+   return {status:row.state==='CLAIMED'?'ACTIVE_REVIEW_REQUIRED' as const:'COMPLETED' as const,claimedAt:row.claimed_at,completedAt:row.completed_at};
+  })();
+ }catch{return unknown;}
+}
