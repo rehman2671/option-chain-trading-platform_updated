@@ -53,3 +53,23 @@ export function writeNativeCandidateEvidence(db:Database.Database,account:string
  const actual=readNativeCandidateEvidence(db,account,owner,now);
  if(saved.changes!==1||actual?.status!=='RECORDED'||JSON.stringify(actual.row)!==JSON.stringify(row))throw Error('NATIVE_EVIDENCE_RECEIPT_UNCONFIRMED');
 }
+
+export type NativeReceiptRecoveryStatus='EMPTY'|'LOCAL_RECEIPT_MATCHED'|'LEGACY_RECEIPT_MISSING'|'REVIEW_REQUIRED'|'UNKNOWN';
+/** Owner-bound local diagnostic only. Do not expose raw account IDs, signatures,
+ * hashes or receipt rows to the browser. Legacy candidates remain reviewable;
+ * never infer account flatness, successful dispatch, or release eligibility. */
+export function inspectNativeReceiptRecovery(db:Database.Database,account:string,owner:string,now:number){
+ const out=(status:NativeReceiptRecoveryStatus)=>({status,orderAuthorized:false as const,capitalReleaseAuthorized:false as const,
+  retryAuthorized:false as const,accountFlatCertified:false as const});
+ if(!id(account)||!id(owner)||owner==='GLOBAL'||!Number.isSafeInteger(now)||now<=0)return out('UNKNOWN');
+ try{return db.transaction(()=>{
+  const rows=candidates(db,account);
+  const receipts=db.prepare('SELECT owner_id FROM native_candidate_evidence_v1 WHERE account_scope=? LIMIT 2').all(account) as {owner_id:string}[];
+  if(rows.some(r=>r.owner_id!==owner)||receipts.some(r=>r.owner_id!==owner))return out('UNKNOWN');
+  const state=readNativeCandidateEvidence(db,account,owner,now);
+  if(state?.status==='EMPTY')return out('EMPTY');
+  if(state?.status==='RECORDED')return out('LOCAL_RECEIPT_MATCHED');
+  if(rows.length===1&&receipts.length===0)return out('LEGACY_RECEIPT_MISSING');
+  return out('REVIEW_REQUIRED');
+ })();}catch{return out('UNKNOWN');}
+}
