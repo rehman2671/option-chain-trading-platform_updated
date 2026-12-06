@@ -15,7 +15,8 @@ const init=(db:Database.Database)=>db.exec(`CREATE TABLE IF NOT EXISTS manual_pa
  symbol TEXT NOT NULL,strategy_name TEXT NOT NULL,leg_label TEXT NOT NULL,entry_price REAL NOT NULL,stop_loss REAL,
  exit_price REAL NOT NULL,pnl REAL NOT NULL,reason TEXT NOT NULL,state TEXT NOT NULL,
  PRIMARY KEY(owner_id,position_id,opened_at));
- CREATE INDEX IF NOT EXISTS idx_manual_paper_review_pending ON manual_paper_review_outbox_v1(state)`);
+ CREATE INDEX IF NOT EXISTS idx_manual_paper_review_pending ON manual_paper_review_outbox_v1(state);
+ CREATE INDEX IF NOT EXISTS idx_manual_paper_review_position ON manual_paper_review_outbox_v1(position_id)`);
 /** Call inside the same transaction as simulated settlement. A failed outbox
  * write rolls back that settlement; it does not claim a review was delivered. */
 export function enqueueManualPaperReview(db:Database.Database,p:Pick<PaperPosition,'id'|'userId'|'openedAt'|'symbol'|'strategyName'|'legLabel'|'entryPrice'|'stopLoss'>,exitPrice:number,pnl:number,reason:string,closedAt:string){
@@ -56,6 +57,10 @@ export function deliverManualPaperReviews(db:Database.Database,cursor:number|nul
      const r=db.prepare("SELECT * FROM manual_paper_review_outbox_v1 WHERE rowid=? AND state='PENDING'").get(item.row_id) as Receipt|undefined;
      if(!r||!valid(r)||Object.entries(r).some(([k,v])=>item[k as keyof Receipt]!==v))return false;
      const read=db.prepare('SELECT symbol,strategy_name,entry_time,exit_time,exit_reason,gross_pnl FROM quant_trade_reviews WHERE trade_id=?');
+     // A legacy global review ID cannot identify two distinct receipt lives.
+     // Reject ambiguity rather than matching or overwriting either owner's review.
+     const sameId=db.prepare('SELECT owner_id,opened_at FROM manual_paper_review_outbox_v1 WHERE position_id=? LIMIT 2').all(r.position_id);
+     if(sameId.length!==1)throw Error('PAPER_REVIEW_LEGACY_ID_AMBIGUOUS');
      const id='REV_'+r.position_id;
      if(!read.get(id))write({id:r.position_id,symbol:r.symbol,strategyName:r.strategy_name,openedAt:r.opened_at,entryPrice:r.entry_price,stopLoss:r.stop_loss??undefined,legLabel:r.leg_label},r.exit_price,r.pnl,r.reason,r.closed_at);
      const review=read.get(id) as Record<string,unknown>|undefined;
@@ -73,4 +78,20 @@ export function deliverManualPaperReviews(db:Database.Database,cursor:number|nul
   }
   return {status:'OK',nextCursor:rows.length>PAPER_REVIEW_DELIVERY_LIMIT?page[page.length-1].row_id:null,scanned:page.length,matched,pending:page.length-matched};
  }catch{return unavailable;}
+}
+
+/** Owner-local historical settlement evidence, not an authenticated fill or
+ * an owner-certified legacy quant review. Bounded full read for summary. */
+export function inspectOwnerPaperReviewReceipts(db:Database.Database,owner:string){
+ const flags={source:'LOCAL_MODELED_SETTLEMENT_RECEIPTS' as const,legacyReviewOwnerCertified:false as const,brokerFillVerified:false as const,orderAuthorized:false as const,capitalReleaseAuthorized:false as const};
+ const unavailable=()=>({...flags,status:'UNAVAILABLE' as const,receiptCount:null,pendingCount:null,matchingLegacyReviewCount:null});
+ if(!paperId(owner)||owner==='GLOBAL')return unavailable();
+ try{return db.transaction(()=>{
+  if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='manual_paper_review_outbox_v1'").get())
+   return {...flags,status:'EMPTY' as const,receiptCount:0,pendingCount:0,matchingLegacyReviewCount:0};
+  const rows=db.prepare('SELECT * FROM manual_paper_review_outbox_v1 WHERE owner_id=? ORDER BY position_id,opened_at LIMIT 1001').all(owner) as Receipt[];
+  if(rows.length>1000||rows.some(r=>r.owner_id!==owner||!valid(r)))return unavailable();
+  const pendingCount=rows.filter(r=>r.state==='PENDING').length;
+  return {...flags,status:rows.length?'LOCAL_RECEIPTS_PRESENT' as const:'EMPTY' as const,receiptCount:rows.length,pendingCount,matchingLegacyReviewCount:rows.length-pendingCount};
+ })();}catch{return unavailable();}
 }
