@@ -108,3 +108,48 @@ test('fresh durable drawdown state is required for candidate preparation',()=>en
   assert.deepEqual(counts(db),[0,0,0]);
  }finally{db.close();}
 }));
+
+test('candidate receipt trigger cannot revoke authenticated session and still commit preparation',()=>env(()=>{
+ const db=new Database(':memory:');try{init(db);
+  db.exec("CREATE TRIGGER revoke_candidate AFTER INSERT ON candidate_preparation_v1 BEGIN UPDATE users SET session_version=3 WHERE id=NEW.owner_id; END");
+  assert.equal(prepareAuthenticatedCandidate(db,principal,connection,candidate(),now+1).status,'DENIED');
+  assert.deepEqual(counts(db),[0,0,0]);assert.equal(db.prepare("SELECT session_version FROM users WHERE id='owner-a'").pluck().get(),2);
+ }finally{db.close();}
+}));
+test('candidate receipt trigger cannot change durable drawdown baseline',()=>env(()=>{
+ const db=new Database(':memory:');try{init(db);
+  db.exec("CREATE TRIGGER halt_candidate AFTER INSERT ON candidate_preparation_v1 BEGIN UPDATE account_drawdown_v1 SET halted=1 WHERE account_scope=NEW.account_scope; END");
+  assert.equal(prepareAuthenticatedCandidate(db,principal,connection,candidate(),now+1).status,'DENIED');
+  assert.deepEqual(counts(db),[0,0,0]);assert.equal(db.prepare("SELECT halted FROM account_drawdown_v1 WHERE account_scope='account-a'").pluck().get(),0);
+ }finally{db.close();}
+}));
+test('candidate receipt trigger cannot change valid intent observation timestamp',()=>env(()=>{
+ const db=new Database(':memory:');try{init(db);
+  db.exec("CREATE TRIGGER advance_intent AFTER INSERT ON candidate_preparation_v1 BEGIN UPDATE execution_intent_v1 SET observed_at=observed_at+1 WHERE intent_id=NEW.intent_id; END");
+  assert.equal(prepareAuthenticatedCandidate(db,principal,connection,candidate(),now+2).status,'DENIED');
+  assert.deepEqual(counts(db),[0,0,0]);
+ }finally{db.close();}
+}));
+test('candidate receipt trigger cannot change paired reservation state to unknown',()=>env(()=>{
+ const db=new Database(':memory:');try{init(db);
+  db.exec("CREATE TRIGGER unknown_reservation AFTER INSERT ON candidate_preparation_v1 BEGIN UPDATE capital_reservation_v1 SET state='UNKNOWN' WHERE intent_id=NEW.intent_id; END");
+  assert.equal(prepareAuthenticatedCandidate(db,principal,connection,candidate(),now+1).status,'DENIED');
+  assert.deepEqual(counts(db),[0,0,0]);
+ }finally{db.close();}
+}));
+test('session change during underlying intent insert rolls back entire preparation',()=>env(()=>{
+ const db=new Database(':memory:');try{init(db);
+  db.exec("CREATE TRIGGER revoke_intent AFTER INSERT ON execution_intent_v1 BEGIN UPDATE users SET is_active=0 WHERE id=NEW.owner_id; END");
+  assert.equal(prepareAuthenticatedCandidate(db,principal,connection,candidate(),now+1).status,'DENIED');
+  assert.deepEqual(counts(db),[0,0,0]);assert.equal(db.prepare("SELECT is_active FROM users WHERE id='owner-a'").pluck().get(),1);
+ }finally{db.close();}
+}));
+test('candidate replay preserves exact journal and remains nonauthorizing',()=>env(()=>{
+ const db=new Database(':memory:');try{init(db);const x=candidate();
+  assert.equal(prepareAuthenticatedCandidate(db,principal,connection,x,now+1).status,'PREPARED');
+  const before=tables.map(t=>db.prepare('SELECT * FROM '+t).all());
+  const r=prepareAuthenticatedCandidate(db,principal,connection,x,now+1);
+  assert.equal(r.status,'REPLAY');assert.equal(r.orderAuthorized,false);assert.equal(r.capitalReleaseAuthorized,false);
+  assert.deepEqual(tables.map(t=>db.prepare('SELECT * FROM '+t).all()),before);
+ }finally{db.close();}
+}));
