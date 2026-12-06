@@ -8,7 +8,11 @@ type Issue='RESERVATION_MISSING'|'INTENT_MISSING'|'INVALID_INTENT'|'INVALID_RESE
 type Item={intentId:string;issues:Issue[]};
 type Intent=Parameters<typeof validStoredIntentState>[0]&{intent_id:string;owner_id:string;instrument_key:string;product:string;side:string;tag:string};
 type Reservation={intent_id:string;owner_id:string;amount_paise:number;state:string;created_at:number};
-type Candidate={intent_id:string;owner_id:string;instrument_key:string;product:string;quantity:number;tag:string;reserved_paise:number;observed_at:number;auth_epoch:number;session_version:number;policy_hash:string;policy_version:string;lot_size:number;tick_paise:number;limit_paise:number;fee_paise:number};
+type Candidate={intent_id:string;owner_id:string;instrument_key:string;product:string;quantity:number;tag:string;expiry:string;underlying:string;option_type:string;strike:number;reserved_paise:number;observed_at:number;auth_epoch:number;session_version:number;policy_hash:string;policy_version:string;lot_size:number;tick_paise:number;limit_paise:number;fee_paise:number};
+const civilDate=(v:unknown):v is string=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&Number.isFinite(Date.parse(v+'T00:00:00Z'))&&new Date(v+'T00:00:00Z').toISOString().slice(0,10)===v;
+const contractFields=(c:Candidate)=>civilDate(c.expiry)&&['NIFTY','BANKNIFTY','SENSEX'].includes(c.underlying)&&
+ ['CE','PE'].includes(c.option_type)&&typeof c.strike==='number'&&Number.isFinite(c.strike)&&c.strike>0&&
+ typeof c.instrument_key==='string'&&c.instrument_key.startsWith(c.underlying==='SENSEX'?'BSE_FO|':'NSE_FO|');
 const base={orderAuthorized:false as const,retryAuthorized:false as const,capitalReleaseAuthorized:false as const,accountFlatCertified:false as const};
 type Result=typeof base&{status:'EMPTY'|'LOCAL_JOURNALS_CONSISTENT'|'REVIEW_REQUIRED'|'UNKNOWN';items:Item[];reservedPaise:number|null};
 /** Cross-journal local audit only. One owner per configured broker account.
@@ -37,7 +41,7 @@ export function inspectExecutionJournalIntegrity(db:Database.Database,account:st
    if(!c)issues.push('CANDIDATE_MISSING');
    else if(!i||!r||c.instrument_key!==i.instrument_key||c.product!==i.product||c.quantity!==i.quantity||c.tag!==i.tag||i.side!=='BUY'||
       c.reserved_paise!==r.amount_paise||!positive(c.observed_at)||c.observed_at>r.created_at||
-      !positive(c.auth_epoch)||!nonnegative(c.session_version)||typeof c.policy_version!=='string'||!c.policy_version||
+      !contractFields(c)||!positive(c.auth_epoch)||!nonnegative(c.session_version)||!id(c.policy_version)||
       ! /^[a-f0-9]{64}$/.test(c.policy_hash)||!positive(c.lot_size)||!positive(c.tick_paise)||!positive(c.limit_paise)||!nonnegative(c.fee_paise)||
       !positive(c.quantity)||c.quantity%c.lot_size!==0||c.limit_paise%c.tick_paise!==0||
       !positive(c.reserved_paise)||BigInt(c.limit_paise)*BigInt(c.quantity)+BigInt(c.fee_paise)>BigInt(c.reserved_paise))issues.push('CANDIDATE_MISMATCH');
