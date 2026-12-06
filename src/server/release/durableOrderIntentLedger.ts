@@ -38,9 +38,9 @@ const read=(db:Database.Database,i:DurableIntent)=>db.prepare('SELECT * FROM exe
 function terminalFingerprint(i:OrderIntentEvidence,e:OrderEvidence,detail:unknown,trades:unknown):string{
  const d=detail as Record<string,unknown>;
  const rows=(trades as Record<string,unknown>[]).map(t=>[t.trade_id,t.exchange_order_id,t.quantity,Number(t.average_price)])
-  .sort((a,b)=>String(a[0]).localeCompare(String(b[0])));
+  .sort((a,b)=>String(a[0])<String(b[0])?-1:String(a[0])>String(b[0])?1:0);
  return createHash('sha256').update(JSON.stringify(['terminal-order-evidence-v1',i.orderId,i.instrumentKey,i.product,i.side,i.quantity,i.tag,
-  e.status,e.filledQuantity,e.pendingQuantity,e.averagePrice,d.exchange_order_id||null,rows])).digest('hex');
+  e.status,e.filledQuantity,e.pendingQuantity,d.exchange_order_id||null,rows])).digest('hex');
 }
 type TerminalReceipt={owner_id:string;order_id:string;evidence_hash:string;recorded_at:number};
 const terminalReceipt=(db:Database.Database,i:DurableIntent)=>db.prepare('SELECT owner_id,order_id,evidence_hash,recorded_at FROM execution_terminal_evidence_v1 WHERE account_scope=? AND intent_id=?').get(i.accountScope,i.intentId) as TerminalReceipt|undefined;
@@ -57,6 +57,7 @@ export function claimDurableIntent(db:Database.Database,i:DurableIntent,now:numb
   if(!valid(i)||!Number.isSafeInteger(now)||now<=0)return outcome('DENIED','INVALID_INTENT');
   try{return db.transaction(()=>{
     const old=read(db,i);
+    if(!old&&terminalReceipt(db,i))return outcome('DENIED','ORPHAN_TERMINAL_EVIDENCE');
     if(old)return same(old,i)&&validStoredIntentState(old,now)?outcome('REPLAY','Existing durable intent; never resubmit'):outcome('DENIED','INTENT_CONFLICT');
     const w=db.prepare(`INSERT INTO execution_intent_v1(account_scope,owner_id,intent_id,instrument_key,product,side,quantity,tag,state,observed_at)
       VALUES(?,?,?,?,?,?,?,?,'CLAIMED_UNRESOLVED',?)`).run(i.accountScope,i.ownerId,i.intentId,i.instrumentKey,i.product,i.side,i.quantity,i.tag,now);
@@ -80,7 +81,7 @@ export function recordIntentEvidence(db:Database.Database,i:DurableIntent,orderI
     const fingerprint=evidence.terminal?terminalFingerprint(expected,evidence,detail,trades):null;
     if(old.terminal===1)return old.state===evidence.status&&old.filled_quantity===evidence.filledQuantity&&receipt&&
       receipt.owner_id===i.ownerId&&receipt.order_id===orderId&&receipt.recorded_at===old.observed_at&&receipt.evidence_hash===fingerprint?
-      outcome('REPLAY','Original terminal evidence matches'):outcome('DENIED','TERMINAL_EVIDENCE_CONFLICT_OR_LEGACY_REVIEW');
+      outcome('REPLAY','Original terminal evidence matches'):outcome('DENIED','TERMINAL_EVIDENCE_CONFLICT');
     if(receipt)return outcome('DENIED','ORPHAN_TERMINAL_EVIDENCE');
     const w=db.prepare(`UPDATE execution_intent_v1 SET broker_order_id=?,state=?,filled_quantity=?,terminal=?,observed_at=?
       WHERE account_scope=? AND intent_id=? AND owner_id=? AND terminal=0`).run(orderId,evidence.status,evidence.filledQuantity,evidence.terminal?1:0,now,i.accountScope,i.intentId,i.ownerId);
