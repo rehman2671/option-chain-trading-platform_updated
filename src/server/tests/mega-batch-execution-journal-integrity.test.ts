@@ -4,6 +4,8 @@ import Database from 'better-sqlite3';
 import {initAuthenticatedCandidateJournal} from '../release/authenticatedCandidateJournal.js';
 import {claimDurableIntent} from '../release/durableOrderIntentLedger.js';
 import {reserveCapitalReadOnlyAuthority} from '../release/capitalReservationLedger.js';
+import {reconcileOwnerPreparedOrder} from '../release/ownerOrderRecovery.js';
+import {reviewOwnerCapital} from '../release/ownerCapitalReview.js';
 import {inspectExecutionJournalIntegrity} from '../release/executionJournalIntegrity.js';
 const now=1800000000000;
 function fixture(){const db=new Database(':memory:');initAuthenticatedCandidateJournal(db);return db;}
@@ -72,4 +74,50 @@ test('joined audit rejects reservation below exact premium and fee floor and fut
   db.prepare('UPDATE capital_reservation_v1 SET amount_paise=6000').run();
   assert.ok(inspectExecutionJournalIntegrity(db,'account-a','owner-a',now).items[0].issues.includes('CANDIDATE_MISMATCH'));
  }finally{db.close();}
+});
+
+test('owner recovery rejects corrupt durable state before any native order read',async()=>{
+ const db=fixture(),previous=process.env.BROKER_PREPARATION_OWNER_MAP;
+ try{
+  seed(db);
+  db.exec("CREATE TABLE users(id TEXT PRIMARY KEY,session_version INTEGER,is_active INTEGER); INSERT INTO users VALUES('owner-a',0,1)");
+  process.env.BROKER_PREPARATION_OWNER_MAP=JSON.stringify([{ownerId:'owner-a',accountId:'account-a'}]);
+  db.prepare("UPDATE execution_intent_v1 SET filled_quantity=1 WHERE intent_id='intent-a'").run();
+  let reads=0;
+  const provider={getLiveConnectionStatus:()=>({isConnected:true,userId:'account-a'}),getBrokerAuthEpoch:()=>1,
+   getOrderBook:async()=>{reads++;return [];},getOrderDetails:async()=>{reads++;return null;},getOrderTrades:async()=>{reads++;return [];}};
+  const result=await reconcileOwnerPreparedOrder(db,{userId:'owner-a',sessionVersion:0},provider,'intent-a',()=>now);
+  assert.equal(result.status,'DENIED');assert.equal(reads,0);assert.equal(result.retryAuthorized,false);
+ }finally{if(previous===undefined)delete process.env.BROKER_PREPARATION_OWNER_MAP;else process.env.BROKER_PREPARATION_OWNER_MAP=previous;db.close();}
+});
+test('owner recovery fences a changed fill during asynchronous broker reads',async()=>{
+ const db=fixture(),previous=process.env.BROKER_PREPARATION_OWNER_MAP;
+ try{
+  seed(db);
+  db.exec("CREATE TABLE users(id TEXT PRIMARY KEY,session_version INTEGER,is_active INTEGER); INSERT INTO users VALUES('owner-a',0,1)");
+  process.env.BROKER_PREPARATION_OWNER_MAP=JSON.stringify([{ownerId:'owner-a',accountId:'account-a'}]);
+  db.prepare("UPDATE execution_intent_v1 SET state='PARTIAL_OPEN',broker_order_id='order-a',filled_quantity=1").run();
+  db.prepare("UPDATE capital_reservation_v1 SET state='UNKNOWN'").run();
+  const provider={getLiveConnectionStatus:()=>({isConnected:true,userId:'account-a'}),getBrokerAuthEpoch:()=>1,
+   getOrderBook:async()=>[],getOrderDetails:async()=>{db.prepare("UPDATE execution_intent_v1 SET filled_quantity=2").run();return null;},getOrderTrades:async()=>[]};
+  const result=await reconcileOwnerPreparedOrder(db,{userId:'owner-a',sessionVersion:0},provider,'intent-a',()=>now);
+  assert.equal(result.reason,'RECOVERY_TARGET_OR_SESSION_CHANGED');
+  assert.equal(db.prepare('SELECT filled_quantity FROM execution_intent_v1').pluck().get(),2);
+  assert.equal(result.capitalReleaseAuthorized,false);
+ }finally{if(previous===undefined)delete process.env.BROKER_PREPARATION_OWNER_MAP;else process.env.BROKER_PREPARATION_OWNER_MAP=previous;db.close();}
+});
+test('capital review refuses impossible reservation chronology without a native read',async()=>{
+ const db=fixture(),previous=process.env.BROKER_PREPARATION_OWNER_MAP;
+ try{
+  seed(db);
+  db.exec("CREATE TABLE users(id TEXT PRIMARY KEY,session_version INTEGER,is_active INTEGER); INSERT INTO users VALUES('owner-a',0,1)");
+  process.env.BROKER_PREPARATION_OWNER_MAP=JSON.stringify([{ownerId:'owner-a',accountId:'account-a'}]);
+  db.prepare("UPDATE execution_intent_v1 SET state='TERMINAL_NO_FILL',broker_order_id='order-a',filled_quantity=0,terminal=1").run();
+  db.prepare("UPDATE capital_reservation_v1 SET state='UNKNOWN',created_at=?").run(now+1);
+  let reads=0;
+  const provider={getLiveConnectionStatus:()=>({isConnected:true,userId:'account-a'}),getBrokerAuthEpoch:()=>1,
+   getBrokerCapitalReleaseReview:async()=>{reads++;throw Error('unexpected native read');}};
+  const result=await reviewOwnerCapital(db,{userId:'owner-a',sessionVersion:0},provider,'intent-a',()=>now);
+  assert.equal(result.status,'DENIED');assert.equal(reads,0);assert.equal(result.capitalReleaseAuthorized,false);
+ }finally{if(previous===undefined)delete process.env.BROKER_PREPARATION_OWNER_MAP;else process.env.BROKER_PREPARATION_OWNER_MAP=previous;db.close();}
 });
