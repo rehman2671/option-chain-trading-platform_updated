@@ -8,18 +8,25 @@ import { calculateEuropeanOptionGreeks, calculateAmericanOptionGreeks } from '..
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, ReferenceLine, CartesianGrid } from 'recharts';
 import { Plus, Trash2, Zap, ShieldCheck, AlertCircle, ArrowUpRight, ArrowDownRight, RefreshCw, Clock, PlayCircle } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
+import {loadPendingPaperAdmission,storePendingPaperAdmission,clearPendingPaperAdmission,parseHistoricalPaperReceipt} from '../lib/paperAdmissionRecovery.js';
 import { getLotSize, getStepSize } from '../shared/marketConfig.js';
 
 interface StrategyBuilderProps {
   snapshot: OptionChainSnapshot | null;
+  ownerId?: string;
   selectedLegs: StrategyLeg[];
   onUpdateLegs: (legs: StrategyLeg[]) => void;
   userAvailableMargin: number;
   onBasketExecuted?: (basket: BasketOrderRecord) => void;
 }
 
-export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
+export const StrategyBuilder: React.FC<StrategyBuilderProps> = props => props.snapshot
+  ? <StrategyBuilderContent key={props.ownerId||'anonymous'} {...props} snapshot={props.snapshot}/>
+  : <div className="p-8 text-center text-slate-400 font-mono">Loading option snapshot...</div>;
+
+const StrategyBuilderContent:React.FC<StrategyBuilderProps & {snapshot:OptionChainSnapshot}> = ({
   snapshot,
+  ownerId,
   selectedLegs,
   onUpdateLegs,
   userAvailableMargin,
@@ -30,10 +37,6 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
   const [isCheckingMargin, setIsCheckingMargin] = useState(false);
   const [isExecutingBasket, setIsExecutingBasket] = useState(false);
   const [executionLog, setExecutionLog] = useState<BasketOrderRecord | null>(null);
-
-  if (!snapshot) {
-    return <div className="p-8 text-center text-slate-400 font-mono">Loading option snapshot...</div>;
-  }
 
   const spot = snapshot.spotPrice;
   const lotSize = getLotSize(snapshot.symbol as any);
@@ -168,16 +171,49 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
 
   const [isExecutingPaper, setIsExecutingPaper] = useState(false);
   const paperInFlight=useRef(false);
+  const [pendingKey,setPendingKey]=useState<string|null>(()=>{
+    if(!ownerId)return null;
+    try{return loadPendingPaperAdmission(sessionStorage,ownerId)?.key??null;}
+    catch{return 'STORAGE_UNAVAILABLE';}
+  });
   const [paperFeedback, setPaperFeedback] = useState<{ type: 'success' | 'error'; message: string; groupId?: string } | null>(null);
-
+  const clearPending=(key:string)=>{
+    if(!ownerId)throw Error('Owner required');
+    clearPendingPaperAdmission(sessionStorage,ownerId,key);
+    setPendingKey(null);
+  };
+  const checkReceipt=async()=>{
+    if(!ownerId||!pendingKey||pendingKey==='STORAGE_UNAVAILABLE'||paperInFlight.current)return;
+    paperInFlight.current=true;setIsExecutingPaper(true);
+    try{
+      const res=await apiFetch('/api/paper-trading/admissions/'+encodeURIComponent(pendingKey),{method:'GET',cache:'no-store'});
+      if(res.status===404){setPaperFeedback({type:'error',message:'No historical receipt found yet. This does not prove the original request failed. Review the portfolio before clearing the pending key.'});return;}
+      if(!res.ok)throw Error('Receipt unavailable');
+      const receipt=parseHistoricalPaperReceipt((await res.json()).receipt,pendingKey);
+      if(!receipt)throw Error('Receipt unconfirmed');
+      clearPending(pendingKey);
+      setPaperFeedback({type:'success',message:'Historical admission confirmed. Review the current portfolio; this is not evidence of an open position.',groupId:receipt.strategyGroupId});
+    }catch{setPaperFeedback({type:'error',message:'Receipt recovery unavailable. Pending submission remains blocked.'});}
+    finally{paperInFlight.current=false;setIsExecutingPaper(false);}
+  };
+  const acknowledgeUncertain=()=>{
+    if(!pendingKey||paperInFlight.current||pendingKey==='STORAGE_UNAVAILABLE')return;
+    if(!window.confirm('Only clear after reviewing your paper portfolio and receipt. A missing receipt is not proof of rejection. A new submission may create another position. Clear pending key?'))return;
+    try{clearPending(pendingKey);setPaperFeedback({type:'error',message:'Pending key manually cleared. Previous admission outcome was not certified.'});}
+    catch{setPaperFeedback({type:'error',message:'Pending key could not be cleared. New submission remains blocked.'});}
+  };
   const handleExecutePaperStrategy = async () => {
-    if(selectedLegs.length===0||!snapshot||paperInFlight.current)return;
+    if(!ownerId||selectedLegs.length===0||!snapshot||paperInFlight.current||pendingKey)return;
     paperInFlight.current=true;
     setIsExecutingPaper(true);setPaperFeedback(null);
     let key:string|undefined;
+    let sent=false;
     try{
       key=globalThis.crypto.randomUUID();
+      storePendingPaperAdmission(sessionStorage,ownerId,key);
+      setPendingKey(key);
       const strategyName=selectedLegs.length===1?`Single ${selectedLegs[0].type}`:`Multi-Leg Strategy (${selectedLegs.length} legs)`;
+      sent=true;
       const res=await apiFetch('/api/paper-trading/start',{
         method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},
         body:JSON.stringify({symbol:snapshot.symbol,strategyName,legs:selectedLegs.map(leg=>({
@@ -186,17 +222,20 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
         }))})
       });
       const data=await res.json();
-      if(!res.ok||!data.success){
-        setPaperFeedback({type:'error',message:res.status>=500?`Outcome uncertain. Refresh portfolio; do not resubmit blindly. Receipt key: ${key}`:(data.error||'Paper admission rejected')});
+      if(!res.ok||data.success!==true){
+        // Do not assume rejection even after a proxy/client error.
+        setPaperFeedback({type:'error',message:`Admission not confirmed. Check historical receipt before any new submission. Receipt: ${key}`});
       }else{
-        const receipt=data.receipt;
-        if(receipt?.requestKey!==key||receipt.status!=='HISTORICAL_PAPER_ADMISSION'||receipt.strategyGroupId!==data.strategyGroupId)
-          throw Error('Admission receipt unconfirmed');
-        setPaperFeedback({type:'success',message:data.replayed?'Historical admission confirmed; refresh current portfolio.':`Paper strategy accepted (${receipt.positionIds.length} legs). Receipt: ${key}`,groupId:data.strategyGroupId});
+        if(typeof data.strategyGroupId!=='string')throw Error('Admission group unconfirmed');
+        const receipt=parseHistoricalPaperReceipt(data.receipt,key,data.strategyGroupId);
+        if(!receipt)throw Error('Admission receipt unconfirmed');
+        clearPending(key);
+        setPaperFeedback({type:'success',message:data.replayed?'Historical admission confirmed; refresh current portfolio.':`Paper strategy accepted (${receipt.positionIds.length} legs). Receipt: ${key}`,groupId:receipt.strategyGroupId});
         onUpdateLegs([]);
       }
     }catch{
-      setPaperFeedback({type:'error',message:key?`Outcome uncertain. Refresh portfolio; do not resubmit blindly. Receipt key: ${key}`:'Could not create admission request key; no request sent.'});
+      if(!sent){try{setPendingKey(loadPendingPaperAdmission(sessionStorage,ownerId)?.key??null);}catch{setPendingKey('STORAGE_UNAVAILABLE');}}
+      setPaperFeedback({type:'error',message:sent?`Outcome uncertain. Check historical receipt. Receipt: ${key}`:'Could not safely persist a new receipt key; no request sent.'});
     }finally{paperInFlight.current=false;setIsExecutingPaper(false);}
   };
 
@@ -512,6 +551,13 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
               <div className="text-slate-500 italic">Select legs to calculate SPAN & Basket margins.</div>
             )}
 
+            {pendingKey&&<div className="border border-amber-600/50 rounded-xl p-3 space-y-2 text-xs text-amber-300">
+              <p>{pendingKey==='STORAGE_UNAVAILABLE'?'Receipt storage unavailable. New paper submissions are blocked.':'Unresolved paper admission. Check the current portfolio and historical receipt before another submission.'}</p>
+              {pendingKey!=='STORAGE_UNAVAILABLE'&&<><p className="break-all font-mono">{pendingKey}</p><div className="flex flex-wrap gap-2">
+                <button type="button" disabled={isExecutingPaper} onClick={()=>void checkReceipt()} className="border rounded px-3 py-1">Check historical receipt</button>
+                <button type="button" disabled={isExecutingPaper} onClick={acknowledgeUncertain} className="border rounded px-3 py-1">Clear after manual review</button>
+              </div></>}
+            </div>}
             {paperFeedback && (
               <div className={`p-3 rounded-xl border text-xs font-semibold flex items-center justify-between ${
                 paperFeedback.type === 'success' 
@@ -544,7 +590,7 @@ export const StrategyBuilder: React.FC<StrategyBuilderProps> = ({
               <div className="flex items-center space-x-3">
                 <button
                   onClick={handleExecutePaperStrategy}
-                  disabled={selectedLegs.length === 0 || isExecutingPaper}
+                  disabled={!ownerId || !!pendingKey || selectedLegs.length === 0 || isExecutingPaper}
                   className="bg-cyan-600 hover:bg-cyan-500 text-white font-extrabold px-4 py-2 rounded-xl shadow-lg disabled:opacity-40 disabled:cursor-not-allowed flex items-center space-x-2 transition"
                 >
                   {isExecutingPaper ? (
