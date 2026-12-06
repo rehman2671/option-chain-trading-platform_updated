@@ -73,3 +73,17 @@ export function inspectNativeReceiptRecovery(db:Database.Database,account:string
   return out('REVIEW_REQUIRED');
  })();}catch{return out('UNKNOWN');}
 }
+
+/** Compare-only snapshot for non-dispatch recovery. Missing legacy rows and
+ * stable corrupt evidence remain reviewable, never certified. Schema/read
+ * failure, mixed owner or excessive cardinality fails closed. */
+export function fingerprintRecoveryCandidateEvidence(db:Database.Database,account:string,owner:string):string|null{
+ if(!id(account)||!id(owner)||owner==='GLOBAL')return null;
+ try{return db.transaction(()=>{
+  const read=(table:'candidate_preparation_v1'|'native_candidate_evidence_v1')=>
+   db.prepare('SELECT * FROM '+table+' WHERE account_scope=? ORDER BY intent_id LIMIT 501').all(account) as Record<string,unknown>[];
+  const candidates=read('candidate_preparation_v1'),receipts=read('native_candidate_evidence_v1');
+  if(candidates.length>500||receipts.length>1||[...candidates,...receipts].some(r=>r.account_scope!==account||r.owner_id!==owner||!id(r.intent_id)))return null;
+  return hash(['recovery-candidate-snapshot-v1',account,owner,candidates,receipts]);
+ })();}catch{return null;}
+}
