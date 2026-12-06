@@ -192,3 +192,49 @@ test('recovery clock cannot move backwards between discovery and detail reads',(
  assert.equal(r.reason,'RECOVERY_EVIDENCE_STALE');assert.equal(r.status,'UNKNOWN');
  assert.equal(db.prepare('SELECT broker_order_id FROM execution_intent_v1').pluck().get(),null);
 }));
+
+test('terminal recovery rejects changed trade identity or price even with identical filled quantity',()=>withDb(async db=>{
+ const p=fixture();p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0});
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'RECORDED');
+ const original=db.prepare('SELECT * FROM execution_terminal_evidence_v1').get();
+ assert.ok(original);
+ p.getOrderTrades=async()=>[{...trade,trade_id:'trade-b'}];
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+2)).status,'UNKNOWN');
+ p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0,average_price:51});
+ p.getOrderTrades=async()=>[{...trade,average_price:51}];
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+3)).status,'UNKNOWN');
+ assert.deepEqual(db.prepare('SELECT * FROM execution_terminal_evidence_v1').get(),original);
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+}));
+test('terminal fingerprint is invariant to trade row ordering and equivalent numeric representation',()=>withDb(async db=>{
+ const p=fixture();p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0});
+ const rows=[{...trade,quantity:10},{...trade,trade_id:'trade-b',quantity:15}];
+ p.getOrderTrades=async()=>rows;
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'RECORDED');
+ p.getOrderTrades=async()=>rows.slice().reverse().map(t=>({...t,average_price:'50.00'}));
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+2)).status,'REPLAY');
+}));
+test('legacy terminal state cannot manufacture an original fingerprint on replay',()=>withDb(async db=>{
+ const p=fixture();p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0});
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'RECORDED');
+ db.exec('DELETE FROM execution_terminal_evidence_v1');
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+2)).status,'UNKNOWN');
+ assert.equal(db.prepare('SELECT COUNT(*) FROM execution_terminal_evidence_v1').pluck().get(),0);
+ assert.equal(db.prepare('SELECT state FROM capital_reservation_v1').pluck().get(),'UNKNOWN');
+}));
+test('terminal receipt insert failure rolls back terminal transition',()=>withDb(async db=>{
+ const p=fixture();p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0});
+ db.exec("CREATE TRIGGER reject_terminal BEFORE INSERT ON execution_terminal_evidence_v1 BEGIN SELECT RAISE(ABORT,'fault'); END");
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'UNKNOWN');
+ assert.equal(db.prepare('SELECT state FROM execution_intent_v1').pluck().get(),'CLAIMED_UNRESOLVED');
+ assert.equal(db.prepare('SELECT COUNT(*) FROM execution_terminal_evidence_v1').pluck().get(),0);
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+}));
+test('terminal receipt trigger cannot rewrite selected intent or silently authorize release',()=>withDb(async db=>{
+ const p=fixture();p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0});
+ db.exec("CREATE TRIGGER terminal_side_effect AFTER INSERT ON execution_terminal_evidence_v1 BEGIN UPDATE execution_intent_v1 SET filled_quantity=1; END");
+ const result=await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1);
+ assert.equal(result.status,'UNKNOWN');assert.equal(result.capitalReleaseAuthorized,false);
+ assert.equal(db.prepare('SELECT filled_quantity FROM execution_intent_v1').pluck().get(),null);
+ assert.equal(db.prepare('SELECT COUNT(*) FROM execution_terminal_evidence_v1').pluck().get(),0);
+}));

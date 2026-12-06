@@ -149,7 +149,14 @@ export function recordPreparedEntryEvidence(db:Database.Database,i:DurableIntent
       {owner_id:string;instrument_key:string;product:string;side:string;quantity:number;tag:string}|undefined;
     if(!persisted||persisted.owner_id!==i.ownerId||persisted.instrument_key!==i.instrumentKey||persisted.product!==i.product||
        persisted.side!==i.side||persisted.quantity!==i.quantity||persisted.tag!==i.tag)throw Error('INTENT_IDENTITY_UNCONFIRMED');
+    const terminalRows=()=>db.prepare('SELECT * FROM execution_terminal_evidence_v1 WHERE account_scope=? ORDER BY intent_id LIMIT 501').all(i.accountScope) as {intent_id:string;owner_id:string}[];
+    const terminalBefore=terminalRows();
+    if(terminalBefore.length>500||terminalBefore.some(r=>r.owner_id!==i.ownerId))throw Error('TERMINAL_RECEIPT_SCOPE_INVALID');
     const recorded=recordIntentEvidence(db,i,orderId,detail,trades,now);
+    const terminalAfter=terminalRows();
+    if(terminalAfter.length>500||terminalAfter.some(r=>r.owner_id!==i.ownerId)||
+      JSON.stringify(terminalBefore.filter(r=>r.intent_id!==i.intentId))!==JSON.stringify(terminalAfter.filter(r=>r.intent_id!==i.intentId))||
+      (recorded.status!=='RECORDED'&&JSON.stringify(terminalBefore)!==JSON.stringify(terminalAfter)))throw Error('TERMINAL_RECEIPT_SCOPE_CHANGED');
     const intermediate=readAccountSnapshot(db,i.accountScope,now);
     const observed=intermediate?.intents.find(r=>r.intent_id===i.intentId);
     if(!intermediate||!observed||!sameSnapshot(withoutIntent(original,i.intentId),withoutIntent(intermediate,i.intentId))||
@@ -161,7 +168,7 @@ export function recordPreparedEntryEvidence(db:Database.Database,i:DurableIntent
     if(!markReservationUnknown(db,i.accountScope,i.ownerId,i.intentId))throw Error('RESERVATION_RETENTION_UNCONFIRMED');
     const final=readAccountSnapshot(db,i.accountScope,now);
     const expected:AccountSnapshot={intents:intermediate.intents,reservations:original.reservations.map(r=>r.intent_id===i.intentId?{...r,state:'UNKNOWN'}:r)};
-    if(!final||!sameSnapshot(final,expected))throw Error('EVIDENCE_RETENTION_READBACK_UNCONFIRMED');
+    if(!final||!sameSnapshot(final,expected)||JSON.stringify(terminalRows())!==JSON.stringify(terminalAfter))throw Error('EVIDENCE_RETENTION_READBACK_UNCONFIRMED');
     if(recorded.status==='DENIED')return result('DENIED','UNRESOLVED_EVIDENCE_CAPITAL_RETAINED');
     if(recorded.status==='REPLAY')return result('REPLAY','Previously recorded evidence; capital retained');
     return result('RECORDED','Local broker evidence recorded; capital retained pending independent reconciliation');

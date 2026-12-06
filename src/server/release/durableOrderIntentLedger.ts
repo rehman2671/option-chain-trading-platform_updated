@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import {createHash} from 'node:crypto';
 import {reconcileOrderEvidence,type OrderIntentEvidence,type OrderEvidence} from './brokerOrderReconciliationEvidence.js';
 
 /** Isolated persistence primitive: no broker dispatch, retry, capital release or account-flat authority.
@@ -32,6 +33,17 @@ export function validStoredIntentState(r:{state:string;broker_order_id:string|nu
 }
 const same=(r:Row,i:DurableIntent)=>r.owner_id===i.ownerId&&r.instrument_key===i.instrumentKey&&r.product===i.product&&r.side===i.side&&r.quantity===i.quantity&&r.tag===i.tag;
 const read=(db:Database.Database,i:DurableIntent)=>db.prepare('SELECT * FROM execution_intent_v1 WHERE account_scope=? AND intent_id=?').get(i.accountScope,i.intentId) as Row|undefined;
+/** Canonical local fingerprint of already validated terminal evidence.
+ * Not a signed broker archive; do not infer source completeness or release. */
+function terminalFingerprint(i:OrderIntentEvidence,e:OrderEvidence,detail:unknown,trades:unknown):string{
+ const d=detail as Record<string,unknown>;
+ const rows=(trades as Record<string,unknown>[]).map(t=>[t.trade_id,t.exchange_order_id,t.quantity,Number(t.average_price)])
+  .sort((a,b)=>String(a[0])<String(b[0])?-1:String(a[0])>String(b[0])?1:0);
+ return createHash('sha256').update(JSON.stringify(['terminal-order-evidence-v1',i.orderId,i.instrumentKey,i.product,i.side,i.quantity,i.tag,
+  e.status,e.filledQuantity,e.pendingQuantity,d.exchange_order_id||null,rows])).digest('hex');
+}
+type TerminalReceipt={owner_id:string;order_id:string;evidence_hash:string;recorded_at:number};
+const terminalReceipt=(db:Database.Database,i:DurableIntent)=>db.prepare('SELECT owner_id,order_id,evidence_hash,recorded_at FROM execution_terminal_evidence_v1 WHERE account_scope=? AND intent_id=?').get(i.accountScope,i.intentId) as TerminalReceipt|undefined;
 export function initDurableOrderIntentLedger(db:Database.Database):void{
   db.exec(`CREATE TABLE IF NOT EXISTS execution_intent_v1(
     account_scope TEXT NOT NULL,owner_id TEXT NOT NULL,intent_id TEXT NOT NULL,instrument_key TEXT NOT NULL,
@@ -39,11 +51,13 @@ export function initDurableOrderIntentLedger(db:Database.Database):void{
     broker_order_id TEXT,state TEXT NOT NULL,filled_quantity INTEGER,terminal INTEGER NOT NULL DEFAULT 0,
     observed_at INTEGER NOT NULL,PRIMARY KEY(account_scope,intent_id),UNIQUE(account_scope,tag),UNIQUE(account_scope,broker_order_id)
   )`);
+  db.exec(`CREATE TABLE IF NOT EXISTS execution_terminal_evidence_v1(account_scope TEXT NOT NULL,intent_id TEXT NOT NULL,owner_id TEXT NOT NULL,order_id TEXT NOT NULL,evidence_hash TEXT NOT NULL,recorded_at INTEGER NOT NULL,PRIMARY KEY(account_scope,intent_id))`);
 }
 export function claimDurableIntent(db:Database.Database,i:DurableIntent,now:number):Outcome{
   if(!valid(i)||!Number.isSafeInteger(now)||now<=0)return outcome('DENIED','INVALID_INTENT');
   try{return db.transaction(()=>{
     const old=read(db,i);
+    if(!old&&terminalReceipt(db,i))return outcome('DENIED','ORPHAN_TERMINAL_EVIDENCE');
     if(old)return same(old,i)&&validStoredIntentState(old,now)?outcome('REPLAY','Existing durable intent; never resubmit'):outcome('DENIED','INTENT_CONFLICT');
     const w=db.prepare(`INSERT INTO execution_intent_v1(account_scope,owner_id,intent_id,instrument_key,product,side,quantity,tag,state,observed_at)
       VALUES(?,?,?,?,?,?,?,?,'CLAIMED_UNRESOLVED',?)`).run(i.accountScope,i.ownerId,i.intentId,i.instrumentKey,i.product,i.side,i.quantity,i.tag,now);
@@ -63,12 +77,22 @@ export function recordIntentEvidence(db:Database.Database,i:DurableIntent,orderI
     const old=read(db,i);
     if(!old||!same(old,i)||!validStoredIntentState(old,now)||now<old.observed_at||(old.broker_order_id!==null&&old.broker_order_id!==orderId)||
       (old.filled_quantity!==null&&evidence.filledQuantity!<old.filled_quantity))return outcome('DENIED','INTENT_EVIDENCE_CONFLICT');
-    if(old.terminal===1)return old.state===evidence.status&&old.filled_quantity===evidence.filledQuantity?
-      outcome('REPLAY','Terminal evidence already recorded'):outcome('DENIED','TERMINAL_EVIDENCE_CONFLICT');
+    const receipt=terminalReceipt(db,i);
+    const fingerprint=evidence.terminal?terminalFingerprint(expected,evidence,detail,trades):null;
+    if(old.terminal===1)return old.state===evidence.status&&old.filled_quantity===evidence.filledQuantity&&receipt&&
+      receipt.owner_id===i.ownerId&&receipt.order_id===orderId&&receipt.recorded_at===old.observed_at&&receipt.evidence_hash===fingerprint?
+      outcome('REPLAY','Original terminal evidence matches'):outcome('DENIED','TERMINAL_EVIDENCE_CONFLICT');
+    if(receipt)return outcome('DENIED','ORPHAN_TERMINAL_EVIDENCE');
     const w=db.prepare(`UPDATE execution_intent_v1 SET broker_order_id=?,state=?,filled_quantity=?,terminal=?,observed_at=?
       WHERE account_scope=? AND intent_id=? AND owner_id=? AND terminal=0`).run(orderId,evidence.status,evidence.filledQuantity,evidence.terminal?1:0,now,i.accountScope,i.intentId,i.ownerId);
     const saved=read(db,i);
     if(w.changes!==1||!saved||!same(saved,i)||saved.observed_at!==now||!validStoredIntentState(saved,now)||saved.state!==evidence.status||saved.filled_quantity!==evidence.filledQuantity||saved.broker_order_id!==orderId||saved.terminal!==(evidence.terminal?1:0))throw Error('UNCONFIRMED_EVIDENCE');
+    if(fingerprint){
+     const w=db.prepare('INSERT INTO execution_terminal_evidence_v1 VALUES(?,?,?,?,?,?)').run(i.accountScope,i.intentId,i.ownerId,orderId,fingerprint,now);
+     const actual=terminalReceipt(db,i),final=read(db,i);
+     if(w.changes!==1||!actual||actual.owner_id!==i.ownerId||actual.order_id!==orderId||actual.evidence_hash!==fingerprint||
+       actual.recorded_at!==now||JSON.stringify(final)!==JSON.stringify(saved))throw Error('UNCONFIRMED_TERMINAL_RECEIPT');
+    }else if(terminalReceipt(db,i))throw Error('UNEXPECTED_TERMINAL_RECEIPT');
     return outcome('RECORDED','Local order evidence only; no retry or release authority');
   }).immediate();}catch{return outcome('DENIED','EVIDENCE_STORAGE_OR_IDENTITY_CONFLICT');}
 }
