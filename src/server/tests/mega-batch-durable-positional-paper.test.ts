@@ -223,3 +223,41 @@ test('positional batch rolls back earlier valid events if later event revokes se
   assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(12),now)).revision,1);
  }finally{db.close();}
 });
+
+test('closed declared session suppresses current indicative PnL without erasing confirmed paper trail or closing position',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const lateNow=Date.parse(at(361));
+  for(const [eventId,event] of [['high1',quote(358,160)],['high2',quote(359,160)]] as const){
+   r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId,event},lateNow));
+  }
+  const reviewPolicy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,
+   minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+  const during=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(359),policy:reviewPolicy},lateNow);
+  assert.equal(during.status,'OK');if(during.status!=='OK')throw Error('review unavailable');
+  assert.equal(during.markInDeclaredSession,true);assert.equal(during.review.latestIndicativeBidMarkINR,20800);
+  const after=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(361),policy:reviewPolicy},lateNow);
+  assert.equal(after.status,'OK');if(after.status!=='OK')throw Error('review unavailable');
+  assert.equal(after.markInDeclaredSession,false);assert.equal(after.review.latestIndicativeBidMarkINR,null);
+  assert.equal(after.review.latestIndicativePnLAfterFeesINR,null);assert.equal(after.review.hypotheticalTrailAlertPremiumPoints,140);
+  assert.ok(after.review.alerts.includes('STALE_OR_MISSING_QUOTE_REVIEW'));
+  assert.equal(after.review.forced1515NrmlExit,false);assert.equal(after.review.liveExecutionAuthorized,false);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(361),lateNow)).report.paperRemainingQuantity,130);
+ }finally{db.close();}
+});
+test('next session does not inherit yesterday bid as a current mark even under 24-hour freshness policy',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const next='2026-11-26T09:16:00+05:30',later=Date.parse(next);
+  r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId:'previous',event:quote(359,160)},later));
+  const reviewPolicy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,
+   minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:86400,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+  const before=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:next,policy:reviewPolicy},later);
+  assert.equal(before.status,'OK');if(before.status!=='OK')throw Error('review unavailable');
+  assert.equal(before.markInDeclaredSession,false);assert.equal(before.review.latestIndicativeBidMarkINR,null);
+  r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId:'fresh',event:{...quote(0,110),at:next,quote:{...quote(0,110).quote,observedAt:next}}},later));
+  const after=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:next,policy:reviewPolicy},later);
+  assert.equal(after.status,'OK');if(after.status!=='OK')throw Error('review unavailable');
+  assert.equal(after.markInDeclaredSession,true);assert.equal(after.review.latestIndicativeBidMarkINR,14300);
+ }finally{db.close();}
+});
