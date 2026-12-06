@@ -244,6 +244,7 @@ export function replayAdaptivePositionalPaperJournal(
   let priorTime=-Infinity;
   let previousHash='GENESIS';
   let filledQuoteTime=-Infinity;
+  let lastFillAt=-Infinity;
   let firstUnconsumedPostRequestQuoteTime:number|null=null;
   let exitFillCount=0;
   const usedRequestIds=new Set<string>();
@@ -374,9 +375,26 @@ export function replayAdaptivePositionalPaperJournal(
            event.quantity>quote.bidQty){
           errors.push('SIMULATED_FILL_LACKS_POST_REQUEST_L1_OR_DEPTH');break;
         }
+        // Validate the causal pre-fill snapshot, not just the final report.
+        // Replaying a persisted chain must enforce the same safeguards as
+        // the durable append adapter; later snapshots cannot repair an
+        // unsupported historical fill.
+        const calendar=sessionAudit(declaredSessions,t,position.expiry);
+        const snapshotAt=ts(snapshot?.checkedAt);
+        if(!calendar.valid||!snapshot||!Number.isFinite(snapshotAt)||
+           snapshotAt<=lastRestart||t-snapshotAt>policy.maxSnapshotAgeMinutes*MS_MIN||
+           snapshotAt<=lastFillAt||
+           snapshot.netLongQuantity!==position.remaining||snapshot.netShortQuantity!==0||
+           snapshot.protectionStatus!=='ACTIVE_NATIVE_SELL'||
+           snapshot.protectedQuantity!==position.remaining||!snapshot.protectionOrderId||!snapshot.stopTrigger||
+           snapshot.unresolvedOtherSellOrders!==0||
+           quote.bidQty<position.remaining||t-ts(quote.observedAt)>policy.maxQuoteAgeMinutes*MS_MIN){
+          errors.push('SIMULATED_FILL_REQUIRES_CAUSAL_RECONCILIATION');break;
+        }
         position.remaining-=event.quantity;
         request.remaining-=event.quantity;
         filledQuoteTime=ts(quote.observedAt);
+        lastFillAt=t;
         firstUnconsumedPostRequestQuoteTime=null;
         exitFillCount++;
         if(request.remaining===0)request=null;
@@ -395,7 +413,7 @@ export function replayAdaptivePositionalPaperJournal(
   const reasons:string[]=[];
   const calendar=sessionAudit(declaredSessions,evalAt,p.expiry);
   if(!calendar.valid)reasons.push(calendar.reason!);
-  const brokerFresh=!!s&&evalAt-ts(s.checkedAt)<=
+  const brokerFresh=!!s&&ts(s.checkedAt)>lastFillAt&&evalAt-ts(s.checkedAt)<=
     policy.maxSnapshotAgeMinutes*MS_MIN;
   const currentWindow=calendar.valid?activeDeclaredWindow(declaredSessions,evalAt,p.expiry):null;
   const expiryWindow=calendar.valid?declaredSessions.find(x=>x.sessionDate===p.expiry):undefined;
