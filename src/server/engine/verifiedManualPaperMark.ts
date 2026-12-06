@@ -95,6 +95,11 @@ export function applyVerifiedManualPaperGroup(db:Database.Database,owner:string,
   // Incomplete group evidence cannot cause a partial close or advance
   // watermarks that would prevent a later complete settlement.
   if(candidates.some(c=>!c.mark||!c.snapshot))return groupResult('SKIPPED');
+  if(before.length===1){
+   const c=candidates[0];
+   const result=applyVerifiedManualPaperMarkInternal(db,c.p,c.snapshot,now);
+   return groupResult(result.status,result.status==='CLOSED'?1:0);
+  }
   const stop=candidates.some(c=>c.mark?.autoCloseReason==='Stop Loss Hit');
   const target=candidates.some(c=>c.mark?.autoCloseReason==='Target Hit');
   const reason=stop?'Group Stop Loss Hit':target?'Group Target Hit':undefined;

@@ -172,7 +172,7 @@ function updatePaperPositionsMTM(targetUserId?: string | null) {
   const processedGroups=new Set<string>();
   for(const pos of openPositions){
     try{
-      if(pos.strategyGroupId&&pos.strategyGroupId!==pos.id&&pos.userId){
+      if(pos.strategyGroupId&&pos.userId){
         const key=JSON.stringify([pos.userId,pos.strategyGroupId]);
         if(processedGroups.has(key))continue;
         processedGroups.add(key);

@@ -141,3 +141,11 @@ test('group settlement preserves prior manual closed member and isolates owner',
   assert.equal(db.prepare("SELECT pnl FROM paper_positions WHERE id='leg-b'").pluck().get(),7);
  }finally{db.close();}
 });
+
+test('singleton group retains existing per-leg automatic reason and group id equal to leg id is supported',()=>{
+ const db=groupFixture();try{
+  db.exec("DELETE FROM paper_positions WHERE id='leg-b'; UPDATE paper_positions SET strategy_group_id='leg'");
+  assert.equal(applyVerifiedManualPaperGroup(db,'owner-a','leg',()=>chain(75),now).closedCount,1);
+  assert.equal(db.prepare('SELECT close_reason FROM paper_positions').pluck().get(),'Stop Loss Hit');
+ }finally{db.close();}
+});
