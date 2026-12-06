@@ -948,8 +948,10 @@ async function startServer() {
        !Number.isSafeInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0||offset>1000)
       return res.status(400).json({error:'Invalid paper review ledger pagination'});
     try{
-      const ledger=readOwnerPaperReviewLedger(dbEngine.getRawDatabase(),owner,limit,offset);
-      return res.status(ledger.status==='UNAVAILABLE'?503:200).json(ledger);
+      const snapshot=req.query.snapshot;
+      if(snapshot!==undefined&&(typeof snapshot!=='string'||!/^[a-f0-9]{64}$/.test(snapshot)))return res.status(400).json({error:'Invalid review ledger snapshot'});
+      const ledger=readOwnerPaperReviewLedger(dbEngine.getRawDatabase(),owner,limit,offset,typeof snapshot==='string'?snapshot:undefined);
+      return res.status(ledger.status==='UNAVAILABLE'?503:ledger.status==='SNAPSHOT_CHANGED'?409:200).json(ledger);
     }catch{return res.status(503).json({error:'Paper review ledger unavailable'});}
   });
 
