@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
 import {validOrderIntent,reconcileOrderEvidence,type OrderIntentEvidence} from './brokerOrderReconciliationEvidence.js';
 import {guardFullBrokerOrderBook} from '../engine/ema15m/adaptiveUpstoxNativeReadCardinalityGuard.js';
-import {recordPreparedEntryEvidence} from './entryPreparationJournal.js';
+import {recordPreparedEntryEvidence,fingerprintOwnerAccountJournal} from './entryPreparationJournal.js';
 import {validStoredIntentState,type DurableIntent} from './durableOrderIntentLedger.js';
 
 type NativeProvider={
@@ -13,7 +13,7 @@ type NativeProvider={
  getOrderTrades:(orderId:string)=>Promise<unknown>;
 };
 export type OwnerRecoveryProvider=NativeProvider;
-type Target={intent:DurableIntent;orderId:string|null;authEpoch:number;state:string;observedAt:number;filledQuantity:number|null;terminal:number;reservedPaise:number;reservationState:string;reservationCreatedAt:number};
+type Target={intent:DurableIntent;orderId:string|null;authEpoch:number;state:string;observedAt:number;filledQuantity:number|null;terminal:number;reservedPaise:number;reservationState:string;reservationCreatedAt:number;accountFingerprint:string};
 type Result={status:'RECORDED'|'REPLAY'|'UNKNOWN'|'DENIED';reason:string;orderAuthorized:false;capitalReleaseAuthorized:false;retryAuthorized:false;accountFlatCertified:false};
 const out=(status:Result['status'],reason:string):Result=>({status,reason,orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false});
 const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9:_-]{1,128}$/.test(v);
@@ -33,8 +33,10 @@ function target(db:Database.Database,principal:VerifiedPrincipal,connection:Nati
  const intent:DurableIntent={accountScope:binding.accountId,ownerId:binding.ownerId,intentId,instrumentKey:r.instrument_key,
   product:r.product,side:r.side,quantity:r.quantity,tag:r.tag};
  if(!validOrderIntent({orderId:r.broker_order_id??'unbound',instrumentKey:intent.instrumentKey,product:intent.product,side:intent.side,quantity:intent.quantity,tag:intent.tag}))return null;
+ const accountFingerprint=fingerprintOwnerAccountJournal(db,binding.accountId,binding.ownerId,now);
+ if(!accountFingerprint)return null;
  return {intent,orderId:r.broker_order_id,authEpoch:binding.authEpoch,state:r.state,observedAt:r.observed_at,
-  filledQuantity:r.filled_quantity,terminal:r.terminal,reservedPaise:r.amount_paise,reservationState:r.reservation_state,reservationCreatedAt:r.reservation_created_at};
+  filledQuantity:r.filled_quantity,terminal:r.terminal,reservedPaise:r.amount_paise,reservationState:r.reservation_state,reservationCreatedAt:r.reservation_created_at,accountFingerprint};
 }
 function connection(p:NativeProvider):NativeConnectionIdentity{
  const s=p.getLiveConnectionStatus();return {isConnected:s.isConnected,userId:s.userId,authEpoch:p.getBrokerAuthEpoch()};
@@ -84,6 +86,11 @@ export async function reconcileOwnerPreparedOrder(db:Database.Database,principal
    if(!current||JSON.stringify(current)!==JSON.stringify(initial))return out('DENIED','RECOVERY_TARGET_OR_SESSION_CHANGED');
    const evidence=reconcileOrderEvidence(expected,detail,trades);
    const saved=recordPreparedEntryEvidence(db,initial.intent,orderId,detail,trades,now);
+   // The evidence write may legitimately advance the selected intent and
+   // reservation state. The inner journal fences sibling rows; recheck the
+   // authenticated session and paired account integrity after the write.
+   const final=target(db,principal,connection(provider),intentId,now);
+   if(!final||final.authEpoch!==initial.authEpoch||final.reservedPaise!==initial.reservedPaise||final.reservationCreatedAt!==initial.reservationCreatedAt||JSON.stringify(final.intent)!==JSON.stringify(initial.intent))throw Error('RECOVERY_ACCOUNT_OR_SESSION_CHANGED');
    if(evidence.status==='UNKNOWN'||saved.status==='DENIED')return out('UNKNOWN','BROKER_EVIDENCE_UNRESOLVED_CAPITAL_RETAINED');
    if(saved.status==='REPLAY')return out('REPLAY','EXISTING_EVIDENCE_CAPITAL_RETAINED');
    if(saved.status!=='RECORDED')return out('UNKNOWN','RECOVERY_WRITE_UNCONFIRMED');

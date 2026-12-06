@@ -79,3 +79,45 @@ test('contradictory trade evidence retains reservation without accepting false e
  const row=inspectPreparedEntries(db,'account-a','owner-a').items[0];
  assert.equal(row.brokerOrderId,null);assert.equal(row.filledQuantity,null);assert.equal(row.reservationState,'UNKNOWN');
 }));
+
+test('owner recovery denies an orphan account reservation before broker reads',()=>withDb(async db=>{
+ const p=fixture();let calls=0;p.getOrderBook=async()=>{calls++;return [base]};
+ db.prepare("INSERT INTO capital_reservation_v1 VALUES('account-a','owner-a','orphan',1,'UNKNOWN',?)").run(now);
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'DENIED');
+ assert.equal(calls,0);
+}));
+test('owner recovery denies cross-owner rows before broker reads',()=>withDb(async db=>{
+ const p=fixture();let calls=0;p.getOrderBook=async()=>{calls++;return [base]};
+ db.prepare("INSERT INTO capital_reservation_v1 VALUES('account-a','owner-b','orphan',1,'UNKNOWN',?)").run(now);
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'DENIED');
+ assert.equal(calls,0);
+}));
+test('owner recovery detects account change during discovery before further native reads',()=>withDb(async db=>{
+ const p=fixture();let details=0;
+ p.getOrderBook=async()=>{db.prepare("INSERT INTO capital_reservation_v1 VALUES('account-a','owner-a','orphan',1,'UNKNOWN',?)").run(now);return [base]};
+ p.getOrderDetails=async()=>{details++;return base};
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'DENIED');
+ assert.equal(details,0);
+ assert.equal(db.prepare("SELECT broker_order_id FROM execution_intent_v1 WHERE intent_id='intent-a'").pluck().get(),null);
+}));
+test('owner recovery rejects account change during order detail or trade reads',()=>withDb(async db=>{
+ const p=fixture();p.getOrderTrades=async()=>{db.prepare("INSERT INTO capital_reservation_v1 VALUES('account-a','owner-a','orphan',1,'UNKNOWN',?)").run(now);return [trade]};
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'DENIED');
+ assert.equal(db.prepare("SELECT state FROM capital_reservation_v1 WHERE intent_id='intent-a'").pluck().get(),'HELD');
+}));
+test('owner recovery rolls back evidence write when a trigger revokes the authenticated session',()=>withDb(async db=>{
+ db.exec("CREATE TRIGGER revoke_recovery AFTER UPDATE ON execution_intent_v1 BEGIN UPDATE users SET session_version=3 WHERE id=NEW.owner_id; END");
+ const x=await reconcileOwnerPreparedOrder(db,principal,fixture(),intent.intentId,()=>now+1);
+ assert.equal(x.status,'UNKNOWN');assert.equal(x.capitalReleaseAuthorized,false);
+ assert.equal(db.prepare("SELECT session_version FROM users WHERE id='owner-a'").pluck().get(),2);
+ assert.equal(db.prepare("SELECT broker_order_id FROM execution_intent_v1 WHERE intent_id='intent-a'").pluck().get(),null);
+ assert.equal(db.prepare("SELECT state FROM capital_reservation_v1 WHERE intent_id='intent-a'").pluck().get(),'HELD');
+}));
+test('owner recovery rolls back contradictory evidence retention when a trigger revokes session',()=>withDb(async db=>{
+ db.exec("CREATE TRIGGER revoke_retention AFTER UPDATE ON capital_reservation_v1 BEGIN UPDATE users SET session_version=3 WHERE id=NEW.owner_id; END");
+ const p=fixture();p.getOrderTrades=async()=>[];
+ const x=await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1);
+ assert.equal(x.status,'UNKNOWN');assert.equal(x.retryAuthorized,false);
+ assert.equal(db.prepare("SELECT session_version FROM users WHERE id='owner-a'").pluck().get(),2);
+ assert.equal(db.prepare("SELECT state FROM capital_reservation_v1 WHERE intent_id='intent-a'").pluck().get(),'HELD');
+}));
