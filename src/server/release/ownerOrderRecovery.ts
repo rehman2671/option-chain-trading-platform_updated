@@ -3,7 +3,7 @@ import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnec
 import {validOrderIntent,reconcileOrderEvidence,type OrderIntentEvidence} from './brokerOrderReconciliationEvidence.js';
 import {guardFullBrokerOrderBook} from '../engine/ema15m/adaptiveUpstoxNativeReadCardinalityGuard.js';
 import {recordPreparedEntryEvidence} from './entryPreparationJournal.js';
-import type {DurableIntent} from './durableOrderIntentLedger.js';
+import {validStoredIntentState,type DurableIntent} from './durableOrderIntentLedger.js';
 
 type NativeProvider={
  getLiveConnectionStatus:()=>{isConnected:boolean;userId?:string};
@@ -13,7 +13,7 @@ type NativeProvider={
  getOrderTrades:(orderId:string)=>Promise<unknown>;
 };
 export type OwnerRecoveryProvider=NativeProvider;
-type Target={intent:DurableIntent;orderId:string|null;authEpoch:number;state:string;observedAt:number;reservedPaise:number;reservationState:string};
+type Target={intent:DurableIntent;orderId:string|null;authEpoch:number;state:string;observedAt:number;filledQuantity:number|null;terminal:number;reservedPaise:number;reservationState:string;reservationCreatedAt:number};
 type Result={status:'RECORDED'|'REPLAY'|'UNKNOWN'|'DENIED';reason:string;orderAuthorized:false;capitalReleaseAuthorized:false;retryAuthorized:false;accountFlatCertified:false};
 const out=(status:Result['status'],reason:string):Result=>({status,reason,orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false});
 const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9:_-]{1,128}$/.test(v);
@@ -23,18 +23,18 @@ function target(db:Database.Database,principal:VerifiedPrincipal,connection:Nati
  const active=db.prepare('SELECT session_version FROM users WHERE id=? AND is_active=1').get(principal.userId) as {session_version:number}|undefined;
  const binding=resolveServerBrokerOwnerBinding(principal,active?.session_version??null,connection,process.env.BROKER_PREPARATION_OWNER_MAP,now);
  if(!binding)return null;
- const r=db.prepare(`SELECT i.*,r.amount_paise,r.state AS reservation_state FROM execution_intent_v1 i
+ const r=db.prepare(`SELECT i.*,r.amount_paise,r.state AS reservation_state,r.created_at AS reservation_created_at FROM execution_intent_v1 i
   JOIN capital_reservation_v1 r ON i.account_scope=r.account_scope AND i.intent_id=r.intent_id AND i.owner_id=r.owner_id
   WHERE i.account_scope=? AND i.owner_id=? AND i.intent_id=?`).get(binding.accountId,binding.ownerId,intentId) as
-  {instrument_key:string;product:'I'|'D';side:'BUY'|'SELL';quantity:number;tag:string;broker_order_id:string|null;state:string;observed_at:number;amount_paise:number;reservation_state:string}|undefined;
- if(!r||!Number.isSafeInteger(r.amount_paise)||r.amount_paise<=0||!['HELD','UNKNOWN'].includes(r.reservation_state)||
+  {instrument_key:string;product:'I'|'D';side:'BUY'|'SELL';quantity:number;tag:string;broker_order_id:string|null;state:string;observed_at:number;filled_quantity:number|null;terminal:number;amount_paise:number;reservation_state:string;reservation_created_at:number}|undefined;
+ if(!r||!validStoredIntentState(r,now)||!Number.isSafeInteger(r.reservation_created_at)||r.reservation_created_at<=0||r.reservation_created_at>r.observed_at||!Number.isSafeInteger(r.amount_paise)||r.amount_paise<=0||!['HELD','UNKNOWN'].includes(r.reservation_state)||
   !Number.isSafeInteger(r.observed_at)||r.observed_at<=0||r.observed_at>now||
   (r.broker_order_id!==null&&!orderIdValid(r.broker_order_id)))return null;
  const intent:DurableIntent={accountScope:binding.accountId,ownerId:binding.ownerId,intentId,instrumentKey:r.instrument_key,
   product:r.product,side:r.side,quantity:r.quantity,tag:r.tag};
  if(!validOrderIntent({orderId:r.broker_order_id??'unbound',instrumentKey:intent.instrumentKey,product:intent.product,side:intent.side,quantity:intent.quantity,tag:intent.tag}))return null;
  return {intent,orderId:r.broker_order_id,authEpoch:binding.authEpoch,state:r.state,observedAt:r.observed_at,
-  reservedPaise:r.amount_paise,reservationState:r.reservation_state};
+  filledQuantity:r.filled_quantity,terminal:r.terminal,reservedPaise:r.amount_paise,reservationState:r.reservation_state,reservationCreatedAt:r.reservation_created_at};
 }
 function connection(p:NativeProvider):NativeConnectionIdentity{
  const s=p.getLiveConnectionStatus();return {isConnected:s.isConnected,userId:s.userId,authEpoch:p.getBrokerAuthEpoch()};
@@ -60,6 +60,7 @@ export async function reconcileOwnerPreparedOrder(db:Database.Database,principal
  if(!principal||!id(principal.userId)||!id(intentId)||!provider)return out('DENIED','INVALID_RECOVERY_REQUEST');
  try{
   const start=clock();
+  if(!Number.isSafeInteger(start)||start<=0)return out('UNKNOWN','RECOVERY_CLOCK_INVALID');
   const initial=db.transaction(()=>target(db,principal,connection(provider),intentId,start))();
   if(!initial)return out('DENIED','RECOVERY_TARGET_UNAVAILABLE');
   let orderId=initial.orderId;

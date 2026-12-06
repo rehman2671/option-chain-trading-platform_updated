@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import {createPositionalPaperScenario,initDurablePositionalPaperScenario,listPositionalPaperScenarios} from '../engine/ema15m/durablePositionalPaperScenario.js';
-import {parsePositionalExposure} from '../../components/PositionalPaperScenarioPanel.js';
+import {parsePositionalExposure,parsePositionalReviewQueue} from '../../components/PositionalPaperScenarioPanel.js';
 const now=Date.parse('2026-11-02T10:00:00+05:30');
 const principal={userId:'owner-a',sessionVersion:1};
 const other={userId:'owner-b',sessionVersion:1};
@@ -69,5 +69,47 @@ test('empty owner exposure is explicit zero and browser rejects inconsistent or 
   assert.ok(parsePositionalExposure(result));
   assert.equal(parsePositionalExposure({...result,exposure:{...result.exposure,capitalReleaseAuthorized:true}}),null);
   assert.equal(parsePositionalExposure({...result,exposure:{...result.exposure,totals:{...result.exposure.totals,remainingPremiumCostPaise:1}}}),null);
+ }finally{db.close();}
+});
+
+test('positional review queue prioritizes expired residual and near expiry without simulated close or release',()=>{
+ const db=fixture();
+ try{
+  create(db,principal,'week','1W','2026-11-06');
+  create(db,principal,'two','2W','2026-11-13',100);
+  create(db,principal,'four','4W','2026-11-27');
+  create(db,principal,'eight','8W','2026-12-18');
+  create(db,other,'other','1W','2026-11-06',200);
+  const asOf=Date.parse('2026-11-06T15:30:00+05:30');
+  const result=listPositionalPaperScenarios(db,principal,asOf);
+  if(result.status!=='OK')throw Error('list rejected');
+  const queue=parsePositionalReviewQueue(result);
+  assert.ok(queue);assert.equal(queue.items.length,4);
+  assert.equal(queue.items[0].scenarioId,'week');
+  assert.equal(queue.items[0].priority,'EXPIRED_RESIDUAL');
+  assert.equal(queue.items[0].remainingQuantity,50);
+  assert.equal(queue.items[1].scenarioId,'two');
+  assert.equal(queue.items[1].priority,'EXPIRY_NEAR');
+  assert.equal(result.reviewQueue.automaticSquareOff,false);
+  assert.equal(result.reviewQueue.capitalReleaseAuthorized,false);
+  assert.equal(result.exposure.totals?.remainingPremiumCostPaise,2500000);
+  assert.equal(db.prepare('SELECT SUM(revision) FROM positional_paper_scenario_v1 WHERE owner_id=?').pluck().get(principal.userId),4);
+ }finally{db.close();}
+});
+test('review queue fails closed on corrupt journal and browser rejects misleading authority or incomplete identity',()=>{
+ const db=fixture();
+ try{
+  create(db,principal,'week','1W','2026-11-06');
+  const result=listPositionalPaperScenarios(db,principal,now);
+  if(result.status!=='OK')throw Error('list rejected');
+  assert.ok(parsePositionalReviewQueue(result));
+  assert.equal(parsePositionalReviewQueue({...result,reviewQueue:{...result.reviewQueue,automaticSquareOff:true}}),null);
+  assert.equal(parsePositionalReviewQueue({...result,reviewQueue:{...result.reviewQueue,items:[]}}),null);
+  assert.equal(parsePositionalReviewQueue({...result,reviewQueue:{...result.reviewQueue,items:result.reviewQueue.items?.map(x=>({...x,priority:'CLOSED'}))}}),null);
+  db.prepare("UPDATE positional_paper_scenario_v1 SET payload_json='{' WHERE owner_id=?").run(principal.userId);
+  const corrupt=listPositionalPaperScenarios(db,principal,now);
+  if(corrupt.status!=='OK')throw Error('list rejected');
+  assert.equal(corrupt.reviewQueue.status,'UNAVAILABLE');assert.equal(corrupt.reviewQueue.items,null);
+  assert.equal(parsePositionalReviewQueue(corrupt),null);
  }finally{db.close();}
 });

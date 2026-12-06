@@ -45,6 +45,35 @@ export function parsePositionalExposure(raw:unknown):Exposure|null{
  if(exposureFields.some(k=>byHorizon.reduce((a,r)=>a+BigInt(r[k]),0n)!==BigInt(totals[k])))return null;
  return {totals,byHorizon};
 }
+const reviewPriorities=['EXPIRED_RESIDUAL','EXPIRY_NEAR','RECONCILIATION','PROTECTION','EXIT_REVIEW','CLOSED_REVIEW','HOLD','CLOSED'] as const;
+type ReviewPriority=typeof reviewPriorities[number];
+type ReviewItem={scenarioId:string;horizon:string;expiry:string;remainingQuantity:number;lifecycleStatus:string;declaredSessionsRemaining:number|null;expirySessionEnded:boolean;priority:ReviewPriority;reasons:string[]};
+type ReviewQueue={asOf:string;items:ReviewItem[]};
+const reviewStatuses=['WAITING_FOR_RECONCILIATION','BLOCKED_PROTECTION','EXIT_REVIEW','RECONCILED_PAPER_HOLD','PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT','PAPER_CLOSED_PENDING_RECONCILIATION','PAPER_CLOSED_RECONCILED'];
+export function parsePositionalReviewQueue(raw:unknown):ReviewQueue|null{
+ const list=parsePositionalPaperList(raw);
+ if(!list||list.some(i=>i.status!=='STORED_SIMULATION')||!object(raw)||!object(raw.reviewQueue))return null;
+ const q=raw.reviewQueue;
+ if(q.status!=='HYPOTHETICAL_COMPLETE'||q.source!=='DECLARED_OFFLINE_SCENARIO_REPLAY'||q.calendarAuthenticated!==false||q.orderAuthorized!==false||
+ q.capitalReleaseAuthorized!==false||q.automaticSquareOff!==false||typeof q.asOf!=='string'||!Number.isFinite(Date.parse(q.asOf))||
+ !Array.isArray(q.items)||q.items.length!==list.length)return null;
+ const items:ReviewItem[]=[],seen=new Set<string>();
+ for(const r of q.items){
+  if(!object(r)||!identifier(r.scenarioId)||seen.has(r.scenarioId)||!list.some(i=>i.scenarioId===r.scenarioId&&i.horizon===r.horizon)||
+  typeof r.expiry!=='string'||!/^\d{4}-\d\d-\d\d$/.test(r.expiry)||!Number.isFinite(Date.parse(r.expiry+'T00:00:00Z'))||
+  !qty(r.remainingQuantity)||r.remainingQuantity>1000000||!reviewStatuses.includes(r.lifecycleStatus)||
+  !(r.declaredSessionsRemaining===null||qty(r.declaredSessionsRemaining)&&r.declaredSessionsRemaining<=120)||
+  typeof r.expirySessionEnded!=='boolean'||!reviewPriorities.includes(r.priority)||!Array.isArray(r.reasons)||r.reasons.length>30||r.reasons.some((x:unknown)=>!identifier(x)))return null;
+  const closed=r.lifecycleStatus.startsWith('PAPER_CLOSED_');
+  if(closed!==(r.remainingQuantity===0)||closed&&(r.priority!==(r.lifecycleStatus==='PAPER_CLOSED_RECONCILED'?'CLOSED':'CLOSED_REVIEW'))||
+   !closed&&(r.expirySessionEnded!==(r.priority==='EXPIRED_RESIDUAL')||['CLOSED','CLOSED_REVIEW'].includes(r.priority)))return null;
+  if(items.length&&reviewPriorities.indexOf(r.priority)<reviewPriorities.indexOf(items[items.length-1].priority))return null;
+  seen.add(r.scenarioId);
+  items.push({scenarioId:r.scenarioId,horizon:r.horizon,expiry:r.expiry,remainingQuantity:r.remainingQuantity,lifecycleStatus:r.lifecycleStatus,
+   declaredSessionsRemaining:r.declaredSessionsRemaining,expirySessionEnded:r.expirySessionEnded,priority:r.priority,reasons:r.reasons});
+ }
+ return {asOf:q.asOf,items};
+}
 export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
  if(!safe(raw)||!object(raw)||raw.scenarioId!==id||!['1W','2W','4W','8W'].includes(raw.horizon)||!['CE','PE'].includes(raw.optionType)||!object(raw.report)||!qty(raw.revision)||raw.revision<1||raw.revision>256||typeof raw.tailHash!=='string'||!/^[a-f0-9]{64}$/.test(raw.tailHash)||typeof raw.simulatedScope!=='string'||!/^SIMULATED_[a-f0-9]{64}$/.test(raw.simulatedScope))return null;
  const cash=raw.simulatedCashFlow;
@@ -60,6 +89,7 @@ export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
 export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>{
  const [items,setItems]=useState<Item[]|null>(null),[detail,setDetail]=useState<Report|null>(null),[error,setError]=useState(''),[selected,setSelected]=useState('');
  const [exposure,setExposure]=useState<Exposure|null>(null);
+ const [reviewQueue,setReviewQueue]=useState<ReviewQueue|null>(null);
  const pending=useRef<AbortController|null>(null);
  const mutation=useRef<AbortController|null>(null);
  const [busy,setBusy]=useState(false),[newId,setNewId]=useState(''),[createJson,setCreateJson]=useState(''),[eventJson,setEventJson]=useState(''),[fillAt,setFillAt]=useState(''),[fillId,setFillId]=useState('');
@@ -69,14 +99,14 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
   if(mutation.current)return;
   setEventJson('');setFillAt('');setFillId('');
   pending.current?.abort();const controller=new AbortController();pending.current=controller;setError('');setDetail(null);
-  if(!id){setItems(null);setSelected('');setExposure(null);}else setSelected(id);
+  if(!id){setItems(null);setSelected('');setExposure(null);setReviewQueue(null);}else setSelected(id);
   try{
    const res=await apiFetch('/api/auth/positional-paper'+(id?'/'+encodeURIComponent(id):''),{signal:controller.signal});
    if(!res.ok)throw Error('unavailable');
    const raw:unknown=await res.json();
    if(controller.signal.aborted)return;
    if(id){const value=parsePositionalPaperReport(raw,id);if(!value)throw Error('invalid');setDetail(value);}
-   else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));}
+   else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));setReviewQueue(parsePositionalReviewQueue(raw));}
   }catch{if(!controller.signal.aborted)setError('Hypothetical scenario evidence unavailable. No execution authority.');}
  };
  const mutate=async(action:'create'|'batch'|'simulate')=>{
@@ -99,7 +129,7 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
     payload={expectedRevision:detail!.revision,expectedTailHash:detail!.tailHash,eventId:fillId.trim(),at:fillAt.trim()};
    }
   }catch{setError('Invalid paper-only input. Use the documented JSON schema and explicit event timestamps.');return;}
-  pending.current?.abort();setExposure(null);
+  pending.current?.abort();setExposure(null);setReviewQueue(null);
   const controller=new AbortController();mutation.current=controller;setBusy(true);setError('');setNotice('');
   try{
    const suffix=action==='batch'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
@@ -129,6 +159,14 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
     <div className="overflow-x-auto"><table className="w-full text-left"><thead><tr><th>Horizon</th><th>Open / closed</th><th>Remaining premium</th><th>Gross closed P&amp;L</th></tr></thead><tbody>
     {exposure.byHorizon.map(r=><tr key={r.horizon}><td>{r.horizon}</td><td>{r.openScenarios} / {r.closedScenarios}</td><td>₹{(r.remainingPremiumCostPaise/100).toLocaleString('en-IN')}</td><td>₹{(r.simulatedGrossClosedPnlPaise/100).toLocaleString('en-IN')}</td></tr>)}
     </tbody></table></div></>:<p role="status" className="text-amber-300">Complete exposure unavailable or stale. Refresh to obtain a new owner snapshot.</p>}
+  </div>}
+  {items!==null&&<div className="border border-slate-700 rounded p-3 space-y-2 text-xs">
+   <h3 className="font-semibold text-slate-100">Positional lifecycle review queue</h3>
+   <p className="text-amber-300">Declared offline sessions only. No automatic expiry settlement, 15:15 square-off, broker exit or capital release.</p>
+   {reviewQueue?<><p>Snapshot: {reviewQueue.asOf} · review-required: {reviewQueue.items.filter(r=>!['HOLD','CLOSED'].includes(r.priority)).length}</p>
+    <div className="overflow-x-auto"><table className="w-full text-left"><thead><tr><th>Scenario</th><th>Horizon / expiry</th><th>Remaining units</th><th>Review priority</th><th>Declared sessions left</th></tr></thead><tbody>
+    {reviewQueue.items.map(r=><tr key={r.scenarioId}><td><button type="button" disabled={busy} onClick={()=>void request(r.scenarioId)} className="underline">{r.scenarioId}</button></td><td>{r.horizon} / {r.expiry}</td><td>{r.remainingQuantity}</td><td className={['HOLD','CLOSED'].includes(r.priority)?'text-slate-300':'text-amber-300'}>{r.priority.replaceAll('_',' ')}<div className="text-slate-400">{r.lifecycleStatus.replaceAll('_',' ')}</div></td><td>{r.declaredSessionsRemaining??'Unknown'}</td></tr>)}
+    </tbody></table></div></>:<p role="status" className="text-amber-300">Complete review queue unavailable or stale. Refresh to obtain a new snapshot.</p>}
   </div>}
   {items?.length===0&&<p className="text-xs text-slate-400">No stored scenarios. Create a hypothetical scenario below.</p>}
   {items?.map(x=><div key={x.scenarioId} className="flex items-center justify-between gap-2 border-b border-slate-800 py-2 text-xs"><span>{x.scenarioId} · {x.horizon||'Unknown'} {x.optionType||''} · revision {x.revision??'—'}</span><button type="button" disabled={busy||x.status!=='STORED_SIMULATION'} className="border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void request(x.scenarioId)}>Review</button></div>)}

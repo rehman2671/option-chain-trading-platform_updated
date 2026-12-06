@@ -232,6 +232,8 @@ export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrin
   if(rows.length>100)return fail('UNAVAILABLE','SCENARIO_LIMIT_INVALID');
   const total=emptyExposure(),byHorizon=new Map<ExposureHorizon,ExposureTotals>(exposureHorizon.map(h=>[h,emptyExposure()]));
   let invalidCount=0;
+  const reviewItems:{scenarioId:string;horizon:ExposureHorizon;expiry:string;remainingQuantity:number;lifecycleStatus:string;declaredSessionsRemaining:number|null;expirySessionEnded:boolean;priority:string;reasons:string[]}[]=[];
+  const priorities=['EXPIRED_RESIDUAL','EXPIRY_NEAR','RECONCILIATION','PROTECTION','EXIT_REVIEW','CLOSED_REVIEW','HOLD','CLOSED'];
   const items=rows.map(r=>{
    try{
     const s=id(r.scenario_id)?decode(r,p.userId,r.scenario_id,now):null;
@@ -242,6 +244,19 @@ export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrin
     const lifecycle=replayAdaptivePositionalPaperJournal(s.journal,new Date(now).toISOString(),s.policy,s.sessions);
     if(lifecycle.status==='INVALID_JOURNAL'||lifecycle.journalTailHash!==r.tail_hash||
       lifecycle.paperRemainingQuantity!==opening.quantity-flow.simulatedExitedQuantity)throw Error('SCENARIO_EXPOSURE_INVALID');
+    const expirySession=s.sessions.find(x=>x.sessionDate===opening.expiry);
+    if(!expirySession)throw Error('SCENARIO_EXPIRY_SESSION_INVALID');
+    const expirySessionEnded=now>=iso(expirySession.closeAt);
+    const remaining=lifecycle.paperRemainingQuantity;
+    const sessionsRemaining=lifecycle.declaredTradingSessionsUntilExpiry;
+    const priority=remaining===0?(lifecycle.status==='PAPER_CLOSED_RECONCILED'?'CLOSED':'CLOSED_REVIEW'):
+      expirySessionEnded?'EXPIRED_RESIDUAL':
+      sessionsRemaining!==null&&sessionsRemaining<=s.policy.minDeclaredSessionsBeforeExpiry?'EXPIRY_NEAR':
+      lifecycle.status==='WAITING_FOR_RECONCILIATION'?'RECONCILIATION':
+      lifecycle.status==='BLOCKED_PROTECTION'?'PROTECTION':
+      ['EXIT_REVIEW','PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'].includes(lifecycle.status)?'EXIT_REVIEW':'HOLD';
+    reviewItems.push({scenarioId:r.scenario_id,horizon:s.horizon,expiry:opening.expiry,remainingQuantity:remaining,lifecycleStatus:lifecycle.status,
+      declaredSessionsRemaining:sessionsRemaining,expirySessionEnded,priority,reasons:lifecycle.reasons});
     addExposure(total,flow);addExposure(byHorizon.get(s.horizon)!,flow);
     return {scenarioId:r.scenario_id,revision:r.revision,tailHash:r.tail_hash,horizon:s.horizon,optionType:s.optionType,
      status:'STORED_SIMULATION',lifecycleStatus:lifecycle.status,remainingQuantity:lifecycle.paperRemainingQuantity,simulatedCashFlow:flow};
@@ -254,7 +269,11 @@ export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrin
     byHorizon:exposureHorizon.map(horizon=>({horizon,...publicExposure(byHorizon.get(horizon)!)}))};}
    catch{exposure={...exposureFlags,status:'UNAVAILABLE' as const,reason:'EXPOSURE_TOTAL_INVALID',invalidCount:0,totals:null,byHorizon:null};}
   }
-  return {...AUTH,status:'OK' as const,items,exposure};
+  const reviewQueue={source:'DECLARED_OFFLINE_SCENARIO_REPLAY' as const,asOf:new Date(now).toISOString(),calendarAuthenticated:false as const,
+    orderAuthorized:false as const,capitalReleaseAuthorized:false as const,automaticSquareOff:false as const,
+    status:invalidCount?'UNAVAILABLE' as const:'HYPOTHETICAL_COMPLETE' as const,
+    items:invalidCount?null:reviewItems.sort((a,b)=>priorities.indexOf(a.priority)-priorities.indexOf(b.priority)||a.expiry.localeCompare(b.expiry)||a.scenarioId.localeCompare(b.scenarioId))};
+  return {...AUTH,status:'OK' as const,items,exposure,reviewQueue};
  })();}catch{return fail('UNAVAILABLE','SCENARIO_LIST_UNAVAILABLE');}
 }
 
