@@ -1,3 +1,5 @@
+import {generateKeyPairSync,sign} from 'node:crypto';
+import {recordSignedEquityObservation,equityObservationSigningBytes} from '../release/signedEquityObservation.js';
 import {prepareFromNativeCandidateReads,type NativeCandidatePreparationProvider,type NativeCandidatePreparationInput} from '../release/nativeCandidatePreparationCoordinator.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
@@ -156,10 +158,17 @@ test('candidate replay preserves exact journal and remains nonauthorizing',()=>e
 }));
 
 async function nativeFixture(fn:(db:Database.Database,provider:NativeCandidatePreparationProvider,input:NativeCandidatePreparationInput)=>Promise<void>){
- const db=new Database(':memory:');const a=process.env.BROKER_PREPARATION_OWNER_MAP,b=process.env.BROKER_PREPARATION_RISK_POLICY;
+ const db=new Database(':memory:');const a=process.env.BROKER_PREPARATION_OWNER_MAP,b=process.env.BROKER_PREPARATION_RISK_POLICY,k=process.env.BROKER_EQUITY_ISSUER_KEYS;
  try{
   process.env.BROKER_PREPARATION_OWNER_MAP=mapping;process.env.BROKER_PREPARATION_RISK_POLICY=rawPolicy;
-  init(db);const x=candidate();
+  init(db);
+  // Replace only the test fixture's synthetic baseline with a signed fixture.
+  db.exec("DELETE FROM account_drawdown_v1 WHERE account_scope='account-a'");
+  const keys=generateKeyPairSync('ed25519');
+  process.env.BROKER_EQUITY_ISSUER_KEYS=JSON.stringify([{accountId:'account-a',issuerId:'test-issuer',publicKeyPem:keys.publicKey.export({type:'spki',format:'pem'})}]);
+  const equity={accountId:'account-a',ownerId:'owner-a',issuerId:'test-issuer',sequence:1,observedAt:now,adjustedEquityPaise:30000000,basis:'FLOW_ADJUSTED_EQUITY_PAISE_V1' as const};
+  assert.equal(recordSignedEquityObservation(db,principal,connection,{...equity,signature:sign(null,equityObservationSigningBytes(equity),keys.privateKey).toString('base64url')},now).status,'RECORDED');
+  const x=candidate();
   const provider:NativeCandidatePreparationProvider={getLiveConnectionStatus:()=>({isConnected:true,userId:'account-a'}),getBrokerAuthEpoch:()=>3,
    getExactListedOptionEvidence:async r=>{assert.deepEqual(r,x.listing.request);return x.listing},
    getBoundBrokerEntryEvidence:async i=>{assert.deepEqual(i,x.risk.expected);return x.risk.broker}};
@@ -167,7 +176,8 @@ async function nativeFixture(fn:(db:Database.Database,provider:NativeCandidatePr
    underlying:'NIFTY',optionType:'CE',strike:25000,expiry:'2026-12-31',limitPricePaise:5000,currentMarks:[],candidateMark:x.risk.candidateMark};
   await fn(db,provider,input);
  }finally{db.close();if(a===undefined)delete process.env.BROKER_PREPARATION_OWNER_MAP;else process.env.BROKER_PREPARATION_OWNER_MAP=a;
-  if(b===undefined)delete process.env.BROKER_PREPARATION_RISK_POLICY;else process.env.BROKER_PREPARATION_RISK_POLICY=b;}
+  if(b===undefined)delete process.env.BROKER_PREPARATION_RISK_POLICY;else process.env.BROKER_PREPARATION_RISK_POLICY=b;
+  if(k===undefined)delete process.env.BROKER_EQUITY_ISSUER_KEYS;else process.env.BROKER_EQUITY_ISSUER_KEYS=k;}
 }
 const nativeClock=()=>{let n=0;return ()=>now+Math.min(n++,1)};
 test('native coordinator obtains pinned broker reads and records non-dispatch candidate atomically',()=>nativeFixture(async(db,p,x)=>{
@@ -223,4 +233,33 @@ test('native coordinator rejects account journal changes during native read',()=
  };
  assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).reason,'NATIVE_PREPARATION_BINDING_CHANGED');
  assert.deepEqual(counts(db),[1,1,1]);
+}));
+
+test('native candidate rejects unsigned baseline before any broker evidence read',()=>nativeFixture(async(db,p,x)=>{
+ db.exec("DELETE FROM signed_equity_checkpoint_v1");
+ let calls=0;p.getBoundBrokerEntryEvidence=async()=>{calls++;return null};p.getExactListedOptionEvidence=async()=>{calls++;return null};
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');
+ assert.equal(calls,0);assert.deepEqual(counts(db),[0,0,0]);
+}));
+test('native candidate rejects mismatched signed checkpoint and drawdown',()=>nativeFixture(async(db,p,x)=>{
+ db.exec("UPDATE account_drawdown_v1 SET equity_paise=29999999");
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');
+ assert.deepEqual(counts(db),[0,0,0]);
+}));
+test('native candidate rejects issuer trust removed during broker reads',()=>nativeFixture(async(db,p,x)=>{
+ const c=candidate();p.getBoundBrokerEntryEvidence=async()=>{delete process.env.BROKER_EQUITY_ISSUER_KEYS;return c.risk.broker};
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');
+ assert.deepEqual(counts(db),[0,0,0]);
+}));
+test('native candidate rolls back all three journal writes if receipt trigger corrupts signed checkpoint',()=>nativeFixture(async(db,p,x)=>{
+ db.exec("CREATE TRIGGER corrupt_signed AFTER INSERT ON candidate_preparation_v1 BEGIN UPDATE signed_equity_checkpoint_v1 SET signature='invalid'; END");
+ const before=db.prepare("SELECT signature FROM signed_equity_checkpoint_v1").pluck().get();
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');
+ assert.deepEqual(counts(db),[0,0,0]);
+ assert.equal(db.prepare("SELECT signature FROM signed_equity_checkpoint_v1").pluck().get(),before);
+}));
+test('native candidate rejects stale signed equity without refreshing local drawdown alone',()=>nativeFixture(async(db,p,x)=>{
+ let calls=0;p.getBoundBrokerEntryEvidence=async()=>{calls++;return null};
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,()=>now+15001)).status,'DENIED');
+ assert.equal(calls,0);assert.deepEqual(counts(db),[0,0,0]);
 }));

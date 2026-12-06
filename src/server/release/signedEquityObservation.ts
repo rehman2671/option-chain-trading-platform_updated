@@ -98,3 +98,29 @@ export function recordSignedEquityObservation(db:Database.Database,principal:Ver
   }).immediate();
  }catch{return deny('SIGNED_EQUITY_STORAGE_UNAVAILABLE');}
 }
+
+/** Revalidate the issuer signature, active owner binding and exact paired durable
+ * checkpoint at consumption time. The fingerprint is only a local race fence,
+ * not independent NAV certification or protection against privileged DB rollback.
+ * No writes, automatic reset, order or capital release authority. */
+export function fingerprintSignedEquityForPreparation(db:Database.Database,principal:VerifiedPrincipal,
+ connection:NativeConnectionIdentity,now:number):string|null{
+ try{
+  if(!principal||!pos(now))return null;
+  return db.transaction(()=>{
+   const active=db.prepare('SELECT session_version FROM users WHERE id=? AND is_active=1').get(principal.userId) as {session_version:number}|undefined;
+   const binding=resolveServerBrokerOwnerBinding(principal,active?.session_version??null,connection,process.env.BROKER_PREPARATION_OWNER_MAP,now);
+   if(!binding)return null;
+   const t=trust(process.env.BROKER_EQUITY_ISSUER_KEYS,binding.accountId);
+   if(!t)return null;
+   const r=db.prepare('SELECT * FROM signed_equity_checkpoint_v1 WHERE account_scope=?').get(binding.accountId) as Row|undefined;
+   const d=db.prepare('SELECT * FROM account_drawdown_v1 WHERE account_scope=?').get(binding.accountId) as Drawdown|undefined;
+   if(!r||r.owner_id!==binding.ownerId||r.key_fingerprint!==t.fingerprint||!signatureValid(storedObservation(r),t)||
+    !matchingDrawdown(r,d)||r.halted!==0)return null;
+   const state=readDurableDrawdown(db,binding.accountId,now);
+   if(state.status!=='OBSERVED'||state.halted)return null;
+   return createHash('sha256').update(JSON.stringify([binding.accountId,binding.ownerId,binding.authEpoch,principal.sessionVersion,
+     r.issuer_id,r.key_fingerprint,r.sequence,r.observed_at,r.equity_paise,r.signature,r.peak_paise,r.halted])).digest('hex');
+  })();
+ }catch{return null;}
+}

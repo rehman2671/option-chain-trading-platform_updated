@@ -5,6 +5,7 @@ import {validListedOptionRequest,type ListedOptionRequest,type ListedOptionEvide
 import type {BrokerEntryIdentity,BoundBrokerEntryEvidence} from './boundBrokerEntryEvidence.js';
 import {prepareAuthenticatedCandidate} from './authenticatedCandidateJournal.js';
 import {fingerprintOwnerAccountJournal} from './entryPreparationJournal.js';
+import {fingerprintSignedEquityForPreparation} from './signedEquityObservation.js';
 import type {GreekMark} from './portfolioGreekEvidence.js';
 
 export interface NativeCandidatePreparationProvider{
@@ -49,7 +50,8 @@ export async function prepareFromNativeCandidateReads(db:Database.Database,princ
    if(!b)return null;
    const policy=readServerPreparationPolicy(process.env.BROKER_PREPARATION_RISK_POLICY,b.accountId);
    const fingerprint=fingerprintOwnerAccountJournal(db,b.accountId,b.ownerId,now);
-   return policy&&fingerprint?{c,b,policy,fingerprint}:null;
+   const equity=fingerprintSignedEquityForPreparation(db,p,c,now);
+   return policy&&fingerprint&&equity?{c,b,policy,fingerprint,equity}:null;
   };
   const initial=db.transaction(()=>bind(start))();
   if(!initial)return deny('NATIVE_PREPARATION_BINDING_UNAVAILABLE');
@@ -58,7 +60,7 @@ export async function prepareFromNativeCandidateReads(db:Database.Database,princ
   if(!validListedOptionRequest(request)||x.candidateMark.instrumentKey!==identity.instrumentKey||x.candidateMark.underlying!==x.underlying||
      x.candidateMark.sessionEpoch!==String(identity.authEpoch))return deny('NATIVE_CANDIDATE_IDENTITY_INVALID');
   const same=(current:ReturnType<typeof bind>)=>!!current&&current.b.accountId===initial.b.accountId&&current.b.ownerId===initial.b.ownerId&&
-    current.b.authEpoch===initial.b.authEpoch&&JSON.stringify(current.policy)===JSON.stringify(initial.policy)&&current.fingerprint===initial.fingerprint;
+    current.b.authEpoch===initial.b.authEpoch&&JSON.stringify(current.policy)===JSON.stringify(initial.policy)&&current.fingerprint===initial.fingerprint&&current.equity===initial.equity;
   const [listing,broker]=await Promise.all([
    provider.getExactListedOptionEvidence({...request,identity:{...identity}}),
    provider.getBoundBrokerEntryEvidence({...identity})
@@ -75,8 +77,10 @@ export async function prepareFromNativeCandidateReads(db:Database.Database,princ
   return db.transaction(()=>{
    const current=bind(end);
    if(!current||!same(current))return deny('NATIVE_PREPARATION_BINDING_CHANGED');
-   return prepareAuthenticatedCandidate(db,p,current.c,{intentId:x.intentId,tag:x.tag,listing,
+   const result=prepareAuthenticatedCandidate(db,p,current.c,{intentId:x.intentId,tag:x.tag,listing,
     risk:{broker,expected:identity,sessionEpoch:String(identity.authEpoch),currentMarks:x.currentMarks,candidateMark:x.candidateMark,limitPricePaise:x.limitPricePaise}},end);
+   if(fingerprintSignedEquityForPreparation(db,p,connection(provider),end)!==initial.equity)throw Error('SIGNED_EQUITY_CHANGED_DURING_PREPARATION');
+   return result;
   }).immediate();
  }catch{return deny('NATIVE_PREPARATION_UNAVAILABLE');}
 }
