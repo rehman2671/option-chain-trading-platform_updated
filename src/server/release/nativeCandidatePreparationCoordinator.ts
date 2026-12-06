@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
+import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity,type BrokerOwnerBinding} from './serverBrokerOwnerBinding.js';
 import {readServerPreparationPolicy} from './serverPreparationPolicy.js';
 import {validListedOptionRequest,type ListedOptionRequest,type ListedOptionEvidence} from './exactListedOptionEvidence.js';
 import type {BrokerEntryIdentity,BoundBrokerEntryEvidence} from './boundBrokerEntryEvidence.js';
@@ -58,7 +58,7 @@ export async function prepareFromNativeCandidateReads(db:Database.Database,princ
   const identity:BrokerEntryIdentity={accountId:initial.b.accountId,authEpoch:initial.b.authEpoch,instrumentKey:x.instrumentKey,quantity:x.quantity,product:x.product};
   const request:ListedOptionRequest={identity,underlying:x.underlying,optionType:x.optionType,strike:x.strike,expiry:x.expiry};
   if(!validListedOptionRequest(request))return deny('NATIVE_CANDIDATE_IDENTITY_INVALID');
-  const verifyGreeks=(b:typeof initial.b,keys:readonly string[],now:number)=>
+  const verifyGreeks=(b:BrokerOwnerBinding,keys:readonly string[],now:number)=>
    verifySignedGreekBatch(x.greekBatch,b,p.sessionVersion,keys,now,process.env.BROKER_GREEK_ISSUER_KEYS);
   const initialGreek=verifyGreeks(initial.b,x.greekBatch.marks.map(m=>m.instrumentKey),start);
   if(!initialGreek||!initialGreek.marks.some(m=>m.instrumentKey===identity.instrumentKey&&m.underlying===x.underlying))
