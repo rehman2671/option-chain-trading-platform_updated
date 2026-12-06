@@ -261,3 +261,78 @@ test('next session does not inherit yesterday bid as a current mark even under 2
   assert.equal(after.markInDeclaredSession,true);assert.equal(after.review.latestIndicativeBidMarkINR,14300);
  }finally{db.close();}
 });
+
+test('durable paper withdrawal after partial fill preserves cash flow and residual position',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const scope=r.simulatedScope;
+  r=ok(append(db,r,'broker',snapshot(scope,10)));r=ok(append(db,r,'quote',quote(11)));
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:130,reason:'MANUAL_REVIEW'}));
+  r=ok(append(db,r,'post',quote(13)));
+  r=ok(append(db,r,'fill',{kind:'SIMULATED_EXIT_FILL',at:at(13),requestId:'exit-a',quantity:65,quoteObservedAt:at(13),bid:105}));
+  const cash=r.simulatedCashFlow;
+  r=ok(append(db,r,'withdraw',{kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN',at:at(14),requestId:'exit-a',reason:'OPERATOR_WITHDRAWN'}));
+  assert.equal(r.report.openExitRequestQuantity,0);assert.equal(r.report.paperRemainingQuantity,65);
+  assert.deepEqual(r.simulatedCashFlow,cash);
+  assert.equal(simulatePendingPositionalExit(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId:'no-fill',at:at(14)},now).status,'INVALID');
+  r=ok(append(db,r,'broker2',snapshot(scope,15,65)));
+  r=ok(append(db,r,'quote2',quote(16,105,65)));
+  assert.equal(append(db,r,'reuse',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(17),requestId:'exit-a',quantity:65,reason:'MANUAL_REVIEW'}).status,'INVALID');
+  r=ok(append(db,r,'replacement',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(17),requestId:'exit-b',quantity:65,reason:'MANUAL_REVIEW'}));
+  assert.equal(r.report.status,'PAPER_EXIT_REVIEW_PENDING');
+  assert.equal(r.report.openExitRequestQuantity,65);
+  assert.deepEqual(r.simulatedCashFlow,cash);
+ }finally{db.close();}
+});
+test('withdrawal batch rejects mismatched request and rolls back accepted prefix',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const r=ok(create(db));
+  const batch={expectedRevision:r.revision,expectedTailHash:r.tailHash,events:[
+   {eventId:'request',event:{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:130,reason:'MANUAL_REVIEW'}},
+   {eventId:'withdraw',event:{kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN',at:at(13),requestId:'wrong',reason:'STALE_REVIEW'}}]};
+  assert.equal(appendPositionalPaperBatch(db,principal,id,batch,now).status,'INVALID');
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(13),now)).revision,1);
+  batch.events[1].event.requestId='exit-a';
+  const x=ok(appendPositionalPaperBatch(db,principal,id,batch,now));
+  assert.equal(x.report.openExitRequestQuantity,0);
+  assert.equal(x.report.paperRemainingQuantity,130);
+  assert.equal(x.appliedEvents,2);
+ }finally{db.close();}
+});
+
+test('operator withdrawal payload uses exact durable request, revision and tail, never a broker instruction',async()=>{
+ const {parsePositionalPaperReport,buildPaperWithdrawal}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));
+  assert.equal(r.pendingExitReviewId,null);
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:130,reason:'MANUAL_REVIEW'}));
+  assert.equal(r.pendingExitReviewId,'exit-a');
+  const view=parsePositionalPaperReport(r,id);assert.ok(view);
+  const payload=buildPaperWithdrawal(view,'withdraw',at(13),'STALE_REVIEW');
+  assert.deepEqual(payload,{expectedRevision:r.revision,expectedTailHash:r.tailHash,events:[{eventId:'withdraw',event:{kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN',at:at(13),requestId:'exit-a',reason:'STALE_REVIEW'}}]});
+  const x=ok(appendPositionalPaperBatch(db,principal,id,payload,now));
+  assert.equal(x.pendingExitReviewId,null);assert.equal(x.report.paperRemainingQuantity,130);
+  assert.equal(x.report.openExitRequestQuantity,0);
+  assert.equal(appendPositionalPaperBatch(db,principal,id,payload,now).status,'CONFLICT');
+  assert.equal(buildPaperWithdrawal(parsePositionalPaperReport(x,id)!,'again',at(14),'STALE_REVIEW'),null);
+ }finally{db.close();}
+});
+test('operator parser rejects contradictory review identity and quantity and disables older payload withdrawal',async()=>{
+ const {parsePositionalPaperReport,buildPaperWithdrawal}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));
+  assert.equal(parsePositionalPaperReport({...r,pendingExitReviewId:'exit-a'},id),null);
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:130,reason:'MANUAL_REVIEW'}));
+  for(const pendingExitReviewId of [null,'','bad id',42])assert.equal(parsePositionalPaperReport({...r,pendingExitReviewId},id),null);
+  assert.equal(parsePositionalPaperReport({...r,report:{...r.report,openExitRequestQuantity:131}},id),null);
+  const legacy=parsePositionalPaperReport({...r,pendingExitReviewId:undefined},id);assert.ok(legacy);
+  assert.equal(buildPaperWithdrawal(legacy,'withdraw',at(13),'STALE_REVIEW'),null);
+  const view=parsePositionalPaperReport(r,id);assert.ok(view);
+  assert.equal(buildPaperWithdrawal(view,'bad id',at(13),'STALE_REVIEW'),null);
+  assert.equal(buildPaperWithdrawal(view,'withdraw','2026-11-25T09:30:00','STALE_REVIEW'),null);
+  assert.equal(buildPaperWithdrawal(view,'withdraw',at(13),'CANCEL_BROKER' as any),null);
+ }finally{db.close();}
+});

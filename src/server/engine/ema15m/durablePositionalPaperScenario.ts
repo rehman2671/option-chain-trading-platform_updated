@@ -71,6 +71,7 @@ function validEvent(e:unknown):e is PositionalPaperEvent{
     positive(q.bid)&&positive(q.ask)&&q.ask<=100000&&q.ask>q.bid&&units(q.bidQty)&&units(q.askQty)&&q.bidQty<=10000000&&q.askQty<=10000000;
  }
  case 'OPERATOR_EXIT_REVIEW_REQUESTED':return exact(v,['kind','at','requestId','quantity','reason'])&&id(v.requestId)&&units(v.quantity)&&id(v.reason);
+ case 'OPERATOR_EXIT_REVIEW_WITHDRAWN':return exact(v,['kind','at','requestId','reason'])&&id(v.requestId)&&['OPERATOR_WITHDRAWN','STALE_REVIEW'].includes(v.reason);
  case 'SIMULATED_EXIT_FILL':return exact(v,['kind','at','requestId','quantity','quoteObservedAt','bid'])&&id(v.requestId)&&units(v.quantity)&&Number.isFinite(iso(v.quoteObservedAt))&&positive(v.bid)&&v.bid<=100000;
  default:return false;
  }
@@ -143,9 +144,13 @@ function view(s:Scenario,owner:string,scenarioId:string,now:number,asOf?:string)
  if(!v)return fail('UNAVAILABLE','STORED_SCENARIO_INVALID');
  const evalAt=asOf===undefined?new Date(now).toISOString():asOf;
  if(!Number.isFinite(iso(evalAt))||iso(evalAt)>now||iso(evalAt)<iso(s.journal.entries.at(-1)!.event.at))return fail('INVALID','EVALUATION_CLOCK_INVALID');
- return {...AUTH,status:'OK' as const,scenarioId,revision:v.revision,tailHash:v.tail,horizon:s.horizon,optionType:s.optionType,
+ const report=replayAdaptivePositionalPaperJournal(s.journal,evalAt,s.policy,s.sessions);
+ const latestRequest=[...s.journal.entries].reverse().find(e=>e.event.kind==='OPERATOR_EXIT_REVIEW_REQUESTED')?.event;
+ const pendingExitReviewId=report.openExitRequestQuantity>0&&latestRequest?.kind==='OPERATOR_EXIT_REVIEW_REQUESTED'?latestRequest.requestId:null;
+ if(report.openExitRequestQuantity>0&&!pendingExitReviewId)return fail('UNAVAILABLE','PENDING_REVIEW_IDENTITY_UNAVAILABLE');
+ return {...AUTH,status:'OK' as const,pendingExitReviewId,scenarioId,revision:v.revision,tailHash:v.tail,horizon:s.horizon,optionType:s.optionType,
   simulatedScope:scope(owner,scenarioId),assumedPaidDebitPaise:v.debit,maxPaidDebitPaise:s.maxPaidDebitPaise,
-  feesVerified:false,calendarAuthenticated:false,simulatedCashFlow:simulatedCashFlow(s),policy:s.policy,declaredSessions:s.sessions,report:replayAdaptivePositionalPaperJournal(s.journal,evalAt,s.policy,s.sessions),journal:s.journal};
+  feesVerified:false,calendarAuthenticated:false,simulatedCashFlow:simulatedCashFlow(s),policy:s.policy,declaredSessions:s.sessions,report,journal:s.journal};
 }
 function decode(r:Row,owner:string,scenarioId:string,now:number):Scenario|null{
  if(!r||typeof r.payload_json!=='string'||r.payload_json.length>262144)return null;

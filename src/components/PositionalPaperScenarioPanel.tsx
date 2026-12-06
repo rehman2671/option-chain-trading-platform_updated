@@ -2,7 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {apiFetch} from '../lib/api.js';
 import {NativePaperObservationPanel} from './NativePaperObservationPanel.js';
 type Item={scenarioId:string;revision?:number;horizon?:string;optionType?:string;status:string};
-type Report={horizon:string;optionType:string;revision:number;tailHash:string;simulatedScope:string;cashFlow:{gross:number;proceeds:number;remainingCost:number}|null;status:string;paperRemainingQuantity:number;openExitRequestQuantity:number;simulatedStressedLossINR:number|null;reasons:string[]};
+type Report={pendingExitReviewId:string|null;horizon:string;optionType:string;revision:number;tailHash:string;simulatedScope:string;cashFlow:{gross:number;proceeds:number;remainingCost:number}|null;status:string;paperRemainingQuantity:number;openExitRequestQuantity:number;simulatedStressedLossINR:number|null;reasons:string[]};
 const object=(x:unknown):x is Record<string,any>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const safe=(x:unknown)=>object(x)&&x.mode==='OFFLINE_PAPER_ONLY'&&x.orderAuthorized===false&&x.liveExecutionAuthorized===false&&x.brokerAuthenticated===false&&x.status==='OK';
 const identifier=(x:unknown):x is string=>typeof x==='string'&&/^[A-Za-z0-9:_-]{1,128}$/.test(x);
@@ -84,20 +84,33 @@ export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
   !qty(r.paperRemainingQuantity)||!qty(r.openExitRequestQuantity)||
   !(r.simulatedStressedLossINR===null||typeof r.simulatedStressedLossINR==='number'&&Number.isFinite(r.simulatedStressedLossINR)&&r.simulatedStressedLossINR>=0)||
   !Array.isArray(r.reasons)||r.reasons.length>30||r.reasons.some((v:unknown)=>!identifier(v)))return null;
- return {horizon:raw.horizon,optionType:raw.optionType,revision:raw.revision,tailHash:raw.tailHash,simulatedScope:raw.simulatedScope,cashFlow:cash?{gross:cash.simulatedGrossClosedPnlPaise,proceeds:cash.simulatedExitProceedsPaise,remainingCost:cash.remainingPremiumCostPaise}:null,status:r.status,paperRemainingQuantity:r.paperRemainingQuantity,openExitRequestQuantity:r.openExitRequestQuantity,simulatedStressedLossINR:r.simulatedStressedLossINR,reasons:r.reasons};
+ if(r.openExitRequestQuantity>r.paperRemainingQuantity)return null;
+ const pendingExitReviewId=raw.pendingExitReviewId===undefined?null:raw.pendingExitReviewId;
+ if(pendingExitReviewId!==null&&(!identifier(pendingExitReviewId)||r.openExitRequestQuantity===0))return null;
+ if(raw.pendingExitReviewId===null&&r.openExitRequestQuantity>0)return null;
+ return {pendingExitReviewId,horizon:raw.horizon,optionType:raw.optionType,revision:raw.revision,tailHash:raw.tailHash,simulatedScope:raw.simulatedScope,cashFlow:cash?{gross:cash.simulatedGrossClosedPnlPaise,proceeds:cash.simulatedExitProceedsPaise,remainingCost:cash.remainingPremiumCostPaise}:null,status:r.status,paperRemainingQuantity:r.paperRemainingQuantity,openExitRequestQuantity:r.openExitRequestQuantity,simulatedStressedLossINR:r.simulatedStressedLossINR,reasons:r.reasons};
 }
-export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>{
+/** Build one explicit paper withdrawal against the displayed revision, never a broker cancellation. */
+export function buildPaperWithdrawal(report:Report,eventId:string,at:string,reason:'OPERATOR_WITHDRAWN'|'STALE_REVIEW'){
+ if(!report.pendingExitReviewId||!identifier(report.pendingExitReviewId)||!qty(report.openExitRequestQuantity)||report.openExitRequestQuantity===0||
+   report.openExitRequestQuantity>report.paperRemainingQuantity||!identifier(eventId)||!['OPERATOR_WITHDRAWN','STALE_REVIEW'].includes(reason)||
+   typeof at!=='string'||at.length>40||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(at)||!Number.isFinite(Date.parse(at)))return null;
+ return {expectedRevision:report.revision,expectedTailHash:report.tailHash,events:[{eventId,event:{kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN',at,requestId:report.pendingExitReviewId,reason}}]};
+}
+export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=><OwnerPositionalPaperScenarioPanel key={ownerId} ownerId={ownerId}/>;
+const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>{
  const [items,setItems]=useState<Item[]|null>(null),[detail,setDetail]=useState<Report|null>(null),[error,setError]=useState(''),[selected,setSelected]=useState('');
  const [exposure,setExposure]=useState<Exposure|null>(null);
  const [reviewQueue,setReviewQueue]=useState<ReviewQueue|null>(null);
  const pending=useRef<AbortController|null>(null);
  const mutation=useRef<AbortController|null>(null);
  const [busy,setBusy]=useState(false),[newId,setNewId]=useState(''),[createJson,setCreateJson]=useState(''),[eventJson,setEventJson]=useState(''),[fillAt,setFillAt]=useState(''),[fillId,setFillId]=useState('');
+ const [withdrawId,setWithdrawId]=useState(''),[withdrawAt,setWithdrawAt]=useState(''),[withdrawReason,setWithdrawReason]=useState<'OPERATOR_WITHDRAWN'|'STALE_REVIEW'>('OPERATOR_WITHDRAWN');
  const [notice,setNotice]=useState('');
  const [entryMode,setEntryMode]=useState<'manual'|'adaptive'>('manual');
  const request=async(id?:string)=>{
   if(mutation.current)return;
-  setEventJson('');setFillAt('');setFillId('');
+  setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
   pending.current?.abort();const controller=new AbortController();pending.current=controller;setError('');setDetail(null);
   if(!id){setItems(null);setSelected('');setExposure(null);setReviewQueue(null);}else setSelected(id);
   try{
@@ -109,7 +122,7 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
    else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));setReviewQueue(parsePositionalReviewQueue(raw));}
   }catch{if(!controller.signal.aborted)setError('Hypothetical scenario evidence unavailable. No execution authority.');}
  };
- const mutate=async(action:'create'|'batch'|'simulate')=>{
+ const mutate=async(action:'create'|'batch'|'simulate'|'withdraw')=>{
   if(mutation.current)return;
   const id=action==='create'?newId.trim():selected;
   if(!identifier(id)||action!=='create'&&!detail){setError('Choose a valid scenario and refresh its revision.');return;}
@@ -124,6 +137,9 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
     const events=JSON.parse(eventJson);
     if(!Array.isArray(events)||events.length<1||events.length>16)throw Error('invalid events');
     payload={expectedRevision:detail!.revision,expectedTailHash:detail!.tailHash,events};
+   }else if(action==='withdraw'){
+    payload=buildPaperWithdrawal(detail!,withdrawId.trim(),withdrawAt.trim(),withdrawReason);
+    if(!payload)throw Error('invalid withdrawal');
    }else{
     if(!identifier(fillId.trim())||!fillAt.trim())throw Error('invalid fill');
     payload={expectedRevision:detail!.revision,expectedTailHash:detail!.tailHash,eventId:fillId.trim(),at:fillAt.trim()};
@@ -132,7 +148,7 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
   pending.current?.abort();setExposure(null);setReviewQueue(null);
   const controller=new AbortController();mutation.current=controller;setBusy(true);setError('');setNotice('');
   try{
-   const suffix=action==='batch'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
+   const suffix=action==='batch'||action==='withdraw'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
    const res=await apiFetch('/api/auth/positional-paper/'+encodeURIComponent(id)+suffix,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:controller.signal});
    if(!res.ok)throw Error(res.status===409?'Conflict':'Unconfirmed');
    const parsed=parsePositionalPaperReport(await res.json(),id);
@@ -140,7 +156,7 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
    if(!controller.signal.aborted){
     setSelected(id);setDetail(parsed);setNotice('Simulated journal updated. No broker order or actual fill.');
     setItems(old=>{const item={scenarioId:id,revision:parsed.revision,horizon:parsed.horizon,optionType:parsed.optionType,status:'STORED_SIMULATION'};return [...(old??[]).filter(x=>x.scenarioId!==id),item].sort((a,b)=>a.scenarioId.localeCompare(b.scenarioId));});
-    setCreateJson('');setEventJson('');setFillAt('');setFillId('');
+    setCreateJson('');setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
    }
   }catch{if(!controller.signal.aborted){setDetail(null);setError('Update rejected or outcome unconfirmed. Refresh before retrying; never assume a fill.');}}
   finally{if(mutation.current===controller){mutation.current=null;setBusy(false);}}
@@ -183,6 +199,13 @@ export const PositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})
    <p>Revision {detail.revision} · simulated scope <span className="break-all">{detail.simulatedScope}</span></p>
    {detail.cashFlow&&<p>Simulated gross closed P&amp;L: ₹{(detail.cashFlow.gross/100).toLocaleString('en-IN')} · remaining premium cost ₹{(detail.cashFlow.remainingCost/100).toLocaleString('en-IN')} (fees excluded)</p>}
    <details className="space-y-2"><summary>Append explicit simulated events (up to 16)</summary><p>JSON array of eventId/event objects. All accepted or all rolled back.</p><textarea aria-label="Paper events JSON" disabled={busy} rows={4} maxLength={131072} value={eventJson} onChange={e=>setEventJson(e.target.value)} className="w-full bg-slate-950 border rounded p-2 font-mono"/><button type="button" disabled={busy||!eventJson} onClick={()=>void mutate('batch')} className="border rounded p-2 disabled:opacity-50">Append simulated event batch</button></details>
+   {detail.pendingExitReviewId&&detail.openExitRequestQuantity>0&&<div className="border border-slate-700 rounded p-2 space-y-2">
+    <p>Pending paper review: <span className="font-mono">{detail.pendingExitReviewId}</span>. Withdraw only its unfilled review; prior simulated fills and remaining units stay unchanged. No broker cancellation.</p>
+    <input aria-label="Withdrawal event ID" disabled={busy} value={withdrawId} onChange={e=>setWithdrawId(e.target.value)} maxLength={128} placeholder="Unique event ID" className="w-full bg-slate-950 border rounded p-2"/>
+    <input aria-label="Withdrawal timestamp" disabled={busy} value={withdrawAt} onChange={e=>setWithdrawAt(e.target.value)} maxLength={40} placeholder="ISO timestamp with timezone" className="w-full bg-slate-950 border rounded p-2"/>
+    <label>Reason <select disabled={busy} value={withdrawReason} onChange={e=>setWithdrawReason(e.target.value==='STALE_REVIEW'?'STALE_REVIEW':'OPERATOR_WITHDRAWN')} className="bg-slate-950 border rounded p-1"><option value="OPERATOR_WITHDRAWN">Operator withdrawn</option><option value="STALE_REVIEW">Stale review</option></select></label>
+    <button type="button" disabled={busy||!buildPaperWithdrawal(detail,withdrawId.trim(),withdrawAt.trim(),withdrawReason)} onClick={()=>void mutate('withdraw')} className="block border rounded p-2 disabled:opacity-50">Withdraw pending paper review</button>
+   </div>}
    {['PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'].includes(detail.status)&&<div className="space-y-2"><p>Derive simulated exit from the stored post-request bid (never live).</p><input aria-label="Simulated fill event ID" disabled={busy} value={fillId} onChange={e=>setFillId(e.target.value)} maxLength={128} placeholder="Unique event ID" className="w-full bg-slate-950 border rounded p-2"/><input aria-label="Simulated evaluation timestamp" disabled={busy} value={fillAt} onChange={e=>setFillAt(e.target.value)} maxLength={40} placeholder="ISO timestamp with timezone" className="w-full bg-slate-950 border rounded p-2"/><button type="button" disabled={busy||!fillId||!fillAt} onClick={()=>void mutate('simulate')} className="border rounded p-2 disabled:opacity-50">Derive simulated exit</button></div>}
   </div>}
  </section>;
