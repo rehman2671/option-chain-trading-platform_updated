@@ -10,6 +10,7 @@
 import { continuousResearchEngine, DailyResearchCycleSummary } from '../learning/continuousResearch.js';
 import { calibrationEngine, CalibrationReport } from '../learning/calibrationEngine.js';
 import { dbEngine } from '../../server/db.js';
+import {runDurableScheduledResearch} from './durableScheduledResearch.js';
 import { decisionEngine } from '../decision/decisionEngine.js';
 import type { QuantOrderResult } from '../adapters/orderAdapter.js';
 import { activeProvider } from '../../server/engine/providers/index.js';
@@ -191,9 +192,9 @@ export class QuantScheduler {
       console.log(`[QUANT SCHEDULER] Initiating scheduled post-market learning cycle for ${ist.dateStr} (IST: ${ist.istTime})...`);
       try {
         this.isCycleRunning = true;
-        const summary = continuousResearchEngine.runPostMarketCycle({
-          triggerSource: 'SCHEDULED'
-        });
+        const run=runDurableScheduledResearch(dbEngine.getRawDatabase(),ist.dateStr,()=>continuousResearchEngine.runPostMarketCycle({triggerSource:'SCHEDULED'}));
+        if(run.status!=='COMPLETED')return {actionTaken:run.status==='ALREADY_CLAIMED'?'SKIPPED_ALREADY_RUN':'NONE',message:run.status==='ALREADY_CLAIMED'?'Scheduled research already claimed for '+ist.dateStr+'; completion may require review.':'Scheduled research unavailable or completion unconfirmed; no automatic retry.'};
+        const summary=run.summary;
         this.lastDailyRunDate = ist.dateStr;
         this.lastResearchCycleSummary = summary;
         return {
@@ -422,7 +423,8 @@ export class QuantScheduler {
   ): Promise<DailyResearchCycleSummary | null> {
     const ist = this.getIstDateTime();
 
-    if (!options?.force && this.lastDailyRunDate === ist.dateStr) {
+    if (this.isCycleRunning) return null;
+    if ((!options?.force || source==='SCHEDULED') && this.lastDailyRunDate === ist.dateStr) {
       const msg = `Daily post-market cycle already completed for ${ist.dateStr}. Skipping.`;
       console.log(`[QUANT SCHEDULER] ${msg}`);
       return null;
@@ -430,11 +432,13 @@ export class QuantScheduler {
 
     this.isCycleRunning = true;
     try {
-      const summary = continuousResearchEngine.runPostMarketCycle({
-        triggerSource: source,
-        baseStrategyId: options?.baseStrategyId,
-        force: options?.force
-      });
+      const invoke=()=>continuousResearchEngine.runPostMarketCycle({triggerSource:source,baseStrategyId:options?.baseStrategyId,force:source==='MANUAL'?options?.force:false});
+      let summary:DailyResearchCycleSummary;
+      if(source==='SCHEDULED'){
+        const run=runDurableScheduledResearch(dbEngine.getRawDatabase(),ist.dateStr,invoke);
+        if(run.status!=='COMPLETED')return null;
+        summary=run.summary;
+      }else summary=invoke();
       this.lastDailyRunDate = ist.dateStr;
       this.lastResearchCycleSummary = summary;
       return summary;
