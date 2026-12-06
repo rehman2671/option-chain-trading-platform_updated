@@ -730,7 +730,11 @@ export class MarketFeedEngine {
     if(!cfg)return null;
     const selected=expiry??cfg.expiries[0];
     if(!selected)return null;
-    return this.snapshotCache.get(`${symbol}_${selected}`)??null;
+    const cached=this.snapshotCache.get(`${symbol}_${selected}`);
+    const mode=activeProvider.getProviderMode();
+    if(!cached||cached.providerMode!==mode||
+      (mode==='LIVE'&&activeProvider.getLiveConnectionStatus?.().isConnected!==true))return null;
+    return cached;
   }
 
   public getSnapshot(symbol: string = 'NIFTY', selectedExpiry?: string): OptionChainSnapshot {
