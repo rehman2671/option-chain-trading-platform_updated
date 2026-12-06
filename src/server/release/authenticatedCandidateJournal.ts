@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import {initNativeCandidateEvidenceReceipt} from './nativeCandidateEvidenceReceipt.js';
 import {createHash} from 'node:crypto';
 import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
 import {readServerPreparationPolicy} from './serverPreparationPolicy.js';
@@ -30,6 +31,7 @@ export function initAuthenticatedCandidateJournal(db:Database.Database):void{
    reserved_paise INTEGER NOT NULL,observed_at INTEGER NOT NULL,
    PRIMARY KEY(account_scope,intent_id)
   )`);
+  initNativeCandidateEvidenceReceipt(db);
  }).immediate();
 }
 type Receipt={owner_id:string;policy_version:string;policy_hash:string;auth_epoch:number;session_version:number;instrument_key:string;product:string;quantity:number;tag:string;expiry:string;underlying:string;option_type:string;strike:number;lot_size:number;tick_paise:number;limit_paise:number;fee_paise:number;reserved_paise:number;observed_at:number};
