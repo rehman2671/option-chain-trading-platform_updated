@@ -187,28 +187,28 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
   else if(days===0)alerts.add('EXPIRY_DAY_REVIEW');
   else if(days<=k.expiryReviewCalendarDays)
     alerts.add('EXPIRY_APPROACHING_REVIEW');
-  let pending:{at:number;bid:number;day:string}|null=null;
+  let pending:{at:number;observed:number;bid:number;day:string}|null=null;
   let armed=false,peak:number|null=null,trail:number|null=null,confirmed=0;
   let previousUsable:{bid:number;day:string}|null=null;
   let lastGap=false;
   for(const q of input.quotes){
     const bid=q.bestBidPremiumPoints;
-    const at=Date.parse(q.receivedAt);
-    const usable=istDay(Date.parse(q.observedAt))<=p.assumedExchangeExpiryDateIST&&bid!==null&&q.displayedBestBidDepthLots>=
+    const at=Date.parse(q.receivedAt),observed=Date.parse(q.observedAt);
+    const usable=istDay(observed)===istDay(at)&&istDay(observed)<=p.assumedExchangeExpiryDateIST&&bid!==null&&q.displayedBestBidDepthLots>=
       Math.max(k.minimumBidDepthLotsForIndicativeMark,p.lots)&&
       at-Date.parse(q.observedAt)<=k.maximumQuoteAgeSeconds*1000;
     if(!usable){ pending=null;continue; }
     const previous=previousUsable;
     const quoteDay=istDay(Date.parse(q.observedAt));
     previousUsable={bid:bid!,day:quoteDay};
-    if(pending&&(pending.day!==quoteDay||at-pending.at>k.maximumQuoteAgeSeconds*1000))pending=null;
+    if(pending&&(pending.day!==quoteDay||at-pending.observed>k.maximumQuoteAgeSeconds*1000))pending=null;
     if(armed&&trail!==null&&bid!>trail)lastGap=false;
     if(!armed){
       if(bid!<p.assumedEntryAskPremiumPoints+k.armGainPremiumPoints){
         pending=null;continue;
       }
-      if(!pending){pending={at,bid:bid!,day:quoteDay};continue;}
-      if(at-pending.at>=k.minimumConfirmGapSeconds*1000){
+      if(!pending){pending={at,observed,bid:bid!,day:quoteDay};continue;}
+      if(at-pending.at>=k.minimumConfirmGapSeconds*1000&&observed-pending.observed>=k.minimumConfirmGapSeconds*1000){
         armed=true;confirmed+=2;peak=Math.min(pending.bid,bid!);pending=null;
         trail=Math.max(p.assumedEntryAskPremiumPoints,
           peak-k.givebackAlertPremiumPoints);
@@ -218,8 +218,8 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
       // Every new high-water mark must also survive two distinct observations.
       // Never move a paper trail upward from a single thin or transient spike.
       if(bid!<=peak!){pending=null;}
-      else if(!pending){pending={at,bid:bid!,day:quoteDay};}
-      else if(at-pending.at>=k.minimumConfirmGapSeconds*1000){
+      else if(!pending){pending={at,observed,bid:bid!,day:quoteDay};}
+      else if(at-pending.at>=k.minimumConfirmGapSeconds*1000&&observed-pending.observed>=k.minimumConfirmGapSeconds*1000){
         const confirmedHigh=Math.min(pending.bid,bid!);
         if(confirmedHigh>peak!){
           confirmed+=2;peak=confirmedHigh;
@@ -233,14 +233,14 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
       lastGap=true;
   }
   const last=input.quotes.at(-1);
-  const quoteFresh=!!last&&now-Date.parse(last.observedAt)<=
+  const quoteFresh=!!last&&istDay(Date.parse(last.observedAt))===istDay(now)&&now-Date.parse(last.observedAt)<=
     k.maximumQuoteAgeSeconds*1000;
   const sufficientDepth=!!last&&last.bestBidPremiumPoints!==null&&
     last.displayedBestBidDepthLots>=Math.max(k.minimumBidDepthLotsForIndicativeMark,p.lots);
   const validCurrent=quoteFresh&&sufficientDepth;
   if(!quoteFresh)alerts.add('STALE_OR_MISSING_QUOTE_REVIEW');
   else if(!sufficientDepth)alerts.add('BID_DEPTH_UNAVAILABLE_REVIEW');
-  if(pending)alerts.add('UNCONFIRMED_PREMIUM_SPIKE_IGNORED');
+  if(pending&&istDay(now)===pending.day&&now-pending.observed<=k.maximumQuoteAgeSeconds*1000)alerts.add('UNCONFIRMED_PREMIUM_SPIKE_IGNORED');
   let mark:null|number=null,pnl:null|number=null;
   if(validCurrent&&days>=0){
     const bid=last!.bestBidPremiumPoints!;
