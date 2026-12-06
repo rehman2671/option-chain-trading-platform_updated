@@ -11,6 +11,7 @@ import { continuousResearchEngine, DailyResearchCycleSummary } from '../learning
 import { calibrationEngine, CalibrationReport } from '../learning/calibrationEngine.js';
 import { dbEngine } from '../../server/db.js';
 import {runDurableScheduledResearch} from './durableScheduledResearch.js';
+import {runDurableHourlyCalibration} from './durableHourlyCalibration.js';
 import { decisionEngine } from '../decision/decisionEngine.js';
 import type { QuantOrderResult } from '../adapters/orderAdapter.js';
 import { activeProvider } from '../../server/engine/providers/index.js';
@@ -216,7 +217,14 @@ export class QuantScheduler {
       if (this.lastHourlyCheckHour !== hourKey) {
         console.log(`[QUANT SCHEDULER] Running hourly market-hours calibration check (${hourKey})...`);
         try {
-          const report = calibrationEngine.getCalibrationReport();
+          const run=runDurableHourlyCalibration(dbEngine.getRawDatabase(),hourKey,()=>calibrationEngine.getCalibrationReport());
+          if(run.status==='UNAVAILABLE')return {actionTaken:'NONE',message:'Hourly calibration checkpoint unavailable.'};
+          if(run.status==='EXISTING'){
+            this.lastCalibrationReport=run.summary;
+            this.lastHourlyCheckHour=hourKey;
+            return {actionTaken:'SKIPPED_ALREADY_RUN',message:'Hourly calibration already recorded for '+hourKey};
+          }
+          const report=run.report;
           this.lastCalibrationReport = {
             asOf: report.asOf,
             reliabilityStatus: report.reliabilityStatus,
@@ -236,6 +244,7 @@ export class QuantScheduler {
 
       // 3. Automated Decision Engine execution check for users in non-advisory mode during market hours
       try {
+        this.isCycleRunning=true;
         const activeSettings = dbEngine.getAllActiveQuantUserSettings();
         for (const userSetting of activeSettings) {
           if (userSetting.quantExecutionMode !== 'ADVISORY_ONLY') {
@@ -244,6 +253,8 @@ export class QuantScheduler {
         }
       } catch (err: any) {
         console.warn('[QUANT SCHEDULER] Warning during decision execution cycle:', err.message);
+      } finally {
+        this.isCycleRunning=false;
       }
     }
 
@@ -456,7 +467,7 @@ export class QuantScheduler {
       this.intervalTimer = null;
     }
     this.isStarted = false;
-    this.isCycleRunning = false;
+    // In-flight async work owns the guard until its finally block completes.
     console.log('[QUANT SCHEDULER] Background scheduler stopped.');
   }
 
