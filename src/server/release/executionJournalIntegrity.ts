@@ -16,7 +16,7 @@ type Result=typeof base&{status:'EMPTY'|'LOCAL_JOURNALS_CONSISTENT'|'REVIEW_REQU
 export function inspectExecutionJournalIntegrity(db:Database.Database,account:string,owner:string,now:number):Result{
  const unknown=():Result=>({...base,status:'UNKNOWN',items:[],reservedPaise:null});
  if(!id(account)||!id(owner)||owner==='GLOBAL'||!positive(now))return unknown();
- try{return db.transaction(()=>{
+ try{return db.transaction(():Result=>{
   const load=(table:'execution_intent_v1'|'capital_reservation_v1'|'candidate_preparation_v1')=>db.prepare('SELECT * FROM '+table+' WHERE account_scope=? ORDER BY intent_id LIMIT ?').all(account,limit+1);
   const intents=load('execution_intent_v1') as Intent[],reservations=load('capital_reservation_v1') as Reservation[],candidates=load('candidate_preparation_v1') as Candidate[];
   if([intents,reservations,candidates].some(rows=>rows.length>limit||rows.some(r=>!id(r.intent_id)||r.owner_id!==owner)))return unknown();
