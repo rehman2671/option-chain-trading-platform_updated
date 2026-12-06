@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import {paperId,paperPremium} from './paperManualMutation.js';
+import {paperId,paperPremium,paperReason} from './paperManualMutation.js';
 import type {PaperPosition} from '../../types.js';
 export const PAPER_REVIEW_DELIVERY_LIMIT=20;
 type Receipt={owner_id:string;position_id:string;opened_at:string;closed_at:string;symbol:string;strategy_name:string;leg_label:string;entry_price:number;stop_loss:number|null;exit_price:number;pnl:number;reason:string;state:string};
@@ -9,7 +9,7 @@ const valid=(r:Receipt)=>paperId(r.owner_id)&&r.owner_id!=='GLOBAL'&&paperId(r.p
  Number.isFinite(Date.parse(r.opened_at))&&Number.isFinite(Date.parse(r.closed_at))&&Date.parse(r.opened_at)<=Date.parse(r.closed_at)&&
  bounded(r.symbol)&&r.symbol.length>0&&bounded(r.strategy_name)&&r.strategy_name.length>0&&bounded(r.leg_label)&&paperPremium(r.entry_price)&&r.entry_price>0&&
  (r.stop_loss===null||paperPremium(r.stop_loss))&&paperPremium(r.exit_price)&&Number.isFinite(r.pnl)&&Math.abs(r.pnl)<=Number.MAX_SAFE_INTEGER/100&&
- ['Stop Loss Hit','Target Hit'].includes(r.reason)&&['PENDING','MATCHING_REVIEW_PRESENT'].includes(r.state);
+ paperReason(r.reason)&&['PENDING','MATCHING_REVIEW_PRESENT'].includes(r.state);
 const init=(db:Database.Database)=>db.exec(`CREATE TABLE IF NOT EXISTS manual_paper_review_outbox_v1(
  owner_id TEXT NOT NULL,position_id TEXT NOT NULL,opened_at TEXT NOT NULL,closed_at TEXT NOT NULL,
  symbol TEXT NOT NULL,strategy_name TEXT NOT NULL,leg_label TEXT NOT NULL,entry_price REAL NOT NULL,stop_loss REAL,
@@ -18,7 +18,7 @@ const init=(db:Database.Database)=>db.exec(`CREATE TABLE IF NOT EXISTS manual_pa
  CREATE INDEX IF NOT EXISTS idx_manual_paper_review_pending ON manual_paper_review_outbox_v1(state)`);
 /** Call inside the same transaction as simulated settlement. A failed outbox
  * write rolls back that settlement; it does not claim a review was delivered. */
-export function enqueueManualPaperReview(db:Database.Database,p:PaperPosition,exitPrice:number,pnl:number,reason:string,closedAt:string){
+export function enqueueManualPaperReview(db:Database.Database,p:Pick<PaperPosition,'id'|'userId'|'openedAt'|'symbol'|'strategyName'|'legLabel'|'entryPrice'|'stopLoss'>,exitPrice:number,pnl:number,reason:string,closedAt:string){
  const r:Receipt={owner_id:p.userId!,position_id:p.id,opened_at:p.openedAt,closed_at:closedAt,
  symbol:p.symbol,strategy_name:p.strategyName||'Paper Position',leg_label:p.legLabel??'',entry_price:p.entryPrice,stop_loss:p.stopLoss??null,
  exit_price:exitPrice,pnl,reason,state:'PENDING'};
