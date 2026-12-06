@@ -69,6 +69,12 @@ describe('EMA15M / Quant API authentication boundaries', () => {
     assert.equal(res.status, 403);
   });
 
+  it('requires a supervisor session for global scheduler operational diagnostics', async () => {
+    const endpoint=base+'/api/quant/scheduler/operational-status';
+    assert.equal((await fetch(endpoint)).status,401);
+    assert.equal((await fetch(endpoint,{headers:{authorization:'Bearer '+operatorToken}})).status,403);
+  });
+
   it('permits an authenticated operator to read non-sensitive quant health', async () => {
     const res = await fetch(base + '/api/quant/health', {
       headers: { authorization: 'Bearer ' + operatorToken }
