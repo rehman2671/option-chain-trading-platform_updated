@@ -21,6 +21,7 @@ import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLe
 import {manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvidence.js';
 import {applyVerifiedManualPaperMark} from './src/server/engine/verifiedManualPaperMark.js';
 import {readBoundedPaperMtmPage} from './src/server/engine/boundedPaperMtmPage.js';
+import {pruneOrphanPaperMarkWatermarks} from './src/server/engine/paperMarkWatermarkMaintenance.js';
 import {randomUUID} from 'node:crypto';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
@@ -182,10 +183,18 @@ function updatePaperPositionsMTM(targetUserId?: string | null) {
   }
 }
 
+let watermarkMaintenanceCursor:number|null=null;
+let lastWatermarkMaintenanceMs=0;
 // Background MTM interval every 5 seconds (5000ms)
 setInterval(() => {
   try {
     updatePaperPositionsMTM();
+    const now=Date.now();
+    if(now-lastWatermarkMaintenanceMs>=60000){
+      lastWatermarkMaintenanceMs=now;
+      const result=pruneOrphanPaperMarkWatermarks(dbEngine.getRawDatabase(),watermarkMaintenanceCursor,now);
+      if(result.status==='OK')watermarkMaintenanceCursor=result.nextCursor;
+    }
   } catch (err) {
     console.error('Error in paper trading MTM loop:', err);
   }
