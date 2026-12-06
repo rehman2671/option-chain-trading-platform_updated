@@ -12,6 +12,7 @@ import { calibrationEngine, CalibrationReport } from '../learning/calibrationEng
 import { dbEngine } from '../../server/db.js';
 import {runDurableScheduledResearch} from './durableScheduledResearch.js';
 import {runDurableHourlyCalibration} from './durableHourlyCalibration.js';
+import {runSharedScheduledDecisions} from './sharedScheduledDecisions.js';
 import { decisionEngine } from '../decision/decisionEngine.js';
 import type { QuantOrderResult } from '../adapters/orderAdapter.js';
 import { activeProvider } from '../../server/engine/providers/index.js';
@@ -245,12 +246,15 @@ export class QuantScheduler {
       // 3. Automated Decision Engine execution check for users in non-advisory mode during market hours
       try {
         this.isCycleRunning=true;
-        const activeSettings = dbEngine.getAllActiveQuantUserSettings();
-        for (const userSetting of activeSettings) {
-          if (userSetting.quantExecutionMode !== 'ADVISORY_ONLY') {
-            await this.runQuantDecisionExecutionCycle(userSetting.userId, 'NIFTY');
+        const run=await runSharedScheduledDecisions(dbEngine.getRawDatabase(),async()=>{
+          const activeSettings = dbEngine.getAllActiveQuantUserSettings();
+          for (const userSetting of activeSettings) {
+            if (userSetting.quantExecutionMode !== 'ADVISORY_ONLY') {
+              await this.runQuantDecisionExecutionCycle(userSetting.userId, 'NIFTY');
+            }
           }
-        }
+        });
+        if(run.status!=='RETURNED')return {actionTaken:run.status==='ALREADY_ATTEMPTED'?'SKIPPED_ALREADY_RUN':'NONE',message:'Scheduled candidate evaluation: '+run.status+'; no order authority.'};
       } catch (err: any) {
         console.warn('[QUANT SCHEDULER] Warning during decision execution cycle:', err.message);
       } finally {
