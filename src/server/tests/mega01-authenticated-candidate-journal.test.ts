@@ -1,3 +1,4 @@
+import {prepareFromNativeCandidateReads,type NativeCandidatePreparationProvider,type NativeCandidatePreparationInput} from '../release/nativeCandidatePreparationCoordinator.js';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
@@ -152,4 +153,74 @@ test('candidate replay preserves exact journal and remains nonauthorizing',()=>e
   assert.equal(r.status,'REPLAY');assert.equal(r.orderAuthorized,false);assert.equal(r.capitalReleaseAuthorized,false);
   assert.deepEqual(tables.map(t=>db.prepare('SELECT * FROM '+t).all()),before);
  }finally{db.close();}
+}));
+
+async function nativeFixture(fn:(db:Database.Database,provider:NativeCandidatePreparationProvider,input:NativeCandidatePreparationInput)=>Promise<void>){
+ const db=new Database(':memory:');const a=process.env.BROKER_PREPARATION_OWNER_MAP,b=process.env.BROKER_PREPARATION_RISK_POLICY;
+ try{
+  process.env.BROKER_PREPARATION_OWNER_MAP=mapping;process.env.BROKER_PREPARATION_RISK_POLICY=rawPolicy;
+  init(db);const x=candidate();
+  const provider:NativeCandidatePreparationProvider={getLiveConnectionStatus:()=>({isConnected:true,userId:'account-a'}),getBrokerAuthEpoch:()=>3,
+   getExactListedOptionEvidence:async r=>{assert.deepEqual(r,x.listing.request);return x.listing},
+   getBoundBrokerEntryEvidence:async i=>{assert.deepEqual(i,x.risk.expected);return x.risk.broker}};
+  const input:NativeCandidatePreparationInput={intentId:x.intentId,tag:x.tag,instrumentKey:x.risk.expected.instrumentKey,quantity:65,product:'D',
+   underlying:'NIFTY',optionType:'CE',strike:25000,expiry:'2026-12-31',limitPricePaise:5000,currentMarks:[],candidateMark:x.risk.candidateMark};
+  await fn(db,provider,input);
+ }finally{db.close();if(a===undefined)delete process.env.BROKER_PREPARATION_OWNER_MAP;else process.env.BROKER_PREPARATION_OWNER_MAP=a;
+  if(b===undefined)delete process.env.BROKER_PREPARATION_RISK_POLICY;else process.env.BROKER_PREPARATION_RISK_POLICY=b;}
+}
+const nativeClock=()=>{let n=0;return ()=>now+Math.min(n++,1)};
+test('native coordinator obtains pinned broker reads and records non-dispatch candidate atomically',()=>nativeFixture(async(db,p,x)=>{
+ const r=await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock());
+ assert.equal(r.status,'PREPARED');assert.equal(r.orderAuthorized,false);assert.equal(r.capitalReleaseAuthorized,false);assert.deepEqual(counts(db),[1,1,1]);
+ const before=tables.map(t=>db.prepare('SELECT * FROM '+t).all());
+ // A repeated call must not reset time before the durable intent was created.
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');
+ const retryAt=now+2;
+ const retryClock=()=>{let n=0;return ()=>retryAt+Math.min(n++,1)};
+ // Native evidence from the earlier call cannot be reused as a fresh read.
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,retryClock())).reason,'NATIVE_PREPARATION_EVIDENCE_UNAVAILABLE');
+ const c=candidate();
+ p.getExactListedOptionEvidence=async r=>{assert.deepEqual(r,c.listing.request);return {...c.listing,observedAt:retryAt}};
+ p.getBoundBrokerEntryEvidence=async i=>{assert.deepEqual(i,c.risk.expected);return {...c.risk.broker,observedAt:retryAt,receivedAt:retryAt+1,snapshot:{...c.risk.broker.snapshot,checkedAt:new Date(retryAt).toISOString()}}};
+ const replay=await prepareFromNativeCandidateReads(db,principal,p,x,retryClock());
+ assert.equal(replay.status,'REPLAY',replay.reason);
+ assert.equal(replay.orderAuthorized,false);assert.equal(replay.capitalReleaseAuthorized,false);
+ assert.deepEqual(tables.map(t=>db.prepare('SELECT * FROM '+t).all()),before);
+}));
+test('native coordinator rejects wrong session before provider evidence reads',()=>nativeFixture(async(db,p,x)=>{
+ let calls=0;p.getBoundBrokerEntryEvidence=async()=>{calls++;return null};p.getExactListedOptionEvidence=async()=>{calls++;return null};
+ assert.equal((await prepareFromNativeCandidateReads(db,{...principal,sessionVersion:1},p,x,nativeClock())).status,'DENIED');
+ assert.equal(calls,0);assert.deepEqual(counts(db),[0,0,0]);
+}));
+test('native coordinator rejects missing and mismatched contract evidence',()=>nativeFixture(async(db,p,x)=>{
+ p.getExactListedOptionEvidence=async()=>null;
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');
+ const c=candidate();p.getExactListedOptionEvidence=async()=>({...c.listing,request:{...c.listing.request,strike:26000}});
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).reason,'NATIVE_LISTING_REQUEST_MISMATCH');
+ assert.deepEqual(counts(db),[0,0,0]);
+}));
+test('native coordinator fences session rotation during asynchronous reads',()=>nativeFixture(async(db,p,x)=>{
+ let epoch=3;p.getBrokerAuthEpoch=()=>epoch;
+ const c=candidate();p.getBoundBrokerEntryEvidence=async()=>{epoch=4;return c.risk.broker};
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');assert.deepEqual(counts(db),[0,0,0]);
+}));
+test('native coordinator fences revoked platform session and changed deployment policy',()=>nativeFixture(async(db,p,x)=>{
+ const c=candidate();p.getBoundBrokerEntryEvidence=async()=>{db.exec("UPDATE users SET session_version=3 WHERE id='owner-a'");return c.risk.broker};
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');
+ db.exec("UPDATE users SET session_version=2 WHERE id='owner-a'");
+ p.getBoundBrokerEntryEvidence=async()=>{process.env.BROKER_PREPARATION_RISK_POLICY=JSON.stringify([{...policy,maxFeesPaise:2000}]);return c.risk.broker};
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');assert.deepEqual(counts(db),[0,0,0]);
+}));
+test('native coordinator rejects old native data and excessive read duration',()=>nativeFixture(async(db,p,x)=>{
+ let n=0;assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,()=>now+16000*n++)).status,'DENIED');
+ const c=candidate();p.getBoundBrokerEntryEvidence=async()=>({...c.risk.broker,observedAt:now-1});
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');assert.deepEqual(counts(db),[0,0,0]);
+}));
+test('native coordinator rejects account journal changes during native read',()=>nativeFixture(async(db,p,x)=>{
+ const c=candidate();p.getBoundBrokerEntryEvidence=async()=>{
+  assert.equal(prepareAuthenticatedCandidate(db,principal,connection,c,now+1).status,'PREPARED');return c.risk.broker;
+ };
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).reason,'NATIVE_PREPARATION_BINDING_CHANGED');
+ assert.deepEqual(counts(db),[1,1,1]);
 }));
