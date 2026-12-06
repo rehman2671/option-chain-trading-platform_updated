@@ -25,8 +25,13 @@ export function enqueueManualPaperReview(db:Database.Database,p:Pick<PaperPositi
  if(!valid(r))throw Error('PAPER_REVIEW_RECEIPT_INVALID');
  init(db);
  const w=db.prepare('INSERT INTO manual_paper_review_outbox_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)').run(...Object.values(r));
+ if(w.changes!==1)throw Error('PAPER_REVIEW_RECEIPT_UNCONFIRMED');
+ assertManualPaperReviewReceipt(db,r);
+ return r;
+}
+export function assertManualPaperReviewReceipt(db:Database.Database,r:Receipt){
  const saved=db.prepare('SELECT * FROM manual_paper_review_outbox_v1 WHERE owner_id=? AND position_id=? AND opened_at=?').get(r.owner_id,r.position_id,r.opened_at) as Record<string,unknown>|undefined;
- if(w.changes!==1||!saved||Object.entries(r).some(([k,v])=>saved[k]!==v))throw Error('PAPER_REVIEW_RECEIPT_UNCONFIRMED');
+ if(!saved||Object.entries(r).some(([k,v])=>saved[k]!==v))throw Error('PAPER_REVIEW_RECEIPT_UNCONFIRMED');
 }
 type Writer=(pos:{id:string;symbol:string;strategyName:string;openedAt:string;entryPrice:number;stopLoss?:number;legLabel:string},exitPrice:number,pnl:number,reason:string,closedAt:string)=>void;
 type DeliveryResult={status:'OK'|'UNAVAILABLE';nextCursor:number|null;scanned:number;matched:number;pending:number};
