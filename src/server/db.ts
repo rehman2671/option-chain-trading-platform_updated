@@ -17,6 +17,7 @@ import {inspectPreparedEntries} from './release/entryPreparationJournal.js';
 import {inspectExecutionJournalIntegrity} from './release/executionJournalIntegrity.js';
 import {inspectCapitalReservations} from './release/capitalReservationLedger.js';
 import {initAuthenticatedCandidateJournal,prepareAuthenticatedCandidate,type AuthenticatedCandidateInput} from './release/authenticatedCandidateJournal.js';
+import {prepareFromNativeCandidateReads,type NativeCandidatePreparationProvider,type NativeCandidatePreparationInput} from './release/nativeCandidatePreparationCoordinator.js';
 import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './release/serverBrokerOwnerBinding.js';
 import fs from 'fs';
 import path from 'path';
@@ -2938,6 +2939,13 @@ class DatabaseEngine {
   public prepareAuthorizedBrokerCandidate(principal:VerifiedPrincipal,connection:NativeConnectionIdentity,input:AuthenticatedCandidateInput,now:number){
     if(!this.db)return {status:'DENIED' as const,reason:'CANDIDATE_JOURNAL_UNAVAILABLE',orderAuthorized:false as const,capitalReleaseAuthorized:false as const};
     return prepareAuthenticatedCandidate(this.db,principal,connection,input,now);
+  }
+
+  /** Internal native evidence acquisition; only server-authenticated callers
+   * with independently sourced marks may invoke this non-dispatch adapter. */
+  public async prepareAuthorizedNativeCandidate(principal:VerifiedPrincipal,provider:NativeCandidatePreparationProvider,input:NativeCandidatePreparationInput){
+    if(!this.db)return {status:'DENIED' as const,reason:'NATIVE_PREPARATION_UNAVAILABLE',orderAuthorized:false as const,capitalReleaseAuthorized:false as const};
+    return prepareFromNativeCandidateReads(this.db,principal,provider,input);
   }
 
   /** Native read-only broker calls; only local journal metadata is recorded.
