@@ -14,7 +14,8 @@ const init=(db:Database.Database)=>db.exec(`CREATE TABLE IF NOT EXISTS manual_pa
  owner_id TEXT NOT NULL,position_id TEXT NOT NULL,opened_at TEXT NOT NULL,closed_at TEXT NOT NULL,
  symbol TEXT NOT NULL,strategy_name TEXT NOT NULL,leg_label TEXT NOT NULL,entry_price REAL NOT NULL,stop_loss REAL,
  exit_price REAL NOT NULL,pnl REAL NOT NULL,reason TEXT NOT NULL,state TEXT NOT NULL,
- PRIMARY KEY(owner_id,position_id,opened_at))`);
+ PRIMARY KEY(owner_id,position_id,opened_at));
+ CREATE INDEX IF NOT EXISTS idx_manual_paper_review_pending ON manual_paper_review_outbox_v1(state)`);
 /** Call inside the same transaction as simulated settlement. A failed outbox
  * write rolls back that settlement; it does not claim a review was delivered. */
 export function enqueueManualPaperReview(db:Database.Database,p:PaperPosition,exitPrice:number,pnl:number,reason:string,closedAt:string){
