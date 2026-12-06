@@ -8,6 +8,7 @@ import { OptionChainSnapshot, OptionStrikeRow, OptionContract, UnderlyingStyle }
 import { calculateEuropeanOptionGreeks, calculateAmericanOptionGreeks, calculateImpliedVolatility } from './blackScholes.js';
 import { calculateMaxPainStrike, calculatePCR, classifyOIBuildup, calculateIVRankAndPercentile, detectUnusualOIAnomalies, processEventReactiveState } from './optionAnalytics.js';
 import { dbEngine } from '../db.js';
+import {readHeldPaperExpiries,selectHeldPaperExpiries} from './heldPaperExpiryMonitoring.js';
 import { activeProvider, initActiveProvider } from './providers/index.js';
 import { globalEma15mEngine } from './ema15mEngine.js';
 import { freshExchangeTick } from './ema15m/alertTickClock.js';
@@ -111,6 +112,7 @@ export class MarketFeedEngine {
   private lastBackgroundPollTime: number = 0;
   private spotPollInFlight = false;
   private snapshotPollInFlight = false;
+  private heldPaperExpiryAttempts=new Map<string,number>();
   private backgroundCaptureInFlight=false;
 
   // Phase I Task 1: Continuous Background Capture Loop for All Symbols
@@ -336,6 +338,19 @@ export class MarketFeedEngine {
       this.snapshotPollInFlight = true;
       try {
         for (const view of activeList) await this.buildAndCacheSnapshot(view.symbol, view.expiry);
+        // Held paper contracts are independent of browser views. Keep the
+        // additional I/O serial and bounded; do not alter active views.
+        let held:ReturnType<typeof readHeldPaperExpiries>=null;
+        try{held=readHeldPaperExpiries(dbEngine.getRawDatabase());}catch{/* DB not ready */}
+        const mode=activeProvider.getProviderMode();
+        if(mode==='PRACTICE'||mode==='LIVE'&&activeProvider.getLiveConnectionStatus?.().isConnected===true){
+          const extra=selectHeldPaperExpiries(held,activeList,(symbol,expiry)=>!!UNDERLYING_CONFIGS[symbol]?.expiries.includes(expiry),this.heldPaperExpiryAttempts,Date.now());
+          for(const view of extra){
+            try{await this.buildAndCacheSnapshot(view.symbol,view.expiry);}
+            catch{/* Keep other held keys eligible for later polls. */}
+          }
+        }
+
       } catch (err: any) {
         console.error('[MARKET FEED] Snapshot poll error:', err.message);
       } finally {

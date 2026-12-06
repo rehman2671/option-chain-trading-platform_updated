@@ -18,7 +18,8 @@ import {installNativePaperObservationWorker} from './src/server/engine/ema15m/na
 import type {NativePaperQuoteProvider} from './src/server/engine/ema15m/nativePaperObservationArchive.js';
 import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.js';
 import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLeg} from './src/server/engine/paperManualMutation.js';
-import {deriveManualPaperMark,manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvidence.js';
+import {manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvidence.js';
+import {applyVerifiedManualPaperMark} from './src/server/engine/verifiedManualPaperMark.js';
 import {randomUUID} from 'node:crypto';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
@@ -158,28 +159,20 @@ function updatePaperPositionsMTM(targetUserId?: string | null) {
   const openPositions = dbEngine.getAllOpenPaperPositionsForMtm(targetUserId);
   if (!openPositions || openPositions.length === 0) return;
 
-  const toUpdate: Array<{ id: string; currentPrice: number; pnl: number }> = [];
-  const toClose: Array<{ id: string; exitPrice: number; pnl: number; reason: string }> = [];
-
-  const now=Date.now();
-  for (const pos of openPositions) {
-    try {
+  const db=dbEngine.getRawDatabase();
+  for(const pos of openPositions){
+    try{
       const expiry=manualPaperSnapshotExpiry(pos);
       if(expiry===null)continue;
-      const mark=deriveManualPaperMark(pos,globalMarketFeed.peekCachedPaperSnapshot(pos.symbol,expiry),now);
-      if(!mark)continue; // Do not re-evaluate risk against a retained stale price.
-      if(mark.autoCloseReason){
-        toClose.push({id:pos.id,exitPrice:mark.currentPrice,pnl:mark.pnl,reason:mark.autoCloseReason});
-        try{
-          tradeReviewEngine.recordFromPaperPosition(pos,mark.currentPrice,mark.pnl,mark.autoCloseReason,new Date(now).toISOString());
-        }catch{console.error('[MTM AUTO-CLOSE] Trade review unavailable');}
-      }else{
-        toUpdate.push({id:pos.id,currentPrice:mark.currentPrice,pnl:mark.pnl});
+      const saved=applyVerifiedManualPaperMark(db,pos,globalMarketFeed.peekCachedPaperSnapshot(pos.symbol,expiry),Date.now());
+      if(saved.status==='CLOSED'&&saved.mark.autoCloseReason){
+        const {mark,timestamp}=saved;
+        // No review before verified settlement commit.
+        dbEngine.saveTradeReviewFromPaperPosition(pos,mark.currentPrice,mark.pnl,mark.autoCloseReason,timestamp);
+        tradeReviewEngine.recordFromPaperPosition(pos,mark.currentPrice,mark.pnl,mark.autoCloseReason,timestamp);
       }
-    }catch{/* Unavailable contract evidence must not trigger a mutation. */}
+    }catch{/* Unavailable evidence does not settle a position. */}
   }
-
-  dbEngine.batchUpdatePaperPositionsMtm({ toUpdate, toClose });
 }
 
 // Background MTM interval every 5 seconds (5000ms)
