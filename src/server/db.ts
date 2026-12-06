@@ -1,3 +1,4 @@
+import {inspectTerminalReceiptRecovery} from './release/durableOrderIntentLedger.js';
 /**
  * Auto-Indexed Native File-Backed Database Engine & Migration Manager
  * Powered by better-sqlite3 with Write-Ahead Logging (WAL) mode for crash resilience.
@@ -2932,7 +2933,8 @@ class DatabaseEngine {
       const reservationEvidence=inspectCapitalReservations(this.db!,binding.accountId,binding.ownerId,now);
       const journalIntegrity=inspectExecutionJournalIntegrity(this.db!,binding.accountId,binding.ownerId,now);
       const nativeReceiptRecovery=inspectNativeReceiptRecovery(this.db!,binding.accountId,binding.ownerId,now);
-      return {...recovery,reservationEvidence,journalIntegrity,nativeReceiptRecovery};
+      const terminalReceiptRecovery=inspectTerminalReceiptRecovery(this.db!,binding.accountId,binding.ownerId,now);
+      return {...recovery,reservationEvidence,journalIntegrity,nativeReceiptRecovery,terminalReceiptRecovery};
     })();}catch{return null;}
   }
 
