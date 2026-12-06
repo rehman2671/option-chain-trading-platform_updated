@@ -71,6 +71,7 @@ function validEvent(e:unknown):e is PositionalPaperEvent{
     positive(q.bid)&&positive(q.ask)&&q.ask<=100000&&q.ask>q.bid&&units(q.bidQty)&&units(q.askQty)&&q.bidQty<=10000000&&q.askQty<=10000000;
  }
  case 'OPERATOR_EXIT_REVIEW_REQUESTED':return exact(v,['kind','at','requestId','quantity','reason'])&&id(v.requestId)&&units(v.quantity)&&id(v.reason);
+ case 'OPERATOR_EXIT_REVIEW_WITHDRAWN':return exact(v,['kind','at','requestId','reason'])&&id(v.requestId)&&['OPERATOR_WITHDRAWN','STALE_REVIEW'].includes(v.reason);
  case 'SIMULATED_EXIT_FILL':return exact(v,['kind','at','requestId','quantity','quoteObservedAt','bid'])&&id(v.requestId)&&units(v.quantity)&&Number.isFinite(iso(v.quoteObservedAt))&&positive(v.bid)&&v.bid<=100000;
  default:return false;
  }
