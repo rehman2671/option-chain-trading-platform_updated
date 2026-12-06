@@ -191,6 +191,7 @@ test('native coordinator obtains pinned broker reads and records non-dispatch ca
  const r=await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock());
  assert.equal(r.status,'PREPARED');assert.equal(r.orderAuthorized,false);assert.equal(r.capitalReleaseAuthorized,false);assert.deepEqual(counts(db),[1,1,1]);
  const before=tables.map(t=>db.prepare('SELECT * FROM '+t).all());
+ const evidenceBefore=db.prepare('SELECT * FROM native_candidate_evidence_v1').all();assert.equal(evidenceBefore.length,1);
  // A repeated call must not reset time before the durable intent was created.
  assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');
  const retryAt=now+2;
@@ -204,6 +205,7 @@ test('native coordinator obtains pinned broker reads and records non-dispatch ca
  assert.equal(replay.status,'REPLAY',replay.reason);
  assert.equal(replay.orderAuthorized,false);assert.equal(replay.capitalReleaseAuthorized,false);
  assert.deepEqual(tables.map(t=>db.prepare('SELECT * FROM '+t).all()),before);
+ assert.deepEqual(db.prepare('SELECT * FROM native_candidate_evidence_v1').all(),evidenceBefore);
 }));
 test('native coordinator rejects wrong session before provider evidence reads',()=>nativeFixture(async(db,p,x)=>{
  let calls=0;p.getBoundBrokerEntryEvidence=async()=>{calls++;return null};p.getExactListedOptionEvidence=async()=>{calls++;return null};
@@ -286,4 +288,39 @@ test('native coordinator rejects Greek issuer trust revoked during broker reads'
  const c=candidate();p.getBoundBrokerEntryEvidence=async()=>{delete process.env.BROKER_GREEK_ISSUER_KEYS;return c.risk.broker};
  assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).reason,'SIGNED_GREEK_EVIDENCE_CHANGED_OR_INCOMPLETE');
  assert.deepEqual(counts(db),[0,0,0]);
+}));
+
+test('native evidence receipt stores exact local fingerprints and candidate binding without dispatch',()=>nativeFixture(async(db,p,x)=>{
+ const result=await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock());assert.equal(result.status,'PREPARED');
+ const row=db.prepare('SELECT * FROM native_candidate_evidence_v1').get() as Record<string,unknown>;
+ assert.equal(row.intent_id,x.intentId);assert.equal(row.owner_id,principal.userId);assert.equal(row.auth_epoch,3);assert.equal(row.session_version,2);
+ for(const k of ['candidate_hash','equity_hash','greek_hash','receipt_hash'])assert.match(String(row[k]),/^[a-f0-9]{64}$/);
+ assert.equal(result.orderAuthorized,false);assert.equal(result.capitalReleaseAuthorized,false);
+}));
+test('native coordinator denies a legacy candidate without backfilling its evidence receipt',()=>nativeFixture(async(db,p,x)=>{
+ assert.equal(prepareAuthenticatedCandidate(db,principal,connection,candidate(),now+1).status,'PREPARED');
+ let calls=0;p.getBoundBrokerEntryEvidence=async()=>{calls++;return null};p.getExactListedOptionEvidence=async()=>{calls++;return null};
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,()=>now+2)).status,'DENIED');
+ assert.equal(calls,0);assert.deepEqual(counts(db),[1,1,1]);assert.equal(db.prepare('SELECT COUNT(*) FROM native_candidate_evidence_v1').pluck().get(),0);
+}));
+test('native receipt failure rolls back all local preparation records',()=>nativeFixture(async(db,p,x)=>{
+ db.exec("CREATE TRIGGER reject_native_receipt BEFORE INSERT ON native_candidate_evidence_v1 BEGIN SELECT RAISE(ABORT,'receipt fault'); END");
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');
+ assert.deepEqual(counts(db),[0,0,0]);assert.equal(db.prepare('SELECT COUNT(*) FROM native_candidate_evidence_v1').pluck().get(),0);
+}));
+test('native receipt trigger cannot mutate the paired reservation',()=>nativeFixture(async(db,p,x)=>{
+ db.exec("CREATE TRIGGER native_receipt_side_effect AFTER INSERT ON native_candidate_evidence_v1 BEGIN UPDATE capital_reservation_v1 SET state='UNKNOWN' WHERE account_scope=NEW.account_scope; END");
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');
+ assert.deepEqual(counts(db),[0,0,0]);assert.equal(db.prepare('SELECT COUNT(*) FROM native_candidate_evidence_v1').pluck().get(),0);
+}));
+test('native receipt corruption and candidate drift deny future preparation reads',()=>nativeFixture(async(db,p,x)=>{
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'PREPARED');
+ const original=db.prepare('SELECT greek_hash FROM native_candidate_evidence_v1').pluck().get();
+ let calls=0;p.getBoundBrokerEntryEvidence=async()=>{calls++;return null};p.getExactListedOptionEvidence=async()=>{calls++;return null};
+ db.prepare('UPDATE native_candidate_evidence_v1 SET greek_hash=?').run('a'.repeat(64));
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,()=>now+2)).status,'DENIED');
+ db.prepare('UPDATE native_candidate_evidence_v1 SET greek_hash=?').run(original);
+ db.exec('UPDATE candidate_preparation_v1 SET strike=strike+1');
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,()=>now+2)).status,'DENIED');
+ assert.equal(calls,0);assert.deepEqual(counts(db),[1,1,1]);
 }));
