@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import {prepareEntryJournal,inspectPreparedEntries} from '../release/entryPreparationJournal.js';
 import {observeDurableDrawdown} from '../release/durableDrawdownLedger.js';
-import {resolveRecoveryOrderId,reconcileOwnerPreparedOrder,type OwnerRecoveryProvider} from '../release/ownerOrderRecovery.js';
+import {sameRecoveryDiscoveryDate,resolveRecoveryOrderId,reconcileOwnerPreparedOrder,type OwnerRecoveryProvider} from '../release/ownerOrderRecovery.js';
 import type {DurableIntent} from '../release/durableOrderIntentLedger.js';
 const now=Date.parse('2026-11-24T05:00:00Z');
 const principal={userId:'owner-a',sessionVersion:2};
@@ -145,4 +145,50 @@ test('owner recovery rejects foreign candidate rows before any native read',()=>
  const p=fixture();let calls=0;p.getOrderBook=async()=>{calls++;return [base]};
  assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'DENIED');
  assert.equal(calls,0);
+}));
+
+test('unbound recovery date uses IST midnight rather than UTC and rejects invalid chronology',()=>{
+ const before=Date.parse('2026-11-24T18:29:59.999Z'),after=before+1;
+ assert.equal(sameRecoveryDiscoveryDate(before-1000,before),true);
+ assert.equal(sameRecoveryDiscoveryDate(before,after),false);
+ assert.equal(sameRecoveryDiscoveryDate(after,after+3600000),true);
+ assert.equal(sameRecoveryDiscoveryDate(after,before),false);
+ for(const invalid of [NaN,Infinity,0,-1,Number.MAX_SAFE_INTEGER,1.5])assert.equal(sameRecoveryDiscoveryDate(invalid,after),false);
+});
+test('unbound historical claim never attaches a new-day tag match or releases capital',()=>withDb(async db=>{
+ const p=fixture();let calls=0;p.getOrderBook=async()=>{calls++;return [base]};
+ const r=await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+86400000);
+ assert.equal(r.status,'UNKNOWN');assert.equal(r.reason,'HISTORICAL_UNBOUND_ORDER_REQUIRES_REVIEW');
+ assert.equal(calls,0);assert.equal(r.retryAuthorized,false);assert.equal(r.capitalReleaseAuthorized,false);
+ assert.equal(db.prepare('SELECT broker_order_id FROM execution_intent_v1').pluck().get(),null);
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+}));
+test('crossing IST midnight during tag discovery prevents subsequent detail reads',()=>withDb(async db=>{
+ const boundary=Date.parse('2026-11-24T18:30:00Z');
+ const p=fixture();let calls=0,t=0;p.getOrderDetails=async()=>{calls++;return base};
+ const r=await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>t++===0?boundary-1:boundary);
+ assert.equal(r.reason,'RECOVERY_DISCOVERY_DATE_CHANGED');assert.equal(calls,0);
+ assert.equal(db.prepare('SELECT broker_order_id FROM execution_intent_v1').pluck().get(),null);
+}));
+test('midnight during order detail reads denies new binding and preserves local reservation',()=>withDb(async db=>{
+ const boundary=Date.parse('2026-11-24T18:30:00Z');let t=0;
+ const r=await reconcileOwnerPreparedOrder(db,principal,fixture(),intent.intentId,()=>t++<2?boundary-1:boundary);
+ assert.equal(r.reason,'RECOVERY_DISCOVERY_DATE_CHANGED');assert.equal(r.status,'UNKNOWN');
+ assert.equal(db.prepare('SELECT broker_order_id FROM execution_intent_v1').pluck().get(),null);
+ assert.equal(db.prepare('SELECT state FROM capital_reservation_v1').pluck().get(),'HELD');
+}));
+test('historical already-bound order remains eligible for exact-ID read-only reconciliation',()=>withDb(async db=>{
+ const p=fixture();
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'RECORDED');
+ p.getOrderBook=async()=>{throw Error('no new discovery allowed')};
+ p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0});
+ const r=await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+86400000);
+ assert.equal(r.status,'RECORDED');assert.equal(r.capitalReleaseAuthorized,false);
+ assert.equal(db.prepare('SELECT state FROM capital_reservation_v1').pluck().get(),'UNKNOWN');
+}));
+test('recovery clock cannot move backwards between discovery and detail reads',()=>withDb(async db=>{
+ let n=0;const ticks=[now+1,now+3,now+2];
+ const r=await reconcileOwnerPreparedOrder(db,principal,fixture(),intent.intentId,()=>ticks[n++]);
+ assert.equal(r.reason,'RECOVERY_EVIDENCE_STALE');assert.equal(r.status,'UNKNOWN');
+ assert.equal(db.prepare('SELECT broker_order_id FROM execution_intent_v1').pluck().get(),null);
 }));
