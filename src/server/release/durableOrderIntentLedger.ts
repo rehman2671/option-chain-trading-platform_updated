@@ -118,3 +118,22 @@ export function fingerprintTerminalReceiptScope(db:Database.Database,account:str
     rows.filter(r=>r.intent_id!==options.excludeIntent)])).digest('hex');
  })();}catch{return null;}
 }
+
+/** Redacted local terminal receipt inventory. Metadata linkage is not proof
+ * of the original broker payload or independent account reconciliation. */
+export function inspectTerminalReceiptRecovery(db:Database.Database,account:string,owner:string,now:number){
+ type Status='EMPTY'|'LOCAL_RECEIPTS_LINKED'|'LEGACY_RECEIPT_MISSING'|'REVIEW_REQUIRED'|'UNKNOWN';
+ const out=(status:Status,linkedIntentIds:string[]=[])=>({status,linkedIntentIds,orderAuthorized:false as const,
+  capitalReleaseAuthorized:false as const,retryAuthorized:false as const,accountFlatCertified:false as const});
+ if(!id(account)||!id(owner)||owner==='GLOBAL'||!Number.isSafeInteger(now)||now<=0)return out('UNKNOWN');
+ try{return db.transaction(()=>{
+  const intents=db.prepare('SELECT * FROM execution_intent_v1 WHERE account_scope=? ORDER BY intent_id LIMIT 501').all(account) as (Row&{intent_id:string})[];
+  const receipts=db.prepare('SELECT intent_id,owner_id FROM execution_terminal_evidence_v1 WHERE account_scope=? ORDER BY intent_id LIMIT 501').all(account) as {intent_id:string;owner_id:string}[];
+  if(intents.length>500||receipts.length>500||[...intents,...receipts].some(r=>r.owner_id!==owner||!id(r.intent_id)))return out('UNKNOWN');
+  if(intents.some(r=>!validStoredIntentState(r,now))||!fingerprintTerminalReceiptScope(db,account,owner,now))return out('REVIEW_REQUIRED');
+  const terminal=intents.filter(r=>r.terminal===1);
+  const linked=receipts.map(r=>r.intent_id);
+  if(terminal.some(r=>!linked.includes(r.intent_id)))return out('LEGACY_RECEIPT_MISSING',linked);
+  return out(terminal.length?'LOCAL_RECEIPTS_LINKED':'EMPTY',linked);
+ })();}catch{return out('UNKNOWN');}
+}
