@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import {paperId,paperPremium,paperReason} from './paperManualMutation.js';
-import {enqueueManualPaperReview} from './manualPaperReviewOutbox.js';
+import {enqueueManualPaperReview,assertManualPaperReviewReceipt} from './manualPaperReviewOutbox.js';
 import {readPaperAdmissionSnapshot,standalonePaperRequirement,PAPER_ADMISSION_ROW_LIMIT} from './paperAdmissionSnapshot.js';
 import type {MarginCheckRequest} from '../../types.js';
 
@@ -72,23 +72,26 @@ function settleOpenPaperRows(db:Database.Database,owner:string,rows:CloseRow[],r
    return {row,exitPrice,pnl,timestamp,source:explicitExit===undefined?'STORED_MODELED_MARK' as const:'CALLER_HYPOTHETICAL_PREMIUM' as const};
   });
   const update=db.prepare("UPDATE paper_positions SET status='CLOSED',closed_at=?,exit_price=?,pnl=?,close_reason=? WHERE id=? AND user_id=? AND status='OPEN'");
-  const read=db.prepare("SELECT user_id,status,closed_at,exit_price,pnl,close_reason FROM paper_positions WHERE id=? AND user_id=?");
+  const read=db.prepare("SELECT * FROM paper_positions WHERE id=? AND user_id=?");
   for(const item of calculated){
    if(update.run(timestamp,item.exitPrice,item.pnl,reason,item.row.id,owner).changes!==1)throw Error('PAPER_GROUP_WRITE_UNCONFIRMED');
   }
   if(queueReview){
+   const receipts:ReturnType<typeof enqueueManualPaperReview>[]=[];
    for(const {row,exitPrice,pnl} of calculated){
     if(typeof row.opened_at!=='string'||typeof row.symbol!=='string'||
        (row.stop_loss!=null&&!paperPremium(row.stop_loss)))throw Error('PAPER_REVIEW_RECEIPT_INVALID');
-    enqueueManualPaperReview(db,{id:row.id,userId:owner,openedAt:row.opened_at,symbol:row.symbol,
+    receipts.push(enqueueManualPaperReview(db,{id:row.id,userId:owner,openedAt:row.opened_at,symbol:row.symbol,
       strategyName:typeof row.strategy_name==='string'?row.strategy_name:'Paper Position',
       legLabel:typeof row.leg_label==='string'?row.leg_label:undefined,
-      entryPrice:row.entry_price,stopLoss:typeof row.stop_loss==='number'?row.stop_loss:undefined},exitPrice,pnl,reason,timestamp);
+      entryPrice:row.entry_price,stopLoss:typeof row.stop_loss==='number'?row.stop_loss:undefined},exitPrice,pnl,reason,timestamp));
    }
+   for(const receipt of receipts)assertManualPaperReviewReceipt(db,receipt);
   }
   for(const item of calculated){
    const saved=read.get(item.row.id,owner) as Record<string,unknown>|undefined;
-   if(!saved||saved.user_id!==owner||saved.status!=='CLOSED'||saved.closed_at!==timestamp||saved.exit_price!==item.exitPrice||saved.pnl!==item.pnl||saved.close_reason!==reason)
+   const expected={...item.row,status:'CLOSED',closed_at:timestamp,exit_price:item.exitPrice,pnl:item.pnl,close_reason:reason};
+   if(!saved||Object.entries(expected).some(([k,v])=>saved[k]!==v))
     throw Error('PAPER_GROUP_WRITE_UNCONFIRMED');
   }
  return calculated;
