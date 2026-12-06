@@ -723,6 +723,16 @@ export class MarketFeedEngine {
     return await this.buildAndCacheSnapshot(symbol, expiry);
   }
 
+  /** Read existing cache without changing browser active views or fabricating
+   * a fallback snapshot. Caller separately checks identity and receipt age. */
+  public peekCachedPaperSnapshot(symbol:string,expiry?:string):OptionChainSnapshot|null{
+    const cfg=UNDERLYING_CONFIGS[symbol];
+    if(!cfg)return null;
+    const selected=expiry??cfg.expiries[0];
+    if(!selected)return null;
+    return this.snapshotCache.get(`${symbol}_${selected}`)??null;
+  }
+
   public getSnapshot(symbol: string = 'NIFTY', selectedExpiry?: string): OptionChainSnapshot {
     this.setActiveView(symbol, selectedExpiry);
     const cfg = UNDERLYING_CONFIGS[symbol] || UNDERLYING_CONFIGS.NIFTY;
