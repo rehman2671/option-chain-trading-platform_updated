@@ -86,6 +86,15 @@ export function initDurablePositionalPaperScenario(db:Database.Database){
  tail_hash TEXT NOT NULL,payload_json TEXT NOT NULL,PRIMARY KEY(owner_id,scenario_id))`);
 }
 const find=(db:Database.Database,owner:string,scenarioId:string)=>db.prepare('SELECT revision,tail_hash,payload_json FROM positional_paper_scenario_v1 WHERE owner_id=? AND scenario_id=?').get(owner,scenarioId) as Row|undefined;
+/** Bound owner-only sibling snapshot; do not expose or modify sibling rows.
+ * A trigger or schema fault must not silently change other scenarios. */
+function siblingScenarioFingerprint(db:Database.Database,owner:string,scenarioId:string):string{
+ const rows=db.prepare('SELECT scenario_id,revision,tail_hash,payload_json FROM positional_paper_scenario_v1 WHERE owner_id=? AND scenario_id<>? ORDER BY scenario_id LIMIT 101').all(owner,scenarioId) as (Row&{scenario_id:string})[];
+ if(rows.length>100||rows.some(r=>!id(r.scenario_id)||!units(r.revision)||r.revision>256||
+   typeof r.tail_hash!=='string'||!/^[a-f0-9]{64}$/.test(r.tail_hash)||typeof r.payload_json!=='string'||r.payload_json.length>262144))
+  throw Error('SIBLING_SCENARIO_SNAPSHOT_INVALID');
+ return sha(JSON.stringify(rows));
+}
 function check(s:Scenario,owner:string,scenarioId:string,now:number){
  if(!s||!['1W','2W','4W','8W'].includes(s.horizon)||!['CE','PE'].includes(s.optionType)||!units(s.maxPaidDebitPaise)||s.maxPaidDebitPaise>1e12||
   !validPolicy(s.policy)||!Array.isArray(s.journal?.entries)||!s.journal.entries.length||s.journal.entries.length>256)return null;
@@ -149,6 +158,7 @@ export function createPositionalPaperScenario(db:Database.Database,p:VerifiedPri
  try{return db.transaction(()=>{
   if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
   if(find(db,p.userId,scenarioId))return fail('CONFLICT','SCENARIO_ALREADY_EXISTS');
+  const siblingBefore=siblingScenarioFingerprint(db,p.userId,scenarioId);
   const count=db.prepare('SELECT COUNT(*) AS n FROM positional_paper_scenario_v1 WHERE owner_id=?').get(p.userId) as {n:number};
   if(count.n>=100)return fail('CONFLICT','SCENARIO_LIMIT_REACHED');
   const open={...input.opening,kind:'OPEN_PAPER_NRML',positionId:scenarioId,accountScopeId:scope(p.userId,scenarioId)} as PositionalPaperEvent;
@@ -159,7 +169,8 @@ export function createPositionalPaperScenario(db:Database.Database,p:VerifiedPri
   const payload=JSON.stringify(s);if(payload.length>262144)return fail('INVALID','SCENARIO_TOO_LARGE');
   const w=db.prepare('INSERT INTO positional_paper_scenario_v1 VALUES(?,?,?,?,?)').run(p.userId,scenarioId,v.revision,v.tail,payload);
   const saved=find(db,p.userId,scenarioId);
-  if(w.changes!==1||saved?.payload_json!==payload||saved.revision!==v.revision||saved.tail_hash!==v.tail)throw Error('WRITE_UNCONFIRMED');
+  if(w.changes!==1||saved?.payload_json!==payload||saved.revision!==v.revision||saved.tail_hash!==v.tail||
+    !active(db,p)||siblingScenarioFingerprint(db,p.userId,scenarioId)!==siblingBefore)throw Error('WRITE_UNCONFIRMED');
   return view(s,p.userId,scenarioId,now,open.at);
  }).immediate();}catch{return fail('UNAVAILABLE','SCENARIO_WRITE_UNAVAILABLE');}
 }
@@ -179,13 +190,15 @@ export function appendPositionalPaperScenario(db:Database.Database,p:VerifiedPri
    const prior=replayAdaptivePositionalPaperJournal(s.journal,input.event.at,s.policy,s.sessions);
    if(!['PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'].includes(prior.status))return fail('INVALID','SIMULATED_FILL_REQUIRES_RECONCILED_REVIEW');
   }
+  const siblingBefore=siblingScenarioFingerprint(db,p.userId,scenarioId);
   s.journal=appendAdaptivePositionalPaperEvent(s.journal,input.eventId,input.event);
   const v=check(s,p.userId,scenarioId,now);if(!v)return fail('INVALID','EVENT_REPLAY_REJECTED');
   const payload=JSON.stringify(s);if(payload.length>262144)return fail('INVALID','SCENARIO_TOO_LARGE');
   const w=db.prepare('UPDATE positional_paper_scenario_v1 SET revision=?,tail_hash=?,payload_json=? WHERE owner_id=? AND scenario_id=? AND revision=? AND tail_hash=?')
    .run(v.revision,v.tail,payload,p.userId,scenarioId,row.revision,row.tail_hash);
   const saved=find(db,p.userId,scenarioId);
-  if(w.changes!==1||saved?.payload_json!==payload||saved.revision!==v.revision||saved.tail_hash!==v.tail)throw Error('WRITE_UNCONFIRMED');
+  if(w.changes!==1||saved?.payload_json!==payload||saved.revision!==v.revision||saved.tail_hash!==v.tail||
+    !active(db,p)||siblingScenarioFingerprint(db,p.userId,scenarioId)!==siblingBefore)throw Error('WRITE_UNCONFIRMED');
   return view(s,p.userId,scenarioId,now,input.event.at);
  }).immediate();}catch{return fail('UNAVAILABLE','SCENARIO_WRITE_UNAVAILABLE');}
 }
