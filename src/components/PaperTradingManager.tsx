@@ -27,6 +27,7 @@ import { apiFetch } from '../lib/api.js';
 import { usePollingInterval } from '../lib/usePollingInterval.js';
 import {parsePaperReviewSummary,type PaperReviewSummary} from '../lib/paperReviewSummary.js';
 import {PaperReviewLedgerPanel} from './PaperReviewLedgerPanel.js';
+import {OwnerReviewCoveragePanel} from './OwnerReviewCoveragePanel.js';
 
 interface PaperTradingManagerProps {
   snapshot: OptionChainSnapshot | null;
@@ -273,7 +274,7 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
       </section>
       <section className="bg-slate-900 p-4 rounded-xl border border-slate-800 space-y-3">
         <button type="button" aria-expanded={showReviewLedger} className="text-cyan-300 underline" onClick={()=>setShowReviewLedger(v=>!v)}>{showReviewLedger?'Hide':'Show'} detailed historical settlement receipts</button>
-        {showReviewLedger&&<PaperReviewLedgerPanel/>}
+        {showReviewLedger&&<><PaperReviewLedgerPanel/><OwnerReviewCoveragePanel/></>}
       </section>
       {/* Account Ledger Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">

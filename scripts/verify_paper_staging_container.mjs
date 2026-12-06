@@ -34,6 +34,9 @@ if(health.status!==200||JSON.parse(health.body).mode!=='PRACTICE')
   throw Error('PAPER_CONTAINER_PROVIDER_NOT_PRACTICE');
 const guest=await call('/api/paper-trading/portfolio');
 if(guest.status!==401)throw Error('PAPER_CONTAINER_GUEST_LEDGER_NOT_DENIED');
+for(const route of ['/api/paper-trading/review-ledger','/api/paper-trading/owner-review-coverage']){
+  if((await call(route)).status!==401)throw Error('PAPER_CONTAINER_GUEST_REVIEW_NOT_DENIED');
+}
 const login=await call('/api/auth/login','POST',{email,password});
 if(login.status!==200)throw Error('PAPER_CONTAINER_ADMIN_LOGIN_REJECTED');
 const auth=JSON.parse(login.body);
@@ -44,6 +47,33 @@ const token=auth.token;
 const validPositionId=id=>typeof id==='string'&&/^pos-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
 const broker=await call('/api/upstox/set-token','POST',{accessToken:'FAKE'},token);
 if(broker.status!==403)throw Error('PAPER_CONTAINER_BROKER_TOKEN_ROUTE_OPEN');
+
+// Verify owner-local receipts and materialized coverage on each boot.
+// The bounded background backfill may need one MTM tick after a new close.
+const verifyOwnerReview=async(id)=>{
+ const ledger=await call('/api/paper-trading/review-ledger?limit=20&offset=0','GET',undefined,token);
+ if(ledger.status!==200)throw Error('PAPER_CONTAINER_OWNER_RECEIPT_LEDGER_UNAVAILABLE');
+ const l=JSON.parse(ledger.body);
+ const flags=x=>x.legacyReviewOwnerCertified===false&&x.brokerFillVerified===false&&x.feesVerified===false&&x.orderAuthorized===false&&x.capitalReleaseAuthorized===false;
+ if(l.source!=='LOCAL_MODELED_SETTLEMENT_RECEIPTS'||l.status!=='LOCAL_LEDGER'||!flags(l)||
+    l.totalRows!==1||!Array.isArray(l.items)||l.items.length!==1||l.items[0].positionId!==id||
+    l.items[0].entryPrice!==100||l.items[0].exitPrice!==110)
+  throw Error('PAPER_CONTAINER_OWNER_RECEIPT_MISMATCH');
+ for(let i=0;i<8;i++){
+  const response=await call('/api/paper-trading/owner-review-coverage','GET',undefined,token);
+  if(response.status!==200)throw Error('PAPER_CONTAINER_OWNER_COVERAGE_UNAVAILABLE:'+response.status);
+  const c=JSON.parse(response.body);
+  if(c.source!=='LOCAL_MODELED_REVIEW_PROJECTION'||!flags(c)||c.receiptCount!==1||
+     c.conflictCount!==0||c.orphanCount!==0)
+   throw Error('PAPER_CONTAINER_OWNER_COVERAGE_MISMATCH');
+  if(c.status==='LOCAL_COVERAGE_COMPLETE'&&c.matchingCount===1&&c.missingCount===0)return;
+  if(c.status!=='INCOMPLETE'||c.matchingCount!==0||c.missingCount!==1)
+   throw Error('PAPER_CONTAINER_OWNER_COVERAGE_INVALID_STATE');
+  if(i<7)await new Promise(resolve=>setTimeout(resolve,2000));
+ }
+ throw Error('PAPER_CONTAINER_OWNER_BACKFILL_NOT_OBSERVED');
+};
+
 if(existsSync(resultPath)){
   const id=readFileSync(resultPath,'utf8').trim();
   if(!validPositionId(id))throw Error('PAPER_CONTAINER_INVALID_PERSISTED_TEST_ID');
@@ -51,6 +81,7 @@ if(existsSync(resultPath)){
   if(p.status!==200||
      !JSON.parse(p.body).closedPositions.some(x=>x.id===id&&x.status==='CLOSED'))
     throw Error('PAPER_CONTAINER_RESTART_LOST_PAPER_CLOSE_LEDGER');
+  await verifyOwnerReview(id);
   console.log('PAPER_CONTAINER_RESTART_PERSISTENCE_SUCCESS: original simulated closed position retained');
 }else{
   const open=await call('/api/paper-trading/start','POST',{
@@ -72,6 +103,7 @@ if(existsSync(resultPath)){
   if(!result.success||!result.portfolio.closedPositions.some(
     x=>x.id===id&&x.status==='CLOSED'))
     throw Error('PAPER_CONTAINER_CLOSE_LEDGER_NOT_RECORDED');
+  await verifyOwnerReview(id);
   writeFileSync(resultPath,id,{mode:0o600,flag:'wx'});
   console.log('PAPER_CONTAINER_FIRST_BOOT_SUCCESS: anonymous deny, admin paper buy/close, broker deny');
 }
