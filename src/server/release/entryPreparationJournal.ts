@@ -122,8 +122,14 @@ export function prepareEntryJournal(db:Database.Database,x:PreparationInput,now:
  * Unknown/contradictory broker evidence cannot authorize retry or release.
  * Even a terminal fill or zero-fill report does not certify account exposure. */
 export function recordPreparedEntryEvidence(db:Database.Database,i:DurableIntent,orderId:string,detail:unknown,trades:unknown,now:number):Result{
-  if(!i)return result('DENIED','INVALID_INTENT');
+  if(!i||!identifier(i.accountScope)||!identifier(i.ownerId)||!identifier(i.intentId)||!Number.isSafeInteger(now)||now<=0)return result('DENIED','INVALID_INTENT');
   try{return db.transaction(()=>{
+    const original=readAccountSnapshot(db,i.accountScope,now);
+    const originalIntent=original?.intents.find(r=>r.intent_id===i.intentId);
+    const originalReserve=original?.reservations.find(r=>r.intent_id===i.intentId);
+    if(!original||!originalIntent||!originalReserve||originalIntent.owner_id!==i.ownerId||originalReserve.owner_id!==i.ownerId||
+       originalReserve.created_at>originalIntent.observed_at||(originalIntent.state!=='CLAIMED_UNRESOLVED'&&originalReserve.state!=='UNKNOWN'))
+      throw Error('EVIDENCE_TARGET_UNCONFIRMED');
     const held=reservation(db,i);
     if(!held||held.owner_id!==i.ownerId||!['HELD','UNKNOWN'].includes(held.state))throw Error('RESERVATION_NOT_CONFIRMED');
     const persisted=db.prepare('SELECT owner_id,instrument_key,product,side,quantity,tag FROM execution_intent_v1 WHERE account_scope=? AND intent_id=?').get(i.accountScope,i.intentId) as
@@ -131,7 +137,18 @@ export function recordPreparedEntryEvidence(db:Database.Database,i:DurableIntent
     if(!persisted||persisted.owner_id!==i.ownerId||persisted.instrument_key!==i.instrumentKey||persisted.product!==i.product||
        persisted.side!==i.side||persisted.quantity!==i.quantity||persisted.tag!==i.tag)throw Error('INTENT_IDENTITY_UNCONFIRMED');
     const recorded=recordIntentEvidence(db,i,orderId,detail,trades,now);
+    const intermediate=readAccountSnapshot(db,i.accountScope,now);
+    const observed=intermediate?.intents.find(r=>r.intent_id===i.intentId);
+    if(!intermediate||!observed||!sameSnapshot(withoutIntent(original,i.intentId),withoutIntent(intermediate,i.intentId))||
+       JSON.stringify(original.reservations)!==JSON.stringify(intermediate.reservations)||
+       observed.owner_id!==originalIntent.owner_id||observed.instrument_key!==originalIntent.instrument_key||
+       observed.product!==originalIntent.product||observed.side!==originalIntent.side||observed.quantity!==originalIntent.quantity||observed.tag!==originalIntent.tag||
+       (recorded.status==='RECORDED'?(observed.broker_order_id!==orderId||observed.observed_at!==now||observed.state==='CLAIMED_UNRESOLVED'):
+         JSON.stringify(observed)!==JSON.stringify(originalIntent)))throw Error('EVIDENCE_READBACK_UNCONFIRMED');
     if(!markReservationUnknown(db,i.accountScope,i.ownerId,i.intentId))throw Error('RESERVATION_RETENTION_UNCONFIRMED');
+    const final=readAccountSnapshot(db,i.accountScope,now);
+    const expected:AccountSnapshot={intents:intermediate.intents,reservations:original.reservations.map(r=>r.intent_id===i.intentId?{...r,state:'UNKNOWN'}:r)};
+    if(!final||!sameSnapshot(final,expected))throw Error('EVIDENCE_RETENTION_READBACK_UNCONFIRMED');
     if(recorded.status==='DENIED')return result('DENIED','UNRESOLVED_EVIDENCE_CAPITAL_RETAINED');
     if(recorded.status==='REPLAY')return result('REPLAY','Previously recorded evidence; capital retained');
     return result('RECORDED','Local broker evidence recorded; capital retained pending independent reconciliation');
