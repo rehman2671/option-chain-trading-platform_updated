@@ -7,7 +7,7 @@ const page={snapshotHash:hash,source:'LOCAL_MODELED_SETTLEMENT_RECEIPTS',status:
 test('detailed receipt parser accepts zero exit and signed modeled gross P&L',()=>{
  assert.deepEqual(parsePaperReviewLedger(page,20,0),{items:[row],totalRows:1,hasMore:false,snapshotHash:hash});
  assert.deepEqual(parsePaperReviewLedger({...page,totalRows:0,items:[]},20,0),{items:[],totalRows:0,hasMore:false,snapshotHash:hash});
- assert.deepEqual(parsePaperReviewLedger({...page,items:[]},20,20),{items:[],totalRows:1,hasMore:false});
+ assert.deepEqual(parsePaperReviewLedger({...page,items:[]},20,20),{items:[],totalRows:1,hasMore:false,snapshotHash:hash});
 });
 test('detailed receipt parser refuses malformed pagination and incomplete pages',()=>{
  for(const raw of [{...page,hasMore:true},{...page,totalRows:2},{...page,totalRows:1001},{...page,items:[]},{...page,totalRows:'1'},{...page,status:'UNAVAILABLE'}])assert.equal(parsePaperReviewLedger(raw,20,0),null);
