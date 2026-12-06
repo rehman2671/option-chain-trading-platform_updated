@@ -19,7 +19,7 @@ import type {NativePaperQuoteProvider} from './src/server/engine/ema15m/nativePa
 import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.js';
 import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLeg} from './src/server/engine/paperManualMutation.js';
 import {manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvidence.js';
-import {applyVerifiedManualPaperMark} from './src/server/engine/verifiedManualPaperMark.js';
+import {applyVerifiedManualPaperMark,applyVerifiedManualPaperGroup} from './src/server/engine/verifiedManualPaperMark.js';
 import {readBoundedPaperMtmPage} from './src/server/engine/boundedPaperMtmPage.js';
 import {pruneOrphanPaperMarkWatermarks} from './src/server/engine/paperMarkWatermarkMaintenance.js';
 import {deliverManualPaperReviews,inspectOwnerPaperReviewReceipts,readOwnerPaperReviewLedger,backfillOwnerModeledPaperReviews,inspectOwnerModeledReviewCoverage} from './src/server/engine/manualPaperReviewOutbox.js';
@@ -169,8 +169,19 @@ function updatePaperPositionsMTM(targetUserId?: string | null) {
   // do not treat a partial owner refresh as a complete portfolio mutation.
   else if(!page.complete)return;
   const openPositions=page.positions;
+  const processedGroups=new Set<string>();
   for(const pos of openPositions){
     try{
+      if(pos.strategyGroupId&&pos.userId){
+        const key=JSON.stringify([pos.userId,pos.strategyGroupId]);
+        if(processedGroups.has(key))continue;
+        processedGroups.add(key);
+        applyVerifiedManualPaperGroup(db,pos.userId,pos.strategyGroupId,p=>{
+          const expiry=manualPaperSnapshotExpiry(p);
+          return expiry===null?null:globalMarketFeed.peekCachedPaperSnapshot(p.symbol,expiry);
+        },Date.now());
+        continue;
+      }
       const expiry=manualPaperSnapshotExpiry(pos);
       if(expiry===null)continue;
       applyVerifiedManualPaperMark(db,pos,globalMarketFeed.peekCachedPaperSnapshot(pos.symbol,expiry),Date.now());

@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import type {PaperPosition,OptionChainSnapshot,OptionContract} from '../../types.js';
-import {applyVerifiedManualPaperMark} from '../engine/verifiedManualPaperMark.js';
+import {applyVerifiedManualPaperMark,applyVerifiedManualPaperGroup} from '../engine/verifiedManualPaperMark.js';
 const now=Date.parse('2026-12-07T10:00:00+05:30');
 const pos:PaperPosition={id:'leg',userId:'owner-a',symbol:'NIFTY',strategyName:'paper',strikePrice:25000,type:'CE',action:'BUY',quantity:50,lotSize:50,
  entryPrice:100,currentPrice:100,pnl:0,pnlPercent:0,status:'OPEN',openedAt:'2026-12-01T10:00:00+05:30',expiry:'2026-12-24',stopLoss:80,targetPrice:130};
@@ -88,5 +88,64 @@ test('unconfirmed durable review receipt rolls back automatic settlement and wat
   assert.equal(db.prepare('SELECT status FROM paper_positions').pluck().get(),'OPEN');
   assert.equal(db.prepare('SELECT received_ms FROM manual_paper_mark_watermark_v1').pluck().get(),now);
   assert.equal(db.prepare('SELECT COUNT(*) FROM manual_paper_review_outbox_v1').pluck().get(),0);
+ }finally{db.close();}
+});
+
+function groupFixture(){
+ const db=fixture();
+ db.exec("ALTER TABLE paper_positions ADD COLUMN strategy_group_id TEXT; ALTER TABLE paper_positions ADD COLUMN strategy_name TEXT; ALTER TABLE paper_positions ADD COLUMN leg_label TEXT; ALTER TABLE paper_positions ADD COLUMN lot_size INTEGER");
+ db.exec("UPDATE paper_positions SET strategy_group_id='g',strategy_name='paper',lot_size=50");
+ db.exec("INSERT INTO paper_positions SELECT 'leg-b',user_id,symbol,expiry,strike_price,'PE','SELL',quantity,entry_price,current_price,pnl,opened_at,200,50,status,closed_at,exit_price,close_reason,strategy_group_id,strategy_name,leg_label,lot_size FROM paper_positions WHERE id='leg'");
+ return db;
+}
+test('practice group automatic exit closes all remaining legs and receipts at exact fresh modeled premiums',()=>{
+ const db=groupFixture();try{
+  const r=applyVerifiedManualPaperGroup(db,'owner-a','g',()=>chain(75),now);
+  assert.equal(r.status,'CLOSED');assert.equal(r.closedCount,2);
+  assert.deepEqual(db.prepare('SELECT id,status,pnl,close_reason FROM paper_positions ORDER BY id').all(),[
+   {id:'leg',status:'CLOSED',pnl:-1250,close_reason:'Group Stop Loss Hit'},
+   {id:'leg-b',status:'CLOSED',pnl:1250,close_reason:'Group Stop Loss Hit'}]);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM manual_paper_review_outbox_v1').pluck().get(),2);
+  assert.equal(applyVerifiedManualPaperGroup(db,'owner-a','g',()=>chain(75),now).status,'SKIPPED');
+ }finally{db.close();}
+});
+test('missing or mixed indicative group evidence cannot close any leg',()=>{
+ const db=groupFixture();try{
+  assert.equal(applyVerifiedManualPaperGroup(db,'owner-a','g',p=>p.id==='leg'?chain(75):null,now).status,'SKIPPED');
+  assert.equal(applyVerifiedManualPaperGroup(db,'owner-a','g',p=>chain(75,p.id==='leg'?'PRACTICE':'LIVE'),now).status,'SKIPPED');
+  assert.equal(db.prepare("SELECT COUNT(*) FROM paper_positions WHERE status='OPEN'").pluck().get(),2);
+ }finally{db.close();}
+});
+test('later group leg write failure rolls back earlier close, watermarks and receipts',()=>{
+ const db=groupFixture();try{
+  db.exec("CREATE TRIGGER ignore_second BEFORE UPDATE ON paper_positions WHEN NEW.id='leg-b' BEGIN SELECT RAISE(IGNORE); END");
+  assert.equal(applyVerifiedManualPaperGroup(db,'owner-a','g',()=>chain(75),now).status,'UNAVAILABLE');
+  assert.equal(db.prepare("SELECT COUNT(*) FROM paper_positions WHERE status='OPEN'").pluck().get(),2);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('manual_paper_review_outbox_v1','manual_paper_mark_watermark_v1')").pluck().get(),0);
+ }finally{db.close();}
+});
+test('group close refuses stale leg watermark and rolls back other leg',()=>{
+ const db=groupFixture();try{
+  db.exec("CREATE TABLE manual_paper_mark_watermark_v1(owner_id TEXT,position_id TEXT,opened_at TEXT,received_ms INTEGER,PRIMARY KEY(owner_id,position_id,opened_at))");
+  db.prepare('INSERT INTO manual_paper_mark_watermark_v1 VALUES(?,?,?,?)').run('owner-a','leg-b',pos.openedAt,now);
+  assert.equal(applyVerifiedManualPaperGroup(db,'owner-a','g',()=>chain(75),now).status,'UNAVAILABLE');
+  assert.equal(db.prepare("SELECT COUNT(*) FROM paper_positions WHERE status='OPEN'").pluck().get(),2);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM manual_paper_mark_watermark_v1').pluck().get(),1);
+ }finally{db.close();}
+});
+test('group settlement preserves prior manual closed member and isolates owner',()=>{
+ const db=groupFixture();try{
+  db.exec("UPDATE paper_positions SET status='CLOSED',pnl=7 WHERE id='leg-b'");
+  assert.equal(applyVerifiedManualPaperGroup(db,'owner-b','g',()=>chain(75),now).status,'SKIPPED');
+  assert.equal(applyVerifiedManualPaperGroup(db,'owner-a','g',()=>chain(75),now).closedCount,1);
+  assert.equal(db.prepare("SELECT pnl FROM paper_positions WHERE id='leg-b'").pluck().get(),7);
+ }finally{db.close();}
+});
+
+test('singleton group retains existing per-leg automatic reason and group id equal to leg id is supported',()=>{
+ const db=groupFixture();try{
+  db.exec("DELETE FROM paper_positions WHERE id='leg-b'; UPDATE paper_positions SET strategy_group_id='leg'");
+  assert.equal(applyVerifiedManualPaperGroup(db,'owner-a','leg',()=>chain(75),now).closedCount,1);
+  assert.equal(db.prepare('SELECT close_reason FROM paper_positions').pluck().get(),'Stop Loss Hit');
  }finally{db.close();}
 });
