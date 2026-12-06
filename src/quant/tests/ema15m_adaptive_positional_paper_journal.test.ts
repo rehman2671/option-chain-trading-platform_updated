@@ -340,3 +340,41 @@ it('rejects hypothetical fills on a declared session after contract expiry',()=>
  const extended=[...sessions,{sessionDate:'2026-12-01',openAt:'2026-12-01T03:45:00Z',closeAt:'2026-12-01T10:00:00Z',sourceRecordId:'FIXTURE_AFTER_EXPIRY'}];
  assert.equal(audit(j,'2026-12-01T04:00:01Z',policy,extended).status,'INVALID_JOURNAL');
 });
+
+it('withdraws only the unfilled paper review and requires a new request identity',()=>{
+ let j=evidence();
+ j=add(j,'req',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,13),requestId:'X',quantity:130,reason:'TEST'});
+ j=add(j,'withdraw',{kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN',at:iso(16,14),requestId:'X',reason:'OPERATOR_WITHDRAWN'});
+ const result=audit(j,iso(16,14));
+ assert.equal(result.openExitRequestQuantity,0);
+ assert.equal(result.paperRemainingQuantity,130);
+ assert.equal(result.orderInstruction,null);
+ assert.equal(result.executionAuthorized,false);
+ const duplicate=add(j,'reuse',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,15),requestId:'X',quantity:130,reason:'TEST'});
+ assert.equal(audit(duplicate,iso(16,15)).status,'INVALID_JOURNAL');
+ const next=add(j,'new',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,15),requestId:'Y',quantity:130,reason:'TEST'});
+ assert.equal(audit(next,iso(16,15)).status,'PAPER_EXIT_REVIEW_PENDING');
+});
+it('rejects unknown or duplicate withdrawals without changing paper quantity',()=>{
+ let j=evidence();
+ const unknown=add(j,'unknown',{kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN',at:iso(16,12),requestId:'X',reason:'STALE_REVIEW'});
+ assert.equal(audit(unknown,iso(16,12)).status,'INVALID_JOURNAL');
+ j=add(j,'req',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,13),requestId:'X',quantity:130,reason:'TEST'});
+ const wrong=add(j,'wrong',{kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN',at:iso(16,14),requestId:'Y',reason:'STALE_REVIEW'});
+ assert.equal(audit(wrong,iso(16,14)).status,'INVALID_JOURNAL');
+ j=add(j,'withdraw',{kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN',at:iso(16,14),requestId:'X',reason:'STALE_REVIEW'});
+ const duplicate=add(j,'dup',{kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN',at:iso(16,15),requestId:'X',reason:'STALE_REVIEW'});
+ assert.equal(audit(duplicate,iso(16,15)).status,'INVALID_JOURNAL');
+});
+it('replacement review cannot reuse the previous request quote or old request ID',()=>{
+ let j=evidence();
+ j=add(j,'req',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,13),requestId:'X',quantity:130,reason:'TEST'});
+ j=add(j,'q2',{kind:'OPTION_L1_OBSERVED',at:iso(16,14),quote:bid(iso(16,14))});
+ j=add(j,'withdraw',{kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN',at:iso(16,14),requestId:'X',reason:'STALE_REVIEW'});
+ j=add(j,'new',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,15),requestId:'Y',quantity:130,reason:'TEST'});
+ const stale=add(j,'fill',{kind:'SIMULATED_EXIT_FILL',at:iso(16,15),requestId:'Y',quantity:130,quoteObservedAt:iso(16,14),bid:105});
+ assert.equal(audit(stale,iso(16,15)).status,'INVALID_JOURNAL');
+ j=add(j,'q3',{kind:'OPTION_L1_OBSERVED',at:iso(16,16),quote:bid(iso(16,16))});
+ const old=add(j,'oldfill',{kind:'SIMULATED_EXIT_FILL',at:iso(16,16),requestId:'X',quantity:130,quoteObservedAt:iso(16,16),bid:105});
+ assert.equal(audit(old,iso(16,16)).status,'INVALID_JOURNAL');
+});
