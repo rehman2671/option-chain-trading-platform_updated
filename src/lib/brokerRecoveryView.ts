@@ -2,7 +2,8 @@ export interface RecoveryItemView{
  intentId:string;intentState:string|null;filledQuantity:number|null;reservedPaise:number|null;reservationState:string|null;
  disposition:'RECONCILIATION_REQUIRED'|'TERMINAL_REVIEW_REQUIRED'|'ORPHAN_REVIEW_REQUIRED';
 }
-export interface RecoveryView{status:'EMPTY'|'UNKNOWN'|'REVIEW_REQUIRED';items:RecoveryItemView[]}
+export type NativeReceiptRecoveryStatus='EMPTY'|'LOCAL_RECEIPT_MATCHED'|'LEGACY_RECEIPT_MISSING'|'REVIEW_REQUIRED'|'UNKNOWN';
+export interface RecoveryView{status:'EMPTY'|'UNKNOWN'|'REVIEW_REQUIRED';items:RecoveryItemView[];nativeReceiptStatus:NativeReceiptRecoveryStatus}
 const object=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const states=['CLAIMED_UNRESOLVED','ACKNOWLEDGED','PARTIAL_OPEN','FILLED','TERMINAL_PARTIAL','TERMINAL_NO_FILL'];
 const stateOrNull=(v:unknown):v is string|null=>v===null||typeof v==='string'&&states.includes(v);
@@ -44,7 +45,14 @@ export function parseRecoveryResponse(raw:unknown):RecoveryView|null{
   if(total>BigInt(Number.MAX_SAFE_INTEGER))return null;
   items.push(item);
  }
- return {status:raw.status,items};
+ let nativeReceiptStatus:NativeReceiptRecoveryStatus='UNKNOWN';
+ if(raw.nativeReceiptRecovery!==undefined){
+  const d=raw.nativeReceiptRecovery;
+  if(!object(d)||d.orderAuthorized!==false||d.capitalReleaseAuthorized!==false||d.retryAuthorized!==false||d.accountFlatCertified!==false)return null;
+  if(d.status!=='EMPTY'&&d.status!=='LOCAL_RECEIPT_MATCHED'&&d.status!=='LEGACY_RECEIPT_MISSING'&&d.status!=='REVIEW_REQUIRED'&&d.status!=='UNKNOWN')return null;
+  nativeReceiptStatus=d.status;
+ }
+ return {status:raw.status,items,nativeReceiptStatus};
 }
 
 export function parseRecoveryAction(raw:unknown,kind:'reconcile'|'capital-review'):{status:string;message:string}|null{
