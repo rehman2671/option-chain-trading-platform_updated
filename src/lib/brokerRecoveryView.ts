@@ -23,7 +23,7 @@ function coherent(r:RecoveryItemView):boolean{
 /** UI affordances only; server must independently reauthenticate and revalidate. */
 export function recoveryActionEligibility(r:RecoveryItemView,view?:RecoveryView){
  const reconcile=coherent(r)&&r.disposition!=='ORPHAN_REVIEW_REQUIRED';
- return {reconcile,capitalReview:reconcile&&(!view||view.linkedTerminalIntentIds.includes(r.intentId))&&r.intentState==='TERMINAL_NO_FILL'&&r.filledQuantity===0&&r.reservationState==='UNKNOWN'};
+ return {reconcile,capitalReview:reconcile&&(view?.linkedTerminalIntentIds.includes(r.intentId)===true)&&r.intentState==='TERMINAL_NO_FILL'&&r.filledQuantity===0&&r.reservationState==='UNKNOWN'};
 }
 const qty=(v:unknown):v is number|null=>v===null||(typeof v==='number'&&Number.isSafeInteger(v)&&v>=0);
 export function parseRecoveryResponse(raw:unknown):RecoveryView|null{
