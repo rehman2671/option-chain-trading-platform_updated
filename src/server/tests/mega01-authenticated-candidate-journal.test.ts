@@ -1,3 +1,4 @@
+import {greekBatchSigningBytes} from '../release/signedGreekEvidence.js';
 import {generateKeyPairSync,sign} from 'node:crypto';
 import {recordSignedEquityObservation,equityObservationSigningBytes} from '../release/signedEquityObservation.js';
 import {prepareFromNativeCandidateReads,type NativeCandidatePreparationProvider,type NativeCandidatePreparationInput} from '../release/nativeCandidatePreparationCoordinator.js';
@@ -158,7 +159,7 @@ test('candidate replay preserves exact journal and remains nonauthorizing',()=>e
 }));
 
 async function nativeFixture(fn:(db:Database.Database,provider:NativeCandidatePreparationProvider,input:NativeCandidatePreparationInput)=>Promise<void>){
- const db=new Database(':memory:');const a=process.env.BROKER_PREPARATION_OWNER_MAP,b=process.env.BROKER_PREPARATION_RISK_POLICY,k=process.env.BROKER_EQUITY_ISSUER_KEYS;
+ const db=new Database(':memory:');const a=process.env.BROKER_PREPARATION_OWNER_MAP,b=process.env.BROKER_PREPARATION_RISK_POLICY,k=process.env.BROKER_EQUITY_ISSUER_KEYS,g=process.env.BROKER_GREEK_ISSUER_KEYS;
  try{
   process.env.BROKER_PREPARATION_OWNER_MAP=mapping;process.env.BROKER_PREPARATION_RISK_POLICY=rawPolicy;
   init(db);
@@ -169,15 +170,21 @@ async function nativeFixture(fn:(db:Database.Database,provider:NativeCandidatePr
   const equity={accountId:'account-a',ownerId:'owner-a',issuerId:'test-issuer',sequence:1,observedAt:now,adjustedEquityPaise:30000000,basis:'FLOW_ADJUSTED_EQUITY_PAISE_V1' as const};
   assert.equal(recordSignedEquityObservation(db,principal,connection,{...equity,signature:sign(null,equityObservationSigningBytes(equity),keys.privateKey).toString('base64url')},now).status,'RECORDED');
   const x=candidate();
+  const greekKeys=generateKeyPairSync('ed25519');
+  process.env.BROKER_GREEK_ISSUER_KEYS=JSON.stringify([{accountId:'account-a',issuerId:'test-greek',publicKeyPem:greekKeys.publicKey.export({type:'spki',format:'pem'})}]);
+  const greek={accountId:'account-a',ownerId:'owner-a',authEpoch:3,sessionVersion:2,issuerId:'test-greek',observedAt:now,
+   convention:'PER_UNIT_PER_POINT_PER_DAY_PER_IV_POINT' as const,marks:[x.risk.candidateMark]};
+  const greekBatch={...greek,signature:sign(null,greekBatchSigningBytes(greek),greekKeys.privateKey).toString('base64url')};
   const provider:NativeCandidatePreparationProvider={getLiveConnectionStatus:()=>({isConnected:true,userId:'account-a'}),getBrokerAuthEpoch:()=>3,
    getExactListedOptionEvidence:async r=>{assert.deepEqual(r,x.listing.request);return x.listing},
    getBoundBrokerEntryEvidence:async i=>{assert.deepEqual(i,x.risk.expected);return x.risk.broker}};
   const input:NativeCandidatePreparationInput={intentId:x.intentId,tag:x.tag,instrumentKey:x.risk.expected.instrumentKey,quantity:65,product:'D',
-   underlying:'NIFTY',optionType:'CE',strike:25000,expiry:'2026-12-31',limitPricePaise:5000,currentMarks:[],candidateMark:x.risk.candidateMark};
+   underlying:'NIFTY',optionType:'CE',strike:25000,expiry:'2026-12-31',limitPricePaise:5000,greekBatch};
   await fn(db,provider,input);
  }finally{db.close();if(a===undefined)delete process.env.BROKER_PREPARATION_OWNER_MAP;else process.env.BROKER_PREPARATION_OWNER_MAP=a;
   if(b===undefined)delete process.env.BROKER_PREPARATION_RISK_POLICY;else process.env.BROKER_PREPARATION_RISK_POLICY=b;
-  if(k===undefined)delete process.env.BROKER_EQUITY_ISSUER_KEYS;else process.env.BROKER_EQUITY_ISSUER_KEYS=k;}
+  if(k===undefined)delete process.env.BROKER_EQUITY_ISSUER_KEYS;else process.env.BROKER_EQUITY_ISSUER_KEYS=k;
+  if(g===undefined)delete process.env.BROKER_GREEK_ISSUER_KEYS;else process.env.BROKER_GREEK_ISSUER_KEYS=g;}
 }
 const nativeClock=()=>{let n=0;return ()=>now+Math.min(n++,1)};
 test('native coordinator obtains pinned broker reads and records non-dispatch candidate atomically',()=>nativeFixture(async(db,p,x)=>{
@@ -262,4 +269,21 @@ test('native candidate rejects stale signed equity without refreshing local draw
  let calls=0;p.getBoundBrokerEntryEvidence=async()=>{calls++;return null};
  assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,()=>now+15001)).status,'DENIED');
  assert.equal(calls,0);assert.deepEqual(counts(db),[0,0,0]);
+}));
+
+test('native coordinator rejects tampered Greek batch before broker reads',()=>nativeFixture(async(db,p,x)=>{
+ const tampered={...x,greekBatch:{...x.greekBatch,marks:x.greekBatch.marks.map(m=>({...m,delta:.1}))}};
+ let calls=0;p.getBoundBrokerEntryEvidence=async()=>{calls++;return null};p.getExactListedOptionEvidence=async()=>{calls++;return null};
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,tampered,nativeClock())).reason,'SIGNED_GREEK_EVIDENCE_REQUIRED');
+ assert.equal(calls,0);assert.deepEqual(counts(db),[0,0,0]);
+}));
+test('native coordinator requires Greeks for every broker-reported active contract',()=>nativeFixture(async(db,p,x)=>{
+ const c=candidate();p.getBoundBrokerEntryEvidence=async()=>({...c.risk.broker,reportedOptionPositions:[{instrumentKey:'NSE_FO|999',product:'D',netQuantity:65}]});
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).reason,'SIGNED_GREEK_EVIDENCE_CHANGED_OR_INCOMPLETE');
+ assert.deepEqual(counts(db),[0,0,0]);
+}));
+test('native coordinator rejects Greek issuer trust revoked during broker reads',()=>nativeFixture(async(db,p,x)=>{
+ const c=candidate();p.getBoundBrokerEntryEvidence=async()=>{delete process.env.BROKER_GREEK_ISSUER_KEYS;return c.risk.broker};
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).reason,'SIGNED_GREEK_EVIDENCE_CHANGED_OR_INCOMPLETE');
+ assert.deepEqual(counts(db),[0,0,0]);
 }));
