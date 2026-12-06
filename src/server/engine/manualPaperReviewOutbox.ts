@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import {createHash} from 'node:crypto';
 import {paperId,paperPremium,paperReason} from './paperManualMutation.js';
 import type {PaperPosition} from '../../types.js';
 export const PAPER_REVIEW_DELIVERY_LIMIT=20;
@@ -93,5 +94,30 @@ export function inspectOwnerPaperReviewReceipts(db:Database.Database,owner:strin
   if(rows.length>1000||rows.some(r=>r.owner_id!==owner||!valid(r)))return unavailable();
   const pendingCount=rows.filter(r=>r.state==='PENDING').length;
   return {...flags,status:rows.length?'LOCAL_RECEIPTS_PRESENT' as const:'EMPTY' as const,receiptCount:rows.length,pendingCount,matchingLegacyReviewCount:rows.length-pendingCount};
+ })();}catch{return unavailable();}
+}
+
+/** Owner-scoped canonical modeled settlement history derived from durable
+ * receipts, without joining or assigning ownership to legacy global reviews.
+ * Optional snapshot hash fences cross-request pagination; no historical cache. */
+export function readOwnerPaperReviewLedger(db:Database.Database,owner:string,limit=20,offset=0,expectedSnapshot?:string){
+ const flags={source:'LOCAL_MODELED_SETTLEMENT_RECEIPTS' as const,legacyReviewOwnerCertified:false as const,
+ brokerFillVerified:false as const,feesVerified:false as const,orderAuthorized:false as const,capitalReleaseAuthorized:false as const};
+ const unavailable=()=>({...flags,status:'UNAVAILABLE' as const,items:null,totalRows:null,hasMore:null,snapshotHash:null});
+ if(!paperId(owner)||owner==='GLOBAL'||!Number.isSafeInteger(limit)||limit<1||limit>100||
+ !Number.isSafeInteger(offset)||offset<0||offset>1000||
+ (expectedSnapshot!==undefined&&(typeof expectedSnapshot!=='string'||!/^[a-f0-9]{64}$/.test(expectedSnapshot))))return unavailable();
+ try{return db.transaction(()=>{
+  const rows=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='manual_paper_review_outbox_v1'").get()?
+   db.prepare('SELECT * FROM manual_paper_review_outbox_v1 WHERE owner_id=? ORDER BY position_id,opened_at LIMIT 1001').all(owner) as Receipt[]:[];
+  if(rows.length>1000||rows.some(r=>r.owner_id!==owner||!valid(r)))return unavailable();
+  rows.sort((a,b)=>Date.parse(b.closed_at)-Date.parse(a.closed_at)||a.position_id.localeCompare(b.position_id)||a.opened_at.localeCompare(b.opened_at));
+  const snapshotHash=createHash('sha256').update(JSON.stringify(['paper-review-ledger-v1',owner,rows.map(r=>[r.position_id,r.opened_at,r.closed_at,r.symbol,r.strategy_name,r.leg_label,r.entry_price,r.stop_loss,r.exit_price,r.pnl,r.reason,r.state])])).digest('hex');
+  if(expectedSnapshot!==undefined&&expectedSnapshot!==snapshotHash)
+   return {...flags,status:'SNAPSHOT_CHANGED' as const,items:null,totalRows:null,hasMore:null,snapshotHash:null};
+  const items=rows.slice(offset,offset+limit).map(r=>({positionId:r.position_id,openedAt:r.opened_at,closedAt:r.closed_at,
+   symbol:r.symbol,strategyName:r.strategy_name,legLabel:r.leg_label,entryPrice:r.entry_price,exitPrice:r.exit_price,
+   modeledGrossPnl:r.pnl,reason:r.reason,historicalReviewState:r.state==='PENDING'?'PENDING' as const:'MATCHING_REVIEW_PRESENT' as const}));
+  return {...flags,status:'LOCAL_LEDGER' as const,items,totalRows:rows.length,hasMore:offset+items.length<rows.length,snapshotHash};
  })();}catch{return unavailable();}
 }

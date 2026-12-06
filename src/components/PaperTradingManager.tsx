@@ -26,6 +26,7 @@ import {
 import { apiFetch } from '../lib/api.js';
 import { usePollingInterval } from '../lib/usePollingInterval.js';
 import {parsePaperReviewSummary,type PaperReviewSummary} from '../lib/paperReviewSummary.js';
+import {PaperReviewLedgerPanel} from './PaperReviewLedgerPanel.js';
 
 interface PaperTradingManagerProps {
   snapshot: OptionChainSnapshot | null;
@@ -64,6 +65,7 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
   const [portfolioError,setPortfolioError]=useState(false);
   const portfolioRequest=useRef(0);
   const [reviewSummary,setReviewSummary]=useState<PaperReviewSummary|null>(null);
+  const [showReviewLedger,setShowReviewLedger]=useState(false);
   const reviewRequest=useRef<AbortController|null>(null);
   const reviewMounted=useRef(false);
   useEffect(()=>{reviewMounted.current=true;return ()=>{reviewMounted.current=false;reviewRequest.current?.abort();reviewRequest.current=null;};},[]);
@@ -268,6 +270,10 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
           <div>Historical matching review state: <strong>{reviewSummary.matchingLegacyReviewCount}</strong></div>
         </div>:<p role="status" className="text-amber-300">Local review receipt summary unavailable or not yet loaded.</p>}
         <p className="text-slate-400">Receipts survive portfolio reset. Historical matching state does not certify current review existence, owner of the legacy quant review, broker fills, or capital release.</p>
+      </section>
+      <section className="bg-slate-900 p-4 rounded-xl border border-slate-800 space-y-3">
+        <button type="button" aria-expanded={showReviewLedger} className="text-cyan-300 underline" onClick={()=>setShowReviewLedger(v=>!v)}>{showReviewLedger?'Hide':'Show'} detailed historical settlement receipts</button>
+        {showReviewLedger&&<PaperReviewLedgerPanel/>}
       </section>
       {/* Account Ledger Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">

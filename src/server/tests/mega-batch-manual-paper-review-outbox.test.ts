@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import type {PaperPosition} from '../../types.js';
-import {enqueueManualPaperReview,deliverManualPaperReviews,inspectOwnerPaperReviewReceipts,PAPER_REVIEW_DELIVERY_LIMIT} from '../engine/manualPaperReviewOutbox.js';
+import {enqueueManualPaperReview,deliverManualPaperReviews,inspectOwnerPaperReviewReceipts,readOwnerPaperReviewLedger,PAPER_REVIEW_DELIVERY_LIMIT} from '../engine/manualPaperReviewOutbox.js';
 const opened='2026-12-01T10:00:00+05:30',closed='2026-12-06T10:00:00+05:30';
 const pos:PaperPosition={id:'leg',userId:'owner-a',symbol:'NIFTY',strategyName:'paper',strikePrice:25000,type:'CE',action:'BUY',quantity:50,lotSize:50,entryPrice:100,currentPrice:75,pnl:-1250,pnlPercent:-25,status:'OPEN',openedAt:opened,expiry:'2026-12-24',stopLoss:80,targetPrice:130};
 function fixture(){
@@ -91,5 +91,77 @@ test('corrupt owner receipt evidence suppresses summary without affecting other 
   const result=inspectOwnerPaperReviewReceipts(db,'owner-a');
   assert.equal(result.status,'UNAVAILABLE');assert.equal(result.receiptCount,null);assert.equal(result.pendingCount,null);
   assert.equal(inspectOwnerPaperReviewReceipts(db,'owner-b').receiptCount,1);
+ }finally{db.close();}
+});
+
+test('owner ledger uses durable receipt identity rather than ambiguous global review identifiers',()=>{
+ const db=fixture();try{
+  seed(db,'same');
+  db.transaction(()=>enqueueManualPaperReview(db,{...pos,id:'same',userId:'owner-b'},90,-500,'Other owner close',closed)).immediate();
+  writer(db)({...pos,id:'same'},75,999,'Stop Loss Hit',closed);
+  const a=readOwnerPaperReviewLedger(db,'owner-a'),b=readOwnerPaperReviewLedger(db,'owner-b');
+  assert.equal(a.status,'LOCAL_LEDGER');assert.equal(a.totalRows,1);assert.equal(a.items?.[0].modeledGrossPnl,-1250);
+  assert.equal(b.totalRows,1);assert.equal(b.items?.[0].modeledGrossPnl,-500);
+  assert.equal(a.items?.[0].historicalReviewState,'PENDING');
+  assert.equal(a.legacyReviewOwnerCertified,false);assert.equal(a.feesVerified,false);assert.equal(a.brokerFillVerified,false);
+  assert.equal(a.orderAuthorized,false);assert.equal(a.capitalReleaseAuthorized,false);
+  assert.equal(readOwnerPaperReviewLedger(db,'GLOBAL').status,'UNAVAILABLE');
+ }finally{db.close();}
+});
+test('owner receipt ledger sorts recent settlements and paginates stable ties in each snapshot',()=>{
+ const db=fixture();try{
+  seed(db,'b');seed(db,'a');
+  db.transaction(()=>enqueueManualPaperReview(db,{...pos,id:'latest'},100,0,'Manual close','2026-12-07T10:00:00+05:30')).immediate();
+  const first=readOwnerPaperReviewLedger(db,'owner-a',2,0),last=readOwnerPaperReviewLedger(db,'owner-a',2,2);
+  assert.deepEqual(first.items?.map(r=>r.positionId),['latest','a']);assert.equal(first.hasMore,true);assert.equal(first.totalRows,3);
+  assert.deepEqual(last.items?.map(r=>r.positionId),['b']);assert.equal(last.hasMore,false);
+  assert.deepEqual(readOwnerPaperReviewLedger(db,'owner-a',20,10).items,[]);
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',101,0).status,'UNAVAILABLE');
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',2,-1).status,'UNAVAILABLE');
+ }finally{db.close();}
+});
+test('owner receipt ledger fails closed even when corruption is outside requested page',()=>{
+ const db=fixture();try{
+  seed(db,'a');seed(db,'z');
+  db.transaction(()=>enqueueManualPaperReview(db,{...pos,id:'foreign',userId:'owner-b'},75,-1250,'Stop Loss Hit',closed)).immediate();
+  db.prepare("UPDATE manual_paper_review_outbox_v1 SET state='UNKNOWN' WHERE position_id='z'").run();
+  const r=readOwnerPaperReviewLedger(db,'owner-a',1,0);
+  assert.equal(r.status,'UNAVAILABLE');assert.equal(r.items,null);assert.equal(r.totalRows,null);
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-b').totalRows,1);
+ }finally{db.close();}
+});
+test('owner receipt ledger refuses over-cap history without silently truncating',()=>{
+ const db=fixture();try{
+  db.transaction(()=>{for(let i=0;i<1001;i++)enqueueManualPaperReview(db,{...pos,id:'leg-'+i},75,-1250,'Manual close',closed);}).immediate();
+  const r=readOwnerPaperReviewLedger(db,'owner-a',1,0);
+  assert.equal(r.status,'UNAVAILABLE');assert.equal(r.items,null);
+  assert.deepEqual(readOwnerPaperReviewLedger(db,'owner-b').items,[]);
+ }finally{db.close();}
+});
+
+test('review ledger snapshot fence detects receipt insertion and keeps foreign-owner changes isolated',()=>{
+ const db=fixture();try{
+  seed(db,'first');seed(db,'second');
+  const a=readOwnerPaperReviewLedger(db,'owner-a',1,0);
+  assert.match(a.snapshotHash??'',/^[a-f0-9]{64}$/);
+  db.transaction(()=>enqueueManualPaperReview(db,{...pos,id:'foreign',userId:'owner-b'},75,-1250,'Manual close',closed)).immediate();
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,1,a.snapshotHash!).status,'LOCAL_LEDGER');
+  assert.notEqual(readOwnerPaperReviewLedger(db,'owner-b',1,0).snapshotHash,a.snapshotHash);
+  seed(db,'third');
+  const stale=readOwnerPaperReviewLedger(db,'owner-a',1,1,a.snapshotHash!);
+  assert.equal(stale.status,'SNAPSHOT_CHANGED');assert.equal(stale.items,null);
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,0).totalRows,3);
+ }finally{db.close();}
+});
+test('review delivery state or receipt contents changing invalidate ledger navigation snapshot',()=>{
+ const db=fixture();try{
+  seed(db,'first');seed(db,'second');
+  const a=readOwnerPaperReviewLedger(db,'owner-a',1,0);
+  deliverManualPaperReviews(db,null,writer(db));
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,1,a.snapshotHash!).status,'SNAPSHOT_CHANGED');
+  const b=readOwnerPaperReviewLedger(db,'owner-a',1,0);
+  db.prepare("UPDATE manual_paper_review_outbox_v1 SET pnl=1 WHERE position_id='second'").run();
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,1,b.snapshotHash!).status,'SNAPSHOT_CHANGED');
+  assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,0,'invalid').status,'UNAVAILABLE');
  }finally{db.close();}
 });
