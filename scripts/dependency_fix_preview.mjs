@@ -24,6 +24,8 @@ export function compareLockfiles(before,after,mode='compatible'){
  if(paths.length>10000)throw Error('LOCKFILE_TOO_LARGE');
  const changes=[];
  for(const path of paths){
+  // Root was already validated above, including the narrowly allowed mail upgrade.
+  if(path==='')continue;
   const a=before.packages[path],b=after.packages[path];
   if(isDeepStrictEqual(a,b))continue;
   if(!path.startsWith('node_modules/')||path.includes('..')||path.length>1024||
