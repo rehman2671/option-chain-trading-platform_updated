@@ -4,7 +4,25 @@ export interface RecoveryItemView{
 }
 export interface RecoveryView{status:'EMPTY'|'UNKNOWN'|'REVIEW_REQUIRED';items:RecoveryItemView[]}
 const object=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&!Array.isArray(x);
-const textOrNull=(v:unknown):v is string|null=>v===null||(typeof v==='string'&&v.length>0&&v.length<=128);
+const states=['CLAIMED_UNRESOLVED','ACKNOWLEDGED','PARTIAL_OPEN','FILLED','TERMINAL_PARTIAL','TERMINAL_NO_FILL'];
+const stateOrNull=(v:unknown):v is string|null=>v===null||typeof v==='string'&&states.includes(v);
+const terminal=(v:string|null)=>v==='FILLED'||v==='TERMINAL_PARTIAL'||v==='TERMINAL_NO_FILL';
+function coherent(r:RecoveryItemView):boolean{
+ const hasIntent=r.intentState!==null,hasReservation=r.reservationState!==null;
+ if(hasReservation!==(r.reservedPaise!==null)||(!hasIntent&&!hasReservation))return false;
+ if(!hasIntent||r.intentState==='CLAIMED_UNRESOLVED'){
+  if(r.filledQuantity!==null)return false;
+ }else if(r.filledQuantity===null||
+   ((r.intentState==='ACKNOWLEDGED'||r.intentState==='TERMINAL_NO_FILL')?r.filledQuantity!==0:r.filledQuantity<=0))return false;
+ if(!hasIntent||!hasReservation)return r.disposition==='ORPHAN_REVIEW_REQUIRED';
+ if(r.intentState!=='CLAIMED_UNRESOLVED'&&r.reservationState!=='UNKNOWN')return false;
+ return r.disposition===(terminal(r.intentState)?'TERMINAL_REVIEW_REQUIRED':'RECONCILIATION_REQUIRED');
+}
+/** UI affordances only; server must independently reauthenticate and revalidate. */
+export function recoveryActionEligibility(r:RecoveryItemView){
+ const reconcile=coherent(r)&&r.disposition!=='ORPHAN_REVIEW_REQUIRED';
+ return {reconcile,capitalReview:reconcile&&r.intentState==='TERMINAL_NO_FILL'&&r.filledQuantity===0&&r.reservationState==='UNKNOWN'};
+}
 const qty=(v:unknown):v is number|null=>v===null||(typeof v==='number'&&Number.isSafeInteger(v)&&v>=0);
 export function parseRecoveryResponse(raw:unknown):RecoveryView|null{
  if(!object(raw)||raw.orderAuthorized!==false||raw.capitalReleaseAuthorized!==false||
@@ -12,13 +30,19 @@ export function parseRecoveryResponse(raw:unknown):RecoveryView|null{
   !Array.isArray(raw.items)||raw.items.length>500)return null;
  if((raw.status==='REVIEW_REQUIRED')!==(raw.items.length>0))return null;
  const items:RecoveryItemView[]=[];
+ const seen=new Set<string>();let total=0n;
  for(const r of raw.items){
   if(!object(r)||typeof r.intentId!=='string'||!/^[A-Za-z0-9:_-]{1,128}$/.test(r.intentId)||
-   !textOrNull(r.intentState)||!qty(r.filledQuantity)||!qty(r.reservedPaise)||r.reservedPaise===0||
+   !stateOrNull(r.intentState)||!qty(r.filledQuantity)||!qty(r.reservedPaise)||r.reservedPaise===0||
    (r.reservationState!==null&&r.reservationState!=='HELD'&&r.reservationState!=='UNKNOWN')||
    (r.disposition!=='RECONCILIATION_REQUIRED'&&r.disposition!=='TERMINAL_REVIEW_REQUIRED'&&r.disposition!=='ORPHAN_REVIEW_REQUIRED'))return null;
-  items.push({intentId:r.intentId,intentState:r.intentState,filledQuantity:r.filledQuantity,
-   reservedPaise:r.reservedPaise,reservationState:r.reservationState===null?null:String(r.reservationState),disposition:r.disposition});
+  const item:RecoveryItemView={intentId:r.intentId,intentState:r.intentState,filledQuantity:r.filledQuantity,
+   reservedPaise:r.reservedPaise,reservationState:r.reservationState===null?null:String(r.reservationState),disposition:r.disposition};
+  if(seen.has(item.intentId)||!coherent(item))return null;
+  seen.add(item.intentId);
+  total+=BigInt(item.reservedPaise??0);
+  if(total>BigInt(Number.MAX_SAFE_INTEGER))return null;
+  items.push(item);
  }
  return {status:raw.status,items};
 }

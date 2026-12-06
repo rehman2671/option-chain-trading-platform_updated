@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {parseRecoveryResponse} from '../../lib/brokerRecoveryView.js';
+import {parseRecoveryResponse,recoveryActionEligibility} from '../../lib/brokerRecoveryView.js';
 import {apiFetch,getAuthToken,setAuthToken,isSameOriginApiUrl} from '../../lib/api.js';
 const item={intentId:'intent-a',intentState:'CLAIMED_UNRESOLVED',filledQuantity:null,reservedPaise:326000,
  reservationState:'HELD',disposition:'RECONCILIATION_REQUIRED',brokerOrderId:'private-id'};
@@ -47,5 +47,45 @@ test('session-scoped fallback deletes legacy local token, never caches GET and r
  }finally{
   setAuthToken(null);globalThis.fetch=oldFetch;
   if(prior)Object.defineProperty(globalThis,'window',prior);else Reflect.deleteProperty(globalThis,'window');
+ }
+});
+
+const parseItems=(items:unknown[])=>parseRecoveryResponse({...envelope,items});
+test('recovery parser rejects unknown intent state and contradictory fill evidence',()=>{
+ for(const r of [{...item,intentState:'RELEASED'},{...item,filledQuantity:1},{...item,intentState:'ACKNOWLEDGED',filledQuantity:1,reservationState:'UNKNOWN'},
+  {...item,intentState:'PARTIAL_OPEN',filledQuantity:0,reservationState:'UNKNOWN'}])assert.equal(parseItems([r]),null);
+});
+test('recovery parser rejects mismatched reservation state and amount',()=>{
+ for(const r of [{...item,reservedPaise:null},{...item,reservationState:null},{...item,reservedPaise:0}])assert.equal(parseItems([r]),null);
+});
+test('recovery parser rejects contradictory terminal disposition or held broker evidence',()=>{
+ const r={...item,intentState:'TERMINAL_NO_FILL',filledQuantity:0,reservationState:'UNKNOWN',disposition:'TERMINAL_REVIEW_REQUIRED'};
+ assert.ok(parseItems([r]));
+ assert.equal(parseItems([{...r,reservationState:'HELD'}]),null);
+ assert.equal(parseItems([{...r,disposition:'RECONCILIATION_REQUIRED'}]),null);
+ assert.equal(parseItems([{...r,disposition:'ORPHAN_REVIEW_REQUIRED'}]),null);
+ assert.equal(parseItems([{...item,disposition:'TERMINAL_REVIEW_REQUIRED'}]),null);
+});
+test('recovery parser refuses duplicate IDs and unsafe aggregate capital',()=>{
+ assert.equal(parseItems([item,item]),null);
+ assert.equal(parseItems([{...item,reservedPaise:Number.MAX_SAFE_INTEGER},{...item,intentId:'intent-b',reservedPaise:1}]),null);
+});
+test('valid orphan intent and reservation display but never offer evidence actions',()=>{
+ const result=parseItems([{...item,reservedPaise:null,reservationState:null,disposition:'ORPHAN_REVIEW_REQUIRED'},
+  {...item,intentId:'intent-b',intentState:null,disposition:'ORPHAN_REVIEW_REQUIRED'}]);
+ assert.ok(result);
+ for(const r of result.items)assert.deepEqual(recoveryActionEligibility(r),{reconcile:false,capitalReview:false});
+ assert.equal(parseItems([{...item,intentState:null,reservedPaise:null,reservationState:null,disposition:'ORPHAN_REVIEW_REQUIRED'}]),null);
+});
+test('zero-fill capital review is offered only for a coherent paired terminal row',()=>{
+ const result=parseItems([{...item,intentState:'TERMINAL_NO_FILL',filledQuantity:0,reservationState:'UNKNOWN',disposition:'TERMINAL_REVIEW_REQUIRED'}]);
+ assert.ok(result);assert.deepEqual(recoveryActionEligibility(result.items[0]),{reconcile:true,capitalReview:true});
+ assert.deepEqual(recoveryActionEligibility({...result.items[0],reservedPaise:null,reservationState:null,disposition:'ORPHAN_REVIEW_REQUIRED'}),{reconcile:false,capitalReview:false});
+ const normal=parseRecoveryResponse(envelope);assert.ok(normal);assert.deepEqual(recoveryActionEligibility(normal.items[0]),{reconcile:true,capitalReview:false});
+});
+test('valid partial and terminal partial rows remain reviewable without release authority',()=>{
+ for(const [state,disposition] of [['PARTIAL_OPEN','RECONCILIATION_REQUIRED'],['TERMINAL_PARTIAL','TERMINAL_REVIEW_REQUIRED'],['FILLED','TERMINAL_REVIEW_REQUIRED']]){
+  const result=parseItems([{...item,intentState:state,filledQuantity:25,reservationState:'UNKNOWN',disposition}]);
+  assert.ok(result);assert.deepEqual(recoveryActionEligibility(result.items[0]),{reconcile:true,capitalReview:false});
  }
 });
