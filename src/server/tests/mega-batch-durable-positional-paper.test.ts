@@ -300,3 +300,39 @@ test('withdrawal batch rejects mismatched request and rolls back accepted prefix
   assert.equal(x.appliedEvents,2);
  }finally{db.close();}
 });
+
+test('operator withdrawal payload uses exact durable request, revision and tail, never a broker instruction',async()=>{
+ const {parsePositionalPaperReport,buildPaperWithdrawal}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));
+  assert.equal(r.pendingExitReviewId,null);
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:130,reason:'MANUAL_REVIEW'}));
+  assert.equal(r.pendingExitReviewId,'exit-a');
+  const view=parsePositionalPaperReport(r,id);assert.ok(view);
+  const payload=buildPaperWithdrawal(view,'withdraw',at(13),'STALE_REVIEW');
+  assert.deepEqual(payload,{expectedRevision:r.revision,expectedTailHash:r.tailHash,events:[{eventId:'withdraw',event:{kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN',at:at(13),requestId:'exit-a',reason:'STALE_REVIEW'}}]});
+  const x=ok(appendPositionalPaperBatch(db,principal,id,payload,now));
+  assert.equal(x.pendingExitReviewId,null);assert.equal(x.report.paperRemainingQuantity,130);
+  assert.equal(x.report.openExitRequestQuantity,0);
+  assert.equal(appendPositionalPaperBatch(db,principal,id,payload,now).status,'CONFLICT');
+  assert.equal(buildPaperWithdrawal(parsePositionalPaperReport(x,id)!,'again',at(14),'STALE_REVIEW'),null);
+ }finally{db.close();}
+});
+test('operator parser rejects contradictory review identity and quantity and disables older payload withdrawal',async()=>{
+ const {parsePositionalPaperReport,buildPaperWithdrawal}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));
+  assert.equal(parsePositionalPaperReport({...r,pendingExitReviewId:'exit-a'},id),null);
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:130,reason:'MANUAL_REVIEW'}));
+  for(const pendingExitReviewId of [null,'','bad id',42])assert.equal(parsePositionalPaperReport({...r,pendingExitReviewId},id),null);
+  assert.equal(parsePositionalPaperReport({...r,report:{...r.report,openExitRequestQuantity:131}},id),null);
+  const legacy=parsePositionalPaperReport({...r,pendingExitReviewId:undefined},id);assert.ok(legacy);
+  assert.equal(buildPaperWithdrawal(legacy,'withdraw',at(13),'STALE_REVIEW'),null);
+  const view=parsePositionalPaperReport(r,id);assert.ok(view);
+  assert.equal(buildPaperWithdrawal(view,'bad id',at(13),'STALE_REVIEW'),null);
+  assert.equal(buildPaperWithdrawal(view,'withdraw','2026-11-25T09:30:00','STALE_REVIEW'),null);
+  assert.equal(buildPaperWithdrawal(view,'withdraw',at(13),'CANCEL_BROKER' as any),null);
+ }finally{db.close();}
+});
