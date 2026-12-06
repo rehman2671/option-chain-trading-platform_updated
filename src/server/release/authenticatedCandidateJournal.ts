@@ -3,6 +3,7 @@ import {createHash} from 'node:crypto';
 import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
 import {readServerPreparationPolicy} from './serverPreparationPolicy.js';
 import {assessCandidateEvidenceBundle} from './candidateEvidenceBundle.js';
+import {inspectExecutionJournalIntegrity} from './executionJournalIntegrity.js';
 import {prepareEntryJournal,initEntryPreparationJournal} from './entryPreparationJournal.js';
 import type {ProjectedEntryInput} from './projectedEntryRisk.js';
 import type {ListedOptionEvidence} from './exactListedOptionEvidence.js';
@@ -79,6 +80,8 @@ export function prepareAuthenticatedCandidate(db:Database.Database,principal:Ver
       db.prepare('SELECT 1 FROM candidate_preparation_v1 WHERE account_scope=? LIMIT 1').get(binding.accountId))
     return out('DENIED','ACCOUNT_PREPARATION_REVIEW_REQUIRED');
   }
+  const integrityBefore=inspectExecutionJournalIntegrity(db,binding.accountId,binding.ownerId,now);
+  if(integrityBefore.status!==(existing?'LOCAL_JOURNALS_CONSISTENT':'EMPTY'))return out('DENIED','EXECUTION_JOURNAL_REVIEW_REQUIRED');
   const journal=prepareEntryJournal(db,{accountScope:binding.accountId,ownerId:binding.ownerId,sessionEpoch:risk.sessionEpoch,
     intent:{accountScope:binding.accountId,ownerId:binding.ownerId,intentId:x.intentId,instrumentKey:i.instrumentKey,
       product:i.product,side:'BUY',quantity:i.quantity,tag:x.tag},
@@ -98,6 +101,9 @@ export function prepareAuthenticatedCandidate(db:Database.Database,principal:Ver
     receipt.limit_paise,receipt.fee_paise,receipt.reserved_paise,receipt.observed_at);
   const actual=db.prepare('SELECT * FROM candidate_preparation_v1 WHERE account_scope=? AND intent_id=?').get(binding.accountId,x.intentId) as Receipt|undefined;
   if(saved.changes!==1||!actual||!(Object.keys(receipt) as (keyof Receipt)[]).every(k=>actual[k]===receipt[k]))throw Error('RECEIPT_UNCONFIRMED');
+  const integrityAfter=inspectExecutionJournalIntegrity(db,binding.accountId,binding.ownerId,now);
+  if(integrityAfter.status!=='LOCAL_JOURNALS_CONSISTENT'||integrityAfter.reservedPaise!==review.reservationPaise||
+     integrityAfter.items.length!==1||integrityAfter.items[0].intentId!==x.intentId)throw Error('JOINED_JOURNAL_READBACK_UNCONFIRMED');
   return out('PREPARED','Candidate, durable intent and reservation recorded atomically; no dispatch authority');
  }).immediate();}catch{return out('DENIED','CANDIDATE_JOURNAL_UNAVAILABLE');}
 }
