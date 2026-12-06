@@ -273,3 +273,6 @@ Staged from #171 head 132a544e88ddab600e50263159f39970e4b435c5 without restartin
 
 ## 2026-12-06 — #171 regression compatibility correction
 Previous exact head recorded 2338/2339 full regression pass, one duplicate-error contract mismatch, zero skipped/cancelled. Fixed at #171 head eb41877b2959defb27d42b5891058e98c5282fc0; early duplicate rejection now returns INVALID_PAPER_BATCH_DUPLICATE_ID, with old safety test unchanged. Next-work branch incorporates corrected code, strengthened assertion and the repair ancestry. Fresh #171 CI required before merge; no new task acceptance or broker authority.
+
+## 2026-12-06 — joined journal preparation fence
+Staged authenticated candidate adapter now requires EMPTY local journals before first preparation and LOCAL_JOURNALS_CONSISTENT before replay. After candidate insert it requires a consistent single joined record, exact intent and reservation total in the same immediate transaction; an inconsistent readback rolls back all three journals. Added two audit cases for missing candidate receipt and below-premium/fee reservation or future evidence; total six new audit cases, not yet run. No active broker dispatch, retry, release, or account-flat authorization. Fresh exact-head CI after #171 merge required. Original task scope and acceptance baseline unchanged.
