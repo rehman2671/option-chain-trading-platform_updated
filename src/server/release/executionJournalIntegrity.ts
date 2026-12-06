@@ -4,7 +4,7 @@ const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9:_-]{1,128}$/
 const positive=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>0;
 const nonnegative=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0;
 const limit=500;
-type Issue='OWNER_MISMATCH'|'RESERVATION_MISSING'|'INTENT_MISSING'|'INVALID_INTENT'|'INVALID_RESERVATION'|'CANDIDATE_MISMATCH'|'CANDIDATE_MISSING';
+type Issue='RESERVATION_MISSING'|'INTENT_MISSING'|'INVALID_INTENT'|'INVALID_RESERVATION'|'CANDIDATE_MISMATCH'|'CANDIDATE_MISSING';
 type Item={intentId:string;issues:Issue[]};
 type Intent=Parameters<typeof validStoredIntentState>[0]&{intent_id:string;owner_id:string;instrument_key:string;product:string;side:string;tag:string};
 type Reservation={intent_id:string;owner_id:string;amount_paise:number;state:string;created_at:number};
@@ -39,8 +39,8 @@ export function inspectExecutionJournalIntegrity(db:Database.Database,account:st
       c.reserved_paise!==r.amount_paise||!positive(c.observed_at)||c.observed_at>r.created_at||
       !positive(c.auth_epoch)||!nonnegative(c.session_version)||typeof c.policy_version!=='string'||!c.policy_version||
       ! /^[a-f0-9]{64}$/.test(c.policy_hash)||!positive(c.lot_size)||!positive(c.tick_paise)||!positive(c.limit_paise)||!nonnegative(c.fee_paise)||
-      c.quantity%c.lot_size!==0||c.limit_paise%c.tick_paise!==0||
-      !positive(c.reserved_paise)||BigInt(c.limit_paise)*BigInt(c.quantity)+BigInt(c.fee_paise)!==BigInt(c.reserved_paise))issues.push('CANDIDATE_MISMATCH');
+      !positive(c.quantity)||c.quantity%c.lot_size!==0||c.limit_paise%c.tick_paise!==0||
+      !positive(c.reserved_paise)||BigInt(c.limit_paise)*BigInt(c.quantity)+BigInt(c.fee_paise)>BigInt(c.reserved_paise))issues.push('CANDIDATE_MISMATCH');
    return {intentId,issues};
   });
   if(total>BigInt(Number.MAX_SAFE_INTEGER))return unknown();
