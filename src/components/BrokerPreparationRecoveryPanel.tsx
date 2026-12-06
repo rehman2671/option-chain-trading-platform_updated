@@ -1,8 +1,10 @@
 import React,{useEffect,useState,useRef} from 'react';
 import {apiFetch} from '../lib/api.js';
-import {parseRecoveryResponse,parseRecoveryAction,type RecoveryView} from '../lib/brokerRecoveryView.js';
+import {parseRecoveryResponse,parseRecoveryAction,recoveryActionEligibility,type RecoveryView} from '../lib/brokerRecoveryView.js';
 
-export const BrokerPreparationRecoveryPanel:React.FC<{ownerId:string}>=({ownerId})=>{
+// Key the entire request/state lifecycle by owner, not just the refresh effect.
+export const BrokerPreparationRecoveryPanel:React.FC<{ownerId:string}>=({ownerId})=><OwnerRecoveryPanel key={ownerId} ownerId={ownerId}/>;
+const OwnerRecoveryPanel:React.FC<{ownerId:string}>=({ownerId})=>{
  const [view,setView]=useState<RecoveryView|null>(null);
  const [status,setStatus]=useState<'IDLE'|'LOADING'|'UNAVAILABLE'>('IDLE');
  const [checkedAt,setCheckedAt]=useState<number|null>(null);
@@ -24,7 +26,11 @@ export const BrokerPreparationRecoveryPanel:React.FC<{ownerId:string}>=({ownerId
   }catch{if(!controller.signal.aborted){setView(null);setStatus('UNAVAILABLE');}}
  };
  const act=async(intentId:string,kind:'reconcile'|'capital-review')=>{
-  if(mutation.current||status==='LOADING')return;
+  if(mutation.current||status==='LOADING'||view?.status!=='REVIEW_REQUIRED')return;
+  const selected=view.items.find(r=>r.intentId===intentId);
+  if(!selected)return;
+  const eligible=recoveryActionEligibility(selected);
+  if(kind==='reconcile'?!eligible.reconcile:!eligible.capitalReview)return;
   const controller=new AbortController();mutation.current=controller;setBusy(true);setOutcome(null);
   try{
    const res=await apiFetch('/api/auth/broker-preparation/recovery/'+encodeURIComponent(intentId)+'/'+kind,{method:'POST',signal:controller.signal});
@@ -56,13 +62,13 @@ export const BrokerPreparationRecoveryPanel:React.FC<{ownerId:string}>=({ownerId
   {view?.status==='REVIEW_REQUIRED'&&<div className="overflow-x-auto">
    <table className="w-full text-xs text-left">
     <thead className="text-slate-400"><tr>{['Intent','Journal state','Review required','Filled units','Reserved','Reservation','Evidence review'].map(h=><th key={h} className="p-2">{h}</th>)}</tr></thead>
-    <tbody>{view.items.map((r,i)=><tr className="border-t border-slate-700" key={r.intentId+':'+i}>
+    <tbody>{view.items.map(r=><tr className="border-t border-slate-700" key={r.intentId}>
      <td className="p-2 font-mono">{r.intentId}</td><td className="p-2">{r.intentState??'Unknown'}</td>
      <td className="p-2 text-amber-300">{r.disposition.replaceAll('_',' ')}</td>
      <td className="p-2">{r.filledQuantity??'Unknown'}</td><td className="p-2">{r.reservedPaise===null?'Unknown':(r.reservedPaise/100).toLocaleString('en-IN',{style:'currency',currency:'INR'})}</td>
      <td className="p-2">{r.reservationState??'Unknown'}</td>
-     <td className="p-2 space-y-1">{r.disposition!=='ORPHAN_REVIEW_REQUIRED'&&<button type="button" disabled={busy||status==='LOADING'} className="block border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void act(r.intentId,'reconcile')}>Reconcile evidence</button>}
-     {r.intentState==='TERMINAL_NO_FILL'&&r.filledQuantity===0&&r.reservationState==='UNKNOWN'&&<button type="button" disabled={busy||status==='LOADING'} className="block border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void act(r.intentId,'capital-review')}>Review zero-fill capital</button>}</td>
+     <td className="p-2 space-y-1">{recoveryActionEligibility(r).reconcile&&<button type="button" disabled={busy||status==='LOADING'} className="block border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void act(r.intentId,'reconcile')}>Reconcile evidence</button>}
+     {recoveryActionEligibility(r).capitalReview&&<button type="button" disabled={busy||status==='LOADING'} className="block border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void act(r.intentId,'capital-review')}>Review zero-fill capital</button>}</td>
     </tr>)}</tbody>
    </table>
   </div>}

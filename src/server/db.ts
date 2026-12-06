@@ -2925,7 +2925,7 @@ class DatabaseEngine {
       const binding=resolveServerBrokerOwnerBinding(principal,this.getUserSessionVersion(principal.userId),
         connection,process.env.BROKER_PREPARATION_OWNER_MAP,now);
       if(!binding)return null;
-      const recovery=inspectPreparedEntries(this.db!,binding.accountId,binding.ownerId);
+      const recovery=inspectPreparedEntries(this.db!,binding.accountId,binding.ownerId,now);
       const reservationEvidence=inspectCapitalReservations(this.db!,binding.accountId,binding.ownerId,now);
       const journalIntegrity=inspectExecutionJournalIntegrity(this.db!,binding.accountId,binding.ownerId,now);
       return {...recovery,reservationEvidence,journalIntegrity};
