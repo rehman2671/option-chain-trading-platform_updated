@@ -96,3 +96,25 @@ export function recordIntentEvidence(db:Database.Database,i:DurableIntent,orderI
     return outcome('RECORDED','Local order evidence only; no retry or release authority');
   }).immediate();}catch{return outcome('DENIED','EVIDENCE_STORAGE_OR_IDENTITY_CONFLICT');}
 }
+
+/** Compare-only snapshot of original terminal receipt metadata, joined to
+ * owner-bound durable intents. Missing legacy receipts remain readable but
+ * cannot satisfy requireIntent. No external history or release certification. */
+export function fingerprintTerminalReceiptScope(db:Database.Database,account:string,owner:string,now:number,
+ options:{excludeIntent?:string;requireIntent?:string}={}):string|null{
+ if(!id(account)||!id(owner)||owner==='GLOBAL'||!Number.isSafeInteger(now)||now<=0||
+   (options.excludeIntent!==undefined&&!id(options.excludeIntent))||(options.requireIntent!==undefined&&!id(options.requireIntent)))return null;
+ try{return db.transaction(()=>{
+  const rows=db.prepare(`SELECT t.*,i.owner_id AS intent_owner,i.broker_order_id,i.state,i.terminal,i.filled_quantity,i.quantity,i.observed_at
+    FROM execution_terminal_evidence_v1 t LEFT JOIN execution_intent_v1 i
+    ON i.account_scope=t.account_scope AND i.intent_id=t.intent_id
+    WHERE t.account_scope=? ORDER BY t.intent_id LIMIT 501`).all(account) as (TerminalReceipt&{
+      account_scope:string;intent_id:string;intent_owner:string|null;broker_order_id:string|null;state:string;terminal:number;filled_quantity:number|null;quantity:number;observed_at:number})[];
+  if(rows.length>500||rows.some(r=>r.account_scope!==account||r.owner_id!==owner||r.intent_owner!==owner||!id(r.intent_id)||
+    r.terminal!==1||!validStoredIntentState(r,now)||r.order_id!==r.broker_order_id||
+    !/^[a-f0-9]{64}$/.test(r.evidence_hash)||r.recorded_at!==r.observed_at))return null;
+  if(options.requireIntent!==undefined&&!rows.some(r=>r.intent_id===options.requireIntent))return null;
+  return createHash('sha256').update(JSON.stringify(['terminal-recovery-scope-v1',account,owner,
+    rows.filter(r=>r.intent_id!==options.excludeIntent)])).digest('hex');
+ })();}catch{return null;}
+}

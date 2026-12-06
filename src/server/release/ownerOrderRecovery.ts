@@ -4,7 +4,7 @@ import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnec
 import {validOrderIntent,reconcileOrderEvidence,type OrderIntentEvidence} from './brokerOrderReconciliationEvidence.js';
 import {guardFullBrokerOrderBook} from '../engine/ema15m/adaptiveUpstoxNativeReadCardinalityGuard.js';
 import {recordPreparedEntryEvidence,fingerprintOwnerAccountJournal} from './entryPreparationJournal.js';
-import {validStoredIntentState,type DurableIntent} from './durableOrderIntentLedger.js';
+import {fingerprintTerminalReceiptScope,validStoredIntentState,type DurableIntent} from './durableOrderIntentLedger.js';
 
 type NativeProvider={
  getLiveConnectionStatus:()=>{isConnected:boolean;userId?:string};
@@ -14,7 +14,7 @@ type NativeProvider={
  getOrderTrades:(orderId:string)=>Promise<unknown>;
 };
 export type OwnerRecoveryProvider=NativeProvider;
-type Target={intent:DurableIntent;orderId:string|null;authEpoch:number;state:string;observedAt:number;filledQuantity:number|null;terminal:number;reservedPaise:number;reservationState:string;reservationCreatedAt:number;accountFingerprint:string;candidateFingerprint:string};
+type Target={intent:DurableIntent;orderId:string|null;authEpoch:number;state:string;observedAt:number;filledQuantity:number|null;terminal:number;reservedPaise:number;reservationState:string;reservationCreatedAt:number;accountFingerprint:string;candidateFingerprint:string;terminalFingerprint:string;siblingTerminalFingerprint:string;};
 type Result={status:'RECORDED'|'REPLAY'|'UNKNOWN'|'DENIED';reason:string;orderAuthorized:false;capitalReleaseAuthorized:false;retryAuthorized:false;accountFlatCertified:false};
 const out=(status:Result['status'],reason:string):Result=>({status,reason,orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false});
 const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9:_-]{1,128}$/.test(v);
@@ -36,9 +36,11 @@ function target(db:Database.Database,principal:VerifiedPrincipal,connection:Nati
  if(!validOrderIntent({orderId:r.broker_order_id??'unbound',instrumentKey:intent.instrumentKey,product:intent.product,side:intent.side,quantity:intent.quantity,tag:intent.tag}))return null;
  const accountFingerprint=fingerprintOwnerAccountJournal(db,binding.accountId,binding.ownerId,now);
  const candidateFingerprint=fingerprintRecoveryCandidateEvidence(db,binding.accountId,binding.ownerId);
- if(!accountFingerprint||!candidateFingerprint)return null;
+ const terminalFingerprint=fingerprintTerminalReceiptScope(db,binding.accountId,binding.ownerId,now);
+ const siblingTerminalFingerprint=fingerprintTerminalReceiptScope(db,binding.accountId,binding.ownerId,now,{excludeIntent:intentId});
+ if(!accountFingerprint||!candidateFingerprint||!terminalFingerprint||!siblingTerminalFingerprint)return null;
  return {intent,orderId:r.broker_order_id,authEpoch:binding.authEpoch,state:r.state,observedAt:r.observed_at,
-  filledQuantity:r.filled_quantity,terminal:r.terminal,reservedPaise:r.amount_paise,reservationState:r.reservation_state,reservationCreatedAt:r.reservation_created_at,accountFingerprint,candidateFingerprint};
+  filledQuantity:r.filled_quantity,terminal:r.terminal,reservedPaise:r.amount_paise,reservationState:r.reservation_state,reservationCreatedAt:r.reservation_created_at,accountFingerprint,candidateFingerprint,terminalFingerprint,siblingTerminalFingerprint};
 }
 function connection(p:NativeProvider):NativeConnectionIdentity{
  const s=p.getLiveConnectionStatus();return {isConnected:s.isConnected,userId:s.userId,authEpoch:p.getBrokerAuthEpoch()};
@@ -109,6 +111,12 @@ export async function reconcileOwnerPreparedOrder(db:Database.Database,principal
    // authenticated session and paired account integrity after the write.
    const final=target(db,principal,connection(provider),intentId,now);
    if(!final||final.candidateFingerprint!==initial.candidateFingerprint||final.authEpoch!==initial.authEpoch||final.reservedPaise!==initial.reservedPaise||final.reservationCreatedAt!==initial.reservationCreatedAt||JSON.stringify(final.intent)!==JSON.stringify(initial.intent))throw Error('RECOVERY_ACCOUNT_OR_SESSION_CHANGED');
+   if(final.siblingTerminalFingerprint!==initial.siblingTerminalFingerprint||
+     ((saved.status!=='RECORDED'||initial.terminal===1||final.terminal!==1)&&final.terminalFingerprint!==initial.terminalFingerprint))
+    throw Error('TERMINAL_RECEIPT_SCOPE_CHANGED');
+   if(saved.status==='RECORDED'&&initial.terminal!==1&&final.terminal===1&&
+     !fingerprintTerminalReceiptScope(db,initial.intent.accountScope,initial.intent.ownerId,now,{requireIntent:intentId}))
+    throw Error('TERMINAL_RECEIPT_MISSING');
    if(evidence.status==='UNKNOWN'||saved.status==='DENIED')return out('UNKNOWN','BROKER_EVIDENCE_UNRESOLVED_CAPITAL_RETAINED');
    if(saved.status==='REPLAY')return out('REPLAY','EXISTING_EVIDENCE_CAPITAL_RETAINED');
    if(saved.status!=='RECORDED')return out('UNKNOWN','RECOVERY_WRITE_UNCONFIRMED');

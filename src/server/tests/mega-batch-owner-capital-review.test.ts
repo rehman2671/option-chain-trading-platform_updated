@@ -129,3 +129,23 @@ test('capital review rolls back trigger-induced receipt change while preserving 
  assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
  assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
 }));
+
+test('capital review requires original terminal receipt, never backfills legacy history',()=>fixture(async(db,p)=>{
+ db.exec('DELETE FROM execution_terminal_evidence_v1');
+ let calls=0;p.getBrokerCapitalReleaseReview=async()=>{calls++;return {status:'REVIEW_REQUIRED',reason:'fixture',...flags}};
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'DENIED');
+ assert.equal(calls,0);
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+}));
+test('capital review detects terminal receipt drift during broker reads',()=>fixture(async(db,p)=>{
+ p.getBrokerCapitalReleaseReview=async()=>{db.prepare('UPDATE execution_terminal_evidence_v1 SET evidence_hash=?').run('a'.repeat(64));return {status:'REVIEW_REQUIRED',reason:'fixture',...flags}};
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'DENIED');
+ assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
+}));
+test('capital review rolls back trigger-induced terminal receipt deletion',()=>fixture(async(db,p)=>{
+ db.exec('CREATE TRIGGER delete_terminal AFTER INSERT ON owner_capital_review_v1 BEGIN DELETE FROM execution_terminal_evidence_v1; END');
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'UNKNOWN');
+ assert.equal(db.prepare('SELECT COUNT(*) FROM execution_terminal_evidence_v1').pluck().get(),1);
+ assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+}));
