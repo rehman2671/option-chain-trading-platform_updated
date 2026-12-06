@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import type {PaperPosition,OptionChainSnapshot} from '../../types.js';
 import {paperId} from './paperManualMutation.js';
+import {enqueueManualPaperReview} from './manualPaperReviewOutbox.js';
 import {deriveManualPaperMark,type ModeledPaperMark} from './manualPaperMtmEvidence.js';
 type Result={status:'MARKED'|'CLOSED';mark:ModeledPaperMark;timestamp:string}|{status:'SKIPPED'|'UNAVAILABLE'};
 /** Apply one modeled mark against the exact owner/position state originally read.
@@ -49,6 +50,13 @@ export function applyVerifiedManualPaperMark(db:Database.Database,p:PaperPositio
   }
   const saved=read.get(p.id,p.userId) as Record<string,unknown>|undefined;
   if(changed!==1||!saved||Object.keys(expected).some(k=>saved[k]!==expected[k]))throw Error('PAPER_MTM_WRITE_UNCONFIRMED');
+  if(mark.autoCloseReason){
+   enqueueManualPaperReview(db,{...p,
+     strategyName:typeof row.strategy_name==='string'?row.strategy_name:p.strategyName,
+     legLabel:typeof row.leg_label==='string'?row.leg_label:undefined},mark.currentPrice,mark.pnl,mark.autoCloseReason,timestamp);
+   const after=read.get(p.id,p.userId) as Record<string,unknown>|undefined;
+   if(!after||Object.keys(expected).some(k=>after[k]!==expected[k]))throw Error('PAPER_MTM_WRITE_UNCONFIRMED');
+  }
   assertWatermark();
   return {status:mark.autoCloseReason?'CLOSED':'MARKED',mark,timestamp};
  }).immediate();}catch{return {status:'UNAVAILABLE'};}
