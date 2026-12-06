@@ -51,12 +51,24 @@ export function closeOwnedPaperGroup(db:Database.Database,owner:string,groupId:s
  return db.transaction(()=>{
   const rows=db.prepare("SELECT * FROM paper_positions WHERE user_id=? AND COALESCE(NULLIF(strategy_group_id,''),id)=? AND status='OPEN' ORDER BY id LIMIT ?").all(owner,groupId,PAPER_ADMISSION_ROW_LIMIT+1) as CloseRow[];
   if(rows.length>PAPER_ADMISSION_ROW_LIMIT)throw Error('PAPER_GROUP_TOO_LARGE');
+  const calculated=settleOpenPaperRows(db,owner,rows,reason);
+  if(db.prepare("SELECT id FROM paper_positions WHERE user_id=? AND COALESCE(NULLIF(strategy_group_id,''),id)=? AND status='OPEN' LIMIT 1").get(owner,groupId))
+   throw Error('PAPER_GROUP_RESIDUAL_OPEN');
+  return calculated;
+ }).immediate();
+}
+
+/** Shared single/group settlement, called only inside an immediate transaction.
+ * Explicit user exits are hypothetical, never broker-confirmed or market-authenticated. */
+function settleOpenPaperRows(db:Database.Database,owner:string,rows:CloseRow[],reason:string,explicitExit?:number){
   const timestamp=new Date().toISOString();
   const calculated=rows.map(row=>{
    if(!paperId(row.id)||row.user_id!==owner||row.status!=='OPEN'||!paperPremium(row.current_price)||!paperPremium(row.entry_price)||row.entry_price<=0||
     !Number.isSafeInteger(row.quantity)||row.quantity<=0||!['BUY','SELL'].includes(row.action))throw Error('PAPER_GROUP_INVALID_LEG');
-   const pnl=money((row.action==='BUY'?1:-1)*(row.current_price-row.entry_price)*row.quantity);
-   return {row,exitPrice:row.current_price,pnl,timestamp};
+   const exitPrice=explicitExit??row.current_price;
+   if(!paperPremium(exitPrice))throw Error('PAPER_GROUP_INVALID_LEG');
+   const pnl=money((row.action==='BUY'?1:-1)*(exitPrice-row.entry_price)*row.quantity);
+   return {row,exitPrice,pnl,timestamp,source:explicitExit===undefined?'STORED_MODELED_MARK' as const:'CALLER_HYPOTHETICAL_PREMIUM' as const};
   });
   const update=db.prepare("UPDATE paper_positions SET status='CLOSED',closed_at=?,exit_price=?,pnl=?,close_reason=? WHERE id=? AND user_id=? AND status='OPEN'");
   const read=db.prepare("SELECT user_id,status,closed_at,exit_price,pnl,close_reason FROM paper_positions WHERE id=? AND user_id=?");
@@ -68,8 +80,26 @@ export function closeOwnedPaperGroup(db:Database.Database,owner:string,groupId:s
    if(!saved||saved.user_id!==owner||saved.status!=='CLOSED'||saved.closed_at!==timestamp||saved.exit_price!==item.exitPrice||saved.pnl!==item.pnl||saved.close_reason!==reason)
     throw Error('PAPER_GROUP_WRITE_UNCONFIRMED');
   }
-  if(db.prepare("SELECT id FROM paper_positions WHERE user_id=? AND COALESCE(NULLIF(strategy_group_id,''),id)=? AND status='OPEN' LIMIT 1").get(owner,groupId))
-   throw Error('PAPER_GROUP_RESIDUAL_OPEN');
-  return calculated;
+ return calculated;
+}
+/** Owner-only single close. Preserve explicit hypothetical exit support; no caller P&L. */
+export function closeOwnedPaperLeg(db:Database.Database,owner:string,id:string,reason:string,explicitExit?:number){
+ if(!paperId(owner)||owner==='GLOBAL'||!paperId(id)||!paperReason(reason)||(explicitExit!==undefined&&!paperPremium(explicitExit)))throw Error('PAPER_LEG_INVALID_REQUEST');
+ return db.transaction(()=>{
+  const row=db.prepare("SELECT * FROM paper_positions WHERE user_id=? AND id=? AND status='OPEN'").get(owner,id) as CloseRow|undefined;
+  if(!row)return null;
+  return settleOpenPaperRows(db,owner,[row],reason,explicitExit)[0];
+ }).immediate();
+}
+/** Account reset does not delete durable idempotency receipts or other owners. */
+export function resetOwnedPaperPositions(db:Database.Database,owner:string){
+ if(!paperId(owner)||owner==='GLOBAL')throw Error('PAPER_RESET_INVALID_OWNER');
+ return db.transaction(()=>{
+  const before=db.prepare('SELECT COUNT(*) FROM paper_positions WHERE user_id=?').pluck().get(owner) as number;
+  if(!Number.isSafeInteger(before)||before<0)throw Error('PAPER_RESET_COUNT_INVALID');
+  const result=db.prepare('DELETE FROM paper_positions WHERE user_id=?').run(owner);
+  const remaining=db.prepare('SELECT 1 FROM paper_positions WHERE user_id=? LIMIT 1').get(owner);
+  if(result.changes!==before||remaining)throw Error('PAPER_RESET_WRITE_UNCONFIRMED');
+  return before;
  }).immediate();
 }

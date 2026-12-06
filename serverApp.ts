@@ -20,7 +20,7 @@ import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.
 import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLeg} from './src/server/engine/paperManualMutation.js';
 import {randomUUID} from 'node:crypto';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
-import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup} from './src/server/engine/paperPortfolioIntegrity.js';
+import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
 import {readPaperAdmissionSnapshot,modeledPaperAdmissionAvailable,standalonePaperRequirement,commitUnchangedPaperAdmission,PAPER_ADMISSION_ROW_LIMIT} from './src/server/engine/paperAdmissionSnapshot.js';
 import { globalBasketEngine } from './src/server/engine/basketEngine.js';
 import { runOptionBacktest } from './src/server/engine/backtestEngine.js';
@@ -1125,39 +1125,15 @@ async function startServer() {
       const closeReasonParam = req.body?.reason ?? 'Manual Square Off';
       if(!paperReason(closeReasonParam)||(exitPriceParam!==undefined&&!paperPremium(exitPriceParam)))return res.status(400).json({error:'Invalid paper exit premium or reason'});
 
-      const pos = dbEngine.getPaperPositionById(id, userId);
-      if (!pos || pos.status !== 'OPEN') {
-        return res.status(404).json({ error: 'Open paper position not found' });
-      }
-
-      const exitPrice = exitPriceParam !== undefined ? exitPriceParam : pos.currentPrice;
-      if(!paperPremium(exitPrice)||!paperPremium(pos.entryPrice)||pos.entryPrice<=0||!Number.isSafeInteger(pos.quantity)||pos.quantity<=0||!['BUY','SELL'].includes(pos.action))return res.status(409).json({error:'Paper position evidence invalid'});
-      const pnl = pos.action === 'BUY'
-        ? (exitPrice - pos.entryPrice) * pos.quantity
-        : (pos.entryPrice - exitPrice) * pos.quantity;
-
-      if(!Number.isFinite(pnl))return res.status(409).json({error:'Paper P&L unavailable'});
-      const closed = dbEngine.closePaperPosition(id, exitPrice, Number(pnl.toFixed(2)), closeReasonParam, userId);
-      if (closed) {
-        const saved=dbEngine.getPaperPositionById(id,userId);
-        if(saved?.status!=='CLOSED'||saved.exitPrice!==exitPrice||saved.pnl!==Number(pnl.toFixed(2)))return res.status(503).json({error:'Paper close outcome unconfirmed; refresh portfolio'});
-        try {
-          tradeReviewEngine.recordFromPaperPosition(
-            pos,
-            exitPrice,
-            Number(pnl.toFixed(2)),
-            closeReasonParam,
-            new Date().toISOString()
-          );
-        } catch (revErr) {
-          console.error('[MANUAL CLOSE] Error recording trade review:', revErr);
-        }
-        updatePaperPositionsMTM(userId);
-        const portfolio = await getPaperPortfolioData(userId);
-        res.json({ success: true, portfolio });
-      } else {
-        res.status(500).json({ error: 'Failed to close position' });
-      }
+      let settled:ReturnType<typeof closeOwnedPaperLeg>;
+      try{settled=closeOwnedPaperLeg(dbEngine.getRawDatabase(),userId,id,closeReasonParam,exitPriceParam);}
+      catch(e){const code=e instanceof Error?e.message:'';return res.status(code==='PAPER_GROUP_INVALID_LEG'?409:503).json({error:'Paper close rejected or unconfirmed; refresh portfolio'});}
+      if(!settled)return res.status(404).json({error:'Open paper position not found'});
+      try{tradeReviewEngine.recordFromPaperPosition(settled.row,settled.exitPrice,settled.pnl,closeReasonParam,settled.timestamp);}
+      catch{console.error('[MANUAL CLOSE] Error recording modeled trade review');}
+      const settlement={closedIds:[settled.row.id],exitPrice:settled.exitPrice,pnl:settled.pnl,source:settled.source,brokerFillVerified:false};
+      try{updatePaperPositionsMTM(userId);const portfolio=await getPaperPortfolioData(userId);return res.json({success:true,...settlement,portfolio});}
+      catch{return res.json({success:true,...settlement,portfolioRefreshRequired:true});}
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -1213,9 +1189,9 @@ async function startServer() {
       const user = getUserFromRequest(req);
       const userId = user?.id;
       if (!userId) return res.status(401).json({error:'Authentication required'});
-      dbEngine.clearUserPaperPositions(userId);
-      const portfolio = await getPaperPortfolioData(userId);
-      res.json({ success: true, portfolio });
+      const deletedCount=resetOwnedPaperPositions(dbEngine.getRawDatabase(),userId);
+      try{const portfolio=await getPaperPortfolioData(userId);return res.json({success:true,deletedCount,portfolio});}
+      catch{return res.json({success:true,deletedCount,portfolioRefreshRequired:true});}
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
