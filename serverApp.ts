@@ -22,6 +22,7 @@ import {manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvide
 import {applyVerifiedManualPaperMark} from './src/server/engine/verifiedManualPaperMark.js';
 import {readBoundedPaperMtmPage} from './src/server/engine/boundedPaperMtmPage.js';
 import {pruneOrphanPaperMarkWatermarks} from './src/server/engine/paperMarkWatermarkMaintenance.js';
+import {deliverManualPaperReviews} from './src/server/engine/manualPaperReviewOutbox.js';
 import {randomUUID} from 'node:crypto';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
@@ -172,23 +173,22 @@ function updatePaperPositionsMTM(targetUserId?: string | null) {
     try{
       const expiry=manualPaperSnapshotExpiry(pos);
       if(expiry===null)continue;
-      const saved=applyVerifiedManualPaperMark(db,pos,globalMarketFeed.peekCachedPaperSnapshot(pos.symbol,expiry),Date.now());
-      if(saved.status==='CLOSED'&&saved.mark.autoCloseReason){
-        const {mark,timestamp}=saved;
-        // No review before verified settlement commit.
-        dbEngine.saveTradeReviewFromPaperPosition(pos,mark.currentPrice,mark.pnl,mark.autoCloseReason,timestamp);
-        tradeReviewEngine.recordFromPaperPosition(pos,mark.currentPrice,mark.pnl,mark.autoCloseReason,timestamp);
-      }
+      applyVerifiedManualPaperMark(db,pos,globalMarketFeed.peekCachedPaperSnapshot(pos.symbol,expiry),Date.now());
     }catch{/* Unavailable evidence does not settle a position. */}
   }
 }
 
+let paperReviewDeliveryCursor:number|null=null;
 let watermarkMaintenanceCursor:number|null=null;
 let lastWatermarkMaintenanceMs=0;
 // Background MTM interval every 5 seconds (5000ms)
 setInterval(() => {
   try {
     updatePaperPositionsMTM();
+    const reviews=deliverManualPaperReviews(dbEngine.getRawDatabase(),paperReviewDeliveryCursor,(pos,exitPrice,pnl,reason,closedAt)=>{
+      dbEngine.saveTradeReviewFromPaperPosition(pos,exitPrice,pnl,reason,closedAt);
+    });
+    if(reviews.status==='OK')paperReviewDeliveryCursor=reviews.nextCursor;
     const now=Date.now();
     if(now-lastWatermarkMaintenanceMs>=60000){
       lastWatermarkMaintenanceMs=now;
