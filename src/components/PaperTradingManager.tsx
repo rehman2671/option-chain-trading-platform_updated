@@ -174,7 +174,7 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
       });
       const data = await res.json();
       if (data.success) {
-        showToastMsg('Stop-Loss & Target Price Updated!');
+        showToastMsg('Paper risk levels saved. Automatic settlement requires a fresh practice-mode mark.');
         setEditingPos(null);
         fetchPortfolio();
       }
@@ -208,8 +208,9 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
           <div>
             <h2 className="text-sm font-black text-slate-100">Paper Trading Virtual Terminal</h2>
             <p className="text-[10px] text-slate-400 mt-0.5">
-              Live MTM Engine • Simulated Order Execution Engine • ₹10,00,000 Initial Virtual Capital
+              Modeled MTM • Simulated Order Execution • ₹10,00,000 Initial Virtual Capital
             </p>
+            <p className="text-xs text-amber-300 mt-1">Exact-expiry cached marks only; last stored prices may be stale. Untimed broker-chain marks are indicative; automatic SL/TP settlement is practice-mode only. Legacy CURRENT-expiry option legs require manual review.</p>
           </div>
         </div>
 
@@ -535,7 +536,7 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-sm font-bold text-slate-100 flex items-center space-x-2">
                 <Sliders className="w-4 h-4 text-cyan-400" />
-                <span>Configure SL / Target Price</span>
+                <span>Configure paper SL / Target Price</span>
               </h3>
               <button onClick={() => setEditingPos(null)} className="text-slate-400 hover:text-slate-200">
                 <XCircle className="w-5 h-5" />
