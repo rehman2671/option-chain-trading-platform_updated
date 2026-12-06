@@ -374,7 +374,21 @@ export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:Verifie
     enteredAt:opening.at,assumedExchangeExpiryDateIST:opening.expiry,lotSize:opening.lotSize,lots:lifecycle.paperRemainingQuantity/opening.lotSize,
     assumedEntryAskPremiumPoints:opening.entryAsk,assumedNonRecoverableFeesINR:0},policy:input.policy as unknown as Phase76PaperPolicy,quotes});
   if(risk.status==='INVALID_INPUT')return fail('INVALID','PREMIUM_REVIEW_POLICY_OR_QUOTE_INVALID');
+  // The confirmed paper high-water mark may persist overnight; a recent bid
+  // from a closed or previous declared session is NOT a current mark.
+  const evaluation=iso(input.asOf);
+  const currentSession=s.sessions.find(x=>x.sessionDate===day(evaluation)&&evaluation>=iso(x.openAt)&&evaluation<iso(x.closeAt)&&x.sessionDate<=opening.expiry);
+  const lastQuote=quotes.at(-1);
+  const markInDeclaredSession=!!currentSession&&!!lastQuote&&iso(lastQuote.observedAt)>=iso(currentSession.openAt)&&iso(lastQuote.observedAt)<iso(currentSession.closeAt);
+  if(!markInDeclaredSession){
+   risk.latestIndicativeBidMarkINR=null;
+   risk.latestIndicativePnLAfterFeesINR=null;
+   risk.status='PAPER_REVIEW_REQUIRED';
+   if(!risk.alerts.includes('STALE_OR_MISSING_QUOTE_REVIEW'))risk.alerts.push('STALE_OR_MISSING_QUOTE_REVIEW');
+   risk.alerts=risk.alerts.filter(a=>!['INDICATIVE_LOSS_BUDGET_REVIEW','TRAIL_BREACH_REVIEW','PRE_TARGET_GIVEBACK_REVIEW','OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW'].includes(a));
+   risk.reasonCodes.push('CURRENT_MARK_OUTSIDE_DECLARED_SESSION_OR_UNAVAILABLE');
+  }
   return {...AUTH,status:'OK' as const,scenarioId,revision:row.revision,tailHash:row.tail_hash,lifecycleStatus:lifecycle.status,
-   feesExcluded:true,calendarAuthenticated:false,confirmationWindowResetAfterPartialOrRecovery:true,review:risk};
+   feesExcluded:true,calendarAuthenticated:false,confirmationWindowResetAfterPartialOrRecovery:true,markInDeclaredSession,review:risk};
  })();}catch{return fail('UNAVAILABLE','PREMIUM_REVIEW_UNAVAILABLE');}
 }
