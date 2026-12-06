@@ -27,7 +27,7 @@ type AccountIntentRow={account_scope:string;owner_id:string;intent_id:string;ins
 type AccountReservationRow={account_scope:string;owner_id:string;intent_id:string;amount_paise:number;state:string;created_at:number};
 type AccountSnapshot={intents:AccountIntentRow[];reservations:AccountReservationRow[]};
 const validIntentRow=(r:AccountIntentRow,scope:string,now:number)=>r.account_scope===scope&&identifier(r.owner_id)&&identifier(r.intent_id)&&
- typeof r.instrument_key==='string'&&/^(NSE_FO|BSE_FO)\\|[0-9]+$/.test(r.instrument_key)&&['I','D'].includes(r.product)&&['BUY','SELL'].includes(r.side)&&
+ typeof r.instrument_key==='string'&&/^(NSE_FO|BSE_FO)\|[0-9]+$/.test(r.instrument_key)&&['I','D'].includes(r.product)&&['BUY','SELL'].includes(r.side)&&
  typeof r.tag==='string'&&/^[A-Za-z0-9_-]{1,40}$/.test(r.tag)&&validStoredIntentState(r,now);
 const validReservationRow=(r:AccountReservationRow,scope:string,now:number)=>r.account_scope===scope&&identifier(r.owner_id)&&identifier(r.intent_id)&&
  Number.isSafeInteger(r.amount_paise)&&r.amount_paise>0&&['HELD','UNKNOWN'].includes(r.state)&&Number.isSafeInteger(r.created_at)&&r.created_at>0&&r.created_at<=now;
