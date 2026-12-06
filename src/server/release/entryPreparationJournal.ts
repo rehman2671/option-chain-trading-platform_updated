@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import {createHash} from 'node:crypto';
 import {initCapitalReservationLedger,reserveCapitalReadOnlyAuthority,markReservationUnknown} from './capitalReservationLedger.js';
 import {initDurableOrderIntentLedger,claimDurableIntent,recordIntentEvidence,validStoredIntentState,type DurableIntent} from './durableOrderIntentLedger.js';
 import {initDurableDrawdownLedger,readDurableDrawdown} from './durableDrawdownLedger.js';
@@ -63,6 +64,18 @@ export function inspectAccountJournalIntegrity(db:Database.Database,scope:string
   if(!s)return unknown();
   return {...flags,status:!pairedAccountSnapshot(s)||s.reservations.some(r=>r.state==='UNKNOWN')?'RECOVERY_REQUIRED' as const:'LOCAL_CONSISTENT' as const};
  })();}catch{return unknown();}
+}
+
+/** Internal compare-only fingerprint for a single configured owner's complete
+ * paired account journal. UNKNOWN reservations are permitted for review,
+ * never release. Do not expose the fingerprint or underlying rows to clients. */
+export function fingerprintOwnerAccountJournal(db:Database.Database,scope:string,owner:string,now:number):string|null{
+ if(!identifier(scope)||!identifier(owner)||owner==='GLOBAL'||!Number.isSafeInteger(now)||now<=0)return null;
+ try{return db.transaction(()=>{
+  const snapshot=readAccountSnapshot(db,scope,now);
+  if(!snapshot||!pairedAccountSnapshot(snapshot)||snapshot.intents.some(r=>r.owner_id!==owner)||snapshot.reservations.some(r=>r.owner_id!==owner))return null;
+  return createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
+ })();}catch{return null;}
 }
 
 export function initEntryPreparationJournal(db:Database.Database):void{

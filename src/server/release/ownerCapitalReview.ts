@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
 import {validOrderIntent,type OrderIntentEvidence} from './brokerOrderReconciliationEvidence.js';
 import {validStoredIntentState} from './durableOrderIntentLedger.js';
+import {fingerprintOwnerAccountJournal} from './entryPreparationJournal.js';
 import type {ReleaseReview} from './brokerCapitalReleaseReview.js';
 export interface OwnerCapitalReviewProvider{
  getLiveConnectionStatus:()=>{isConnected:boolean;userId?:string};
@@ -16,7 +17,7 @@ const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9:_-]{1,128}$/
 function connection(p:OwnerCapitalReviewProvider):NativeConnectionIdentity{
  const s=p.getLiveConnectionStatus();return {isConnected:s.isConnected,userId:s.userId,authEpoch:p.getBrokerAuthEpoch()};
 }
-type Target={account:string;epoch:number;owner:string;intent:OrderIntentEvidence;observedAt:number;amount:number;reservationState:string;reservationCreatedAt:number};
+type Target={account:string;epoch:number;owner:string;intent:OrderIntentEvidence;observedAt:number;amount:number;reservationState:string;reservationCreatedAt:number;accountFingerprint:string};
 function target(db:Database.Database,p:VerifiedPrincipal,c:NativeConnectionIdentity,intentId:string,now:number):Target|null{
  const user=db.prepare('SELECT session_version FROM users WHERE id=? AND is_active=1').get(p.userId) as {session_version:number}|undefined;
  const b=resolveServerBrokerOwnerBinding(p,user?.session_version??null,c,process.env.BROKER_PREPARATION_OWNER_MAP,now);
@@ -29,7 +30,9 @@ function target(db:Database.Database,p:VerifiedPrincipal,c:NativeConnectionIdent
   !Number.isSafeInteger(r.observed_at)||r.observed_at<=0||r.observed_at>now)return null;
  const intent:OrderIntentEvidence={orderId:r.broker_order_id,instrumentKey:r.instrument_key,product:r.product,side:r.side,quantity:r.quantity,tag:r.tag};
  if(!validOrderIntent(intent))return null;
- return {account:b.accountId,epoch:b.authEpoch,owner:b.ownerId,intent,observedAt:r.observed_at,amount:r.amount_paise,reservationState:r.reservation_state,reservationCreatedAt:r.reservation_created_at};
+ const accountFingerprint=fingerprintOwnerAccountJournal(db,b.accountId,b.ownerId,now);
+ if(!accountFingerprint)return null;
+ return {account:b.accountId,epoch:b.authEpoch,owner:b.ownerId,intent,observedAt:r.observed_at,amount:r.amount_paise,reservationState:r.reservation_state,reservationCreatedAt:r.reservation_created_at,accountFingerprint};
 }
 export function initOwnerCapitalReview(db:Database.Database){
  db.exec(`CREATE TABLE IF NOT EXISTS owner_capital_review_v1(
@@ -60,7 +63,7 @@ export async function reviewOwnerCapital(db:Database.Database,principal:Verified
    if(!current||JSON.stringify(initial)!==JSON.stringify(current))return out('DENIED','REVIEW_TARGET_OR_SESSION_CHANGED');
    initOwnerCapitalReview(db);
    const previous=db.prepare('SELECT owner_id,recorded_at FROM owner_capital_review_v1 WHERE account_scope=? AND intent_id=?').get(initial.account,intentId) as {owner_id:string;recorded_at:number}|undefined;
-   if(previous&&(previous.owner_id!==initial.owner||previous.recorded_at>=now))return out('UNKNOWN','REVIEW_CLOCK_OR_OWNER_CONFLICT');
+   if(previous&&(previous.owner_id!==initial.owner||!Number.isSafeInteger(previous.recorded_at)||previous.recorded_at<=0||previous.recorded_at>=now))return out('UNKNOWN','REVIEW_CLOCK_OR_OWNER_CONFLICT');
    const w=db.prepare(`INSERT INTO owner_capital_review_v1 VALUES(?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(account_scope,intent_id) DO UPDATE SET session_version=excluded.session_version,auth_epoch=excluded.auth_epoch,
     order_id=excluded.order_id,intent_observed_at=excluded.intent_observed_at,reserved_paise=excluded.reserved_paise,
@@ -70,6 +73,8 @@ export async function reviewOwnerCapital(db:Database.Database,principal:Verified
    if(w.changes!==1||!saved||saved.owner_id!==initial.owner||saved.session_version!==principal.sessionVersion||
      saved.auth_epoch!==initial.epoch||saved.order_id!==initial.intent.orderId||saved.intent_observed_at!==initial.observedAt||
      saved.reserved_paise!==initial.amount||saved.status!==review.status||saved.recorded_at!==now)throw Error('REVIEW_WRITE_UNCONFIRMED');
+   const final=target(db,principal,connection(provider),intentId,now);
+   if(!final||JSON.stringify(initial)!==JSON.stringify(final))throw Error('REVIEW_ACCOUNT_OR_SESSION_CHANGED');
    return out(review.status,review.status==='REVIEW_REQUIRED'?'INDEPENDENT_RECONCILIATION_REQUIRED':review.status==='BLOCKED'?'BROKER_EXPOSURE_OR_ORDER_BLOCKED':'BROKER_EVIDENCE_UNAVAILABLE',now);
   }).immediate();
  }catch{return out('UNKNOWN','REVIEW_UNAVAILABLE_CAPITAL_RETAINED');}
