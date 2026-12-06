@@ -173,7 +173,20 @@ const nativeClock=()=>{let n=0;return ()=>now+Math.min(n++,1)};
 test('native coordinator obtains pinned broker reads and records non-dispatch candidate atomically',()=>nativeFixture(async(db,p,x)=>{
  const r=await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock());
  assert.equal(r.status,'PREPARED');assert.equal(r.orderAuthorized,false);assert.equal(r.capitalReleaseAuthorized,false);assert.deepEqual(counts(db),[1,1,1]);
- assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'REPLAY');
+ const before=tables.map(t=>db.prepare('SELECT * FROM '+t).all());
+ // A repeated call must not reset time before the durable intent was created.
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,nativeClock())).status,'DENIED');
+ const retryAt=now+2;
+ const retryClock=()=>{let n=0;return ()=>retryAt+Math.min(n++,1)};
+ // Native evidence from the earlier call cannot be reused as a fresh read.
+ assert.equal((await prepareFromNativeCandidateReads(db,principal,p,x,retryClock())).reason,'NATIVE_PREPARATION_EVIDENCE_UNAVAILABLE');
+ const c=candidate();
+ p.getExactListedOptionEvidence=async r=>{assert.deepEqual(r,c.listing.request);return {...c.listing,observedAt:retryAt}};
+ p.getBoundBrokerEntryEvidence=async i=>{assert.deepEqual(i,c.risk.expected);return {...c.risk.broker,observedAt:retryAt,receivedAt:retryAt+1,snapshot:{...c.risk.broker.snapshot,checkedAt:new Date(retryAt).toISOString()}}};
+ const replay=await prepareFromNativeCandidateReads(db,principal,p,x,retryClock());
+ assert.equal(replay.status,'REPLAY',replay.reason);
+ assert.equal(replay.orderAuthorized,false);assert.equal(replay.capitalReleaseAuthorized,false);
+ assert.deepEqual(tables.map(t=>db.prepare('SELECT * FROM '+t).all()),before);
 }));
 test('native coordinator rejects wrong session before provider evidence reads',()=>nativeFixture(async(db,p,x)=>{
  let calls=0;p.getBoundBrokerEntryEvidence=async()=>{calls++;return null};p.getExactListedOptionEvidence=async()=>{calls++;return null};
