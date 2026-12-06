@@ -6,6 +6,8 @@ on:
       - 'package-lock.json'
       - 'scripts/dependency_audit_report.mjs'
       - 'scripts/dependency_audit_report.test.mjs'
+      - 'scripts/dependency_fix_preview.mjs'
+      - 'scripts/dependency_fix_preview.test.mjs'
       - '.github/workflows/dependency-audit-evidence.yml'
   workflow_dispatch:
 permissions:
@@ -22,6 +24,32 @@ jobs:
         with:
           node-version: '22'
       - name: Audit report parser tests
-        run: node --test scripts/dependency_audit_report.test.mjs
+        run: node --test scripts/dependency_audit_report.test.mjs scripts/dependency_fix_preview.test.mjs
       - name: Locked full and production dependency audit (no install or lifecycle scripts)
+        run: node scripts/dependency_audit_report.mjs
+
+  compatible-fix-preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Generate compatible lockfile candidate (ephemeral only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp package-lock.json "$RUNNER_TEMP/original-package-lock.json"
+          cp package.json "$RUNNER_TEMP/original-package.json"
+          set +e
+          npm audit fix --package-lock-only --ignore-scripts --no-fund --json > "$RUNNER_TEMP/fix-result.json"
+          result=$?
+          set -e
+          test "$result" -eq 0 || test "$result" -eq 1
+          cmp package.json "$RUNNER_TEMP/original-package.json"
+          node scripts/dependency_fix_preview.mjs "$RUNNER_TEMP/original-package-lock.json" package-lock.json
+      - name: Audit candidate dependency tree
         run: node scripts/dependency_audit_report.mjs
