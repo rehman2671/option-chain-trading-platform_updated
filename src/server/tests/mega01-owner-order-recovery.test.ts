@@ -238,3 +238,17 @@ test('terminal receipt trigger cannot rewrite selected intent or silently author
  assert.equal(db.prepare('SELECT filled_quantity FROM execution_intent_v1').pluck().get(),null);
  assert.equal(db.prepare('SELECT COUNT(*) FROM execution_terminal_evidence_v1').pluck().get(),0);
 }));
+
+test('recovery refuses terminal receipt drift during native reads',()=>withDb(async db=>{
+ const p=fixture();p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0});
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'RECORDED');
+ p.getOrderTrades=async()=>{db.exec("UPDATE execution_terminal_evidence_v1 SET evidence_hash='"+'a'.repeat(64)+"'");return [trade]};
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+2)).status,'DENIED');
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+}));
+test('recovery refuses orphan terminal receipt before native reads',()=>withDb(async db=>{
+ db.prepare('INSERT INTO execution_terminal_evidence_v1 VALUES(?,?,?,?,?,?)').run('account-a','orphan','owner-a','order-b','a'.repeat(64),now);
+ const p=fixture();let calls=0;p.getOrderBook=async()=>{calls++;return [base]};
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'DENIED');
+ assert.equal(calls,0);
+}));
