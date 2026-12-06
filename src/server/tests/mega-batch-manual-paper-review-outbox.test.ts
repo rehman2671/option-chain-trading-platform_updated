@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import type {PaperPosition} from '../../types.js';
-import {enqueueManualPaperReview,deliverManualPaperReviews,PAPER_REVIEW_DELIVERY_LIMIT} from '../engine/manualPaperReviewOutbox.js';
+import {enqueueManualPaperReview,deliverManualPaperReviews,inspectOwnerPaperReviewReceipts,PAPER_REVIEW_DELIVERY_LIMIT} from '../engine/manualPaperReviewOutbox.js';
 const opened='2026-12-01T10:00:00+05:30',closed='2026-12-06T10:00:00+05:30';
 const pos:PaperPosition={id:'leg',userId:'owner-a',symbol:'NIFTY',strategyName:'paper',strikePrice:25000,type:'CE',action:'BUY',quantity:50,lotSize:50,entryPrice:100,currentPrice:75,pnl:-1250,pnlPercent:-25,status:'OPEN',openedAt:opened,expiry:'2026-12-24',stopLoss:80,targetPrice:130};
 function fixture(){
@@ -54,5 +54,42 @@ test('bounded review recovery advances past failed receipts and wraps at end',()
   const b=deliverManualPaperReviews(db,a.nextCursor,writer(db));
   assert.equal(b.matched,1);assert.equal(b.nextCursor,null);
   assert.equal(deliverManualPaperReviews(db,null,writer(db)).matched,PAPER_REVIEW_DELIVERY_LIMIT);
+ }finally{db.close();}
+});
+
+test('ambiguous legacy review ID shared by distinct owners or entry lives stays pending',()=>{
+ const db=fixture();try{
+  seed(db);
+  db.transaction(()=>enqueueManualPaperReview(db,{...pos,userId:'owner-b'},75,-1250,'Stop Loss Hit',closed)).immediate();
+  seed(db,'reused');
+  db.transaction(()=>enqueueManualPaperReview(db,{...pos,id:'reused',openedAt:'2026-12-02T10:00:00+05:30'},75,-1250,'Stop Loss Hit',closed)).immediate();
+  seed(db,'unique');
+  let calls=0;const result=deliverManualPaperReviews(db,null,(...args)=>{calls++;writer(db)(...args)});
+  assert.equal(result.matched,1);assert.equal(result.pending,4);assert.equal(calls,1);
+  assert.deepEqual(db.prepare('SELECT trade_id FROM quant_trade_reviews').pluck().all(),['REV_unique']);
+ }finally{db.close();}
+});
+test('owner-local receipt summary contains no other owner data or authorization',()=>{
+ const db=fixture();try{
+  seed(db,'own');seed(db,'pending');
+  db.transaction(()=>enqueueManualPaperReview(db,{...pos,id:'foreign',userId:'owner-b'},75,-1250,'Stop Loss Hit',closed)).immediate();
+  writer(db)({...pos,id:'own'},75,-1250,'Stop Loss Hit',closed);
+  deliverManualPaperReviews(db,null,()=>{});
+  const r=inspectOwnerPaperReviewReceipts(db,'owner-a');
+  assert.equal(r.status,'LOCAL_RECEIPTS_PRESENT');assert.equal(r.receiptCount,2);assert.equal(r.pendingCount,1);assert.equal(r.matchingLegacyReviewCount,1);
+  assert.equal(r.legacyReviewOwnerCertified,false);assert.equal(r.brokerFillVerified,false);assert.equal(r.orderAuthorized,false);assert.equal(r.capitalReleaseAuthorized,false);
+  assert.equal(inspectOwnerPaperReviewReceipts(db,'owner-b').receiptCount,1);
+  assert.equal(inspectOwnerPaperReviewReceipts(db,'owner-c').receiptCount,0);
+  assert.equal(inspectOwnerPaperReviewReceipts(db,'GLOBAL').status,'UNAVAILABLE');
+ }finally{db.close();}
+});
+test('corrupt owner receipt evidence suppresses summary without affecting other owners',()=>{
+ const db=fixture();try{
+  seed(db,'own');
+  db.transaction(()=>enqueueManualPaperReview(db,{...pos,id:'foreign',userId:'owner-b'},75,-1250,'Stop Loss Hit',closed)).immediate();
+  db.prepare("UPDATE manual_paper_review_outbox_v1 SET state='UNKNOWN' WHERE owner_id='owner-a'").run();
+  const result=inspectOwnerPaperReviewReceipts(db,'owner-a');
+  assert.equal(result.status,'UNAVAILABLE');assert.equal(result.receiptCount,null);assert.equal(result.pendingCount,null);
+  assert.equal(inspectOwnerPaperReviewReceipts(db,'owner-b').receiptCount,1);
  }finally{db.close();}
 });

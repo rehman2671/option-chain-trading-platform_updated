@@ -22,7 +22,7 @@ import {manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvide
 import {applyVerifiedManualPaperMark} from './src/server/engine/verifiedManualPaperMark.js';
 import {readBoundedPaperMtmPage} from './src/server/engine/boundedPaperMtmPage.js';
 import {pruneOrphanPaperMarkWatermarks} from './src/server/engine/paperMarkWatermarkMaintenance.js';
-import {deliverManualPaperReviews} from './src/server/engine/manualPaperReviewOutbox.js';
+import {deliverManualPaperReviews,inspectOwnerPaperReviewReceipts} from './src/server/engine/manualPaperReviewOutbox.js';
 import {randomUUID} from 'node:crypto';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
@@ -926,6 +926,17 @@ async function startServer() {
     }
   });
 
+  // Historical local modeled review evidence, not global quant reviews.
+  app.get('/api/paper-trading/review-receipts',expensiveApiLimiter,(req,res)=>{
+    res.setHeader('Cache-Control','no-store');
+    const owner=getUserFromRequest(req)?.id;
+    if(!owner)return res.status(401).json({error:'Authentication required'});
+    try{
+      const summary=inspectOwnerPaperReviewReceipts(dbEngine.getRawDatabase(),owner);
+      return res.status(summary.status==='UNAVAILABLE'?503:200).json(summary);
+    }catch{return res.status(503).json({error:'Paper review receipt evidence unavailable'});}
+  });
+
   // BUG 6 & BUG 5: /start endpoint replaces /order with margin gate and multi-leg group placement
   const manualPaperAdmission=new Set<string>();
   app.get('/api/paper-trading/admissions/:key', expensiveApiLimiter, (req,res)=>{
@@ -1072,11 +1083,10 @@ async function startServer() {
       if(!paperReason(closeReasonParam)||(exitPriceParam!==undefined&&!paperPremium(exitPriceParam)))return res.status(400).json({error:'Invalid paper exit premium or reason'});
 
       let settled:ReturnType<typeof closeOwnedPaperLeg>;
-      try{settled=closeOwnedPaperLeg(dbEngine.getRawDatabase(),userId,id,closeReasonParam,exitPriceParam);}
+      try{settled=closeOwnedPaperLeg(dbEngine.getRawDatabase(),userId,id,closeReasonParam,exitPriceParam,true);}
       catch(e){const code=e instanceof Error?e.message:'';return res.status(code==='PAPER_GROUP_INVALID_LEG'?409:503).json({error:'Paper close rejected or unconfirmed; refresh portfolio'});}
       if(!settled)return res.status(404).json({error:'Open paper position not found'});
-      try{tradeReviewEngine.recordFromPaperPosition(settled.row,settled.exitPrice,settled.pnl,closeReasonParam,settled.timestamp);}
-      catch{console.error('[MANUAL CLOSE] Error recording modeled trade review');}
+      // Durable review receipt was committed with the paper settlement.
       const settlement={closedIds:[settled.row.id],exitPrice:settled.exitPrice,pnl:settled.pnl,source:settled.source,brokerFillVerified:false};
       try{updatePaperPositionsMTM(userId);const portfolio=await getPaperPortfolioData(userId);return res.json({success:true,...settlement,portfolio});}
       catch{return res.json({success:true,...settlement,portfolioRefreshRequired:true});}
@@ -1099,13 +1109,10 @@ async function startServer() {
       const reason=req.body?.reason??'Manual Strategy Close';
       if(!paperReason(reason))return res.status(400).json({error:'Invalid paper close reason'});
       let settled:ReturnType<typeof closeOwnedPaperGroup>;
-      try{settled=closeOwnedPaperGroup(dbEngine.getRawDatabase(),userId,groupId,reason);}
+      try{settled=closeOwnedPaperGroup(dbEngine.getRawDatabase(),userId,groupId,reason,true);}
       catch(e){const code=e instanceof Error?e.message:'';return res.status(code==='PAPER_GROUP_INVALID_LEG'||code==='PAPER_GROUP_TOO_LARGE'?409:503).json({error:'Paper group close rejected or unconfirmed; refresh portfolio'});}
       if(!settled.length)return res.status(404).json({error:'No open legs found for strategy group'});
-      for(const item of settled){
-        try{tradeReviewEngine.recordFromPaperPosition(item.row,item.exitPrice,item.pnl,reason,item.timestamp);}
-        catch{console.error('[GROUP CLOSE] Error recording leg trade review');}
-      }
+      // Durable review receipts were committed atomically for all settled legs.
       // Confirmed transaction is not reversed by an unavailable presentation ledger.
       try{updatePaperPositionsMTM(userId);const portfolio=await getPaperPortfolioData(userId);return res.json({success:true,closedIds:settled.map(item=>item.row.id),portfolio});}
       catch{return res.json({success:true,closedIds:settled.map(item=>item.row.id),portfolioRefreshRequired:true});}

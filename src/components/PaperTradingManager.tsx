@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.js';
 import { usePollingInterval } from '../lib/usePollingInterval.js';
+import {parsePaperReviewSummary,type PaperReviewSummary} from '../lib/paperReviewSummary.js';
 
 interface PaperTradingManagerProps {
   snapshot: OptionChainSnapshot | null;
@@ -62,6 +63,10 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
   const [portfolioComplete,setPortfolioComplete]=useState(false);
   const [portfolioError,setPortfolioError]=useState(false);
   const portfolioRequest=useRef(0);
+  const [reviewSummary,setReviewSummary]=useState<PaperReviewSummary|null>(null);
+  const reviewRequest=useRef<AbortController|null>(null);
+  const reviewMounted=useRef(false);
+  useEffect(()=>{reviewMounted.current=true;return ()=>{reviewMounted.current=false;reviewRequest.current?.abort();reviewRequest.current=null;};},[]);
   const [positions, setPositions] = useState<PaperPosition[]>([]);
   const [closedPositions, setClosedPositions] = useState<ClosedPosition[]>([]);
   const [groups, setGroups] = useState<PaperStrategyGroup[]>([]);
@@ -105,6 +110,19 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
 
   usePollingInterval(fetchPortfolio, 3000, []);
 
+  const refreshReviewSummary=async()=>{
+    if(!reviewMounted.current||reviewRequest.current)return;
+    const controller=new AbortController();reviewRequest.current=controller;
+    try{
+      const response=await apiFetch('/api/paper-trading/review-receipts',{signal:controller.signal});
+      const raw:unknown=await response.json();
+      if(reviewMounted.current&&!controller.signal.aborted)setReviewSummary(response.ok?parsePaperReviewSummary(raw):null);
+    }catch{if(reviewMounted.current&&!controller.signal.aborted)setReviewSummary(null);}
+    finally{if(reviewRequest.current===controller)reviewRequest.current=null;}
+  };
+  usePollingInterval(refreshReviewSummary,15000,[]);
+
+
   const handleSquareOffLeg = async (id: string) => {
     setIsLoading(true);
     try {
@@ -142,7 +160,7 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
   };
 
   const handleResetPortfolio = async () => {
-    if (!window.confirm('Are you sure you want to reset your Paper Trading account? All positions and P&L history will be cleared.')) return;
+    if (!window.confirm('Are you sure you want to reset your Paper Trading account? All positions and P&L history will be cleared. Historical admission and review receipts are retained.')) return;
     setIsLoading(true);
     try {
       const res = await apiFetch('/api/paper-trading/reset', {
@@ -239,6 +257,18 @@ export const PaperTradingManager: React.FC<PaperTradingManagerProps> = ({ snapsh
           {portfolioError?'Portfolio refresh failed; displayed positions may be stale.':!ledgerAvailable?'Complete modeled account ledger unavailable; no margin estimate is certified.':'Portfolio page is incomplete; some positions or history may be missing.'}
         </div>
       )}
+      <section aria-label="Local paper review receipts" className="bg-slate-900 p-4 rounded-xl border border-slate-800 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-semibold text-slate-100">Historical modeled settlement review receipts</h3>
+          <button type="button" className="underline text-cyan-300" onClick={()=>void refreshReviewSummary()}>Refresh receipts</button>
+        </div>
+        {reviewSummary?<div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <div>Total receipts: <strong>{reviewSummary.receiptCount}</strong></div>
+          <div className={reviewSummary.pendingCount?'text-amber-300':''}>Pending: <strong>{reviewSummary.pendingCount}</strong></div>
+          <div>Historical matching review state: <strong>{reviewSummary.matchingLegacyReviewCount}</strong></div>
+        </div>:<p role="status" className="text-amber-300">Local review receipt summary unavailable or not yet loaded.</p>}
+        <p className="text-slate-400">Receipts survive portfolio reset. Historical matching state does not certify current review existence, owner of the legacy quant review, broker fills, or capital release.</p>
+      </section>
       {/* Account Ledger Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-md">

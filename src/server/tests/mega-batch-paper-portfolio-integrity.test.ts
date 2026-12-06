@@ -116,3 +116,55 @@ test('owner reset rolls back when trigger suppresses a deletion',()=>{
   assert.equal(db.prepare("SELECT COUNT(*) FROM paper_positions WHERE user_id='a'").pluck().get(),2);
  }finally{db.close();}
 });
+
+function reviewFixture(){
+ const db=fixture();
+ db.exec("ALTER TABLE paper_positions ADD COLUMN opened_at TEXT NOT NULL DEFAULT '2026-12-01T10:00:00+05:30'; ALTER TABLE paper_positions ADD COLUMN strategy_name TEXT NOT NULL DEFAULT 'paper'; ALTER TABLE paper_positions ADD COLUMN leg_label TEXT; ALTER TABLE paper_positions ADD COLUMN stop_loss REAL");
+ return db;
+}
+function insertReviewLeg(db:Database.Database,id:string,owner:string,group:string,action='BUY'){
+ db.prepare("INSERT INTO paper_positions(id,user_id,status,symbol,strike_price,option_type,action,quantity,lot_size,entry_price,current_price,pnl,strategy_group_id) VALUES(?,?,'OPEN','NIFTY',25000,'CE',?,50,50,100,80,0,?)").run(id,owner,action,group);
+}
+test('authenticated manual single settlement queues exact hypothetical exit receipt, not foreign owner',()=>{
+ const db=reviewFixture();try{
+  insertReviewLeg(db,'mine','a','g','SELL');insertReviewLeg(db,'foreign','b','g');
+  assert.equal(closeOwnedPaperLeg(db,'a','foreign','operator review',70,true),null);
+  const closed=closeOwnedPaperLeg(db,'a','mine','operator review',70,true);
+  assert.equal(closed?.source,'CALLER_HYPOTHETICAL_PREMIUM');assert.equal(closed?.pnl,1500);
+  assert.deepEqual(db.prepare('SELECT owner_id,position_id,exit_price,pnl,reason,state FROM manual_paper_review_outbox_v1').get(),
+   {owner_id:'a',position_id:'mine',exit_price:70,pnl:1500,reason:'operator review',state:'PENDING'});
+  assert.equal(closeOwnedPaperLeg(db,'a','mine','repeat',70,true),null);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM manual_paper_review_outbox_v1').pluck().get(),1);
+ }finally{db.close();}
+});
+test('manual group close persists every modeled review receipt with one closure timestamp',()=>{
+ const db=reviewFixture();try{
+  insertReviewLeg(db,'leg-a','a','g');insertReviewLeg(db,'leg-b','a','g','SELL');insertReviewLeg(db,'foreign','b','g');
+  const closed=closeOwnedPaperGroup(db,'a','g','group review',true);
+  assert.equal(closed.length,2);
+  const rows=db.prepare('SELECT owner_id,position_id,closed_at,pnl,state FROM manual_paper_review_outbox_v1 ORDER BY position_id').all();
+  assert.deepEqual(rows,[{owner_id:'a',position_id:'leg-a',closed_at:closed[0].timestamp,pnl:-1000,state:'PENDING'},
+   {owner_id:'a',position_id:'leg-b',closed_at:closed[0].timestamp,pnl:1000,state:'PENDING'}]);
+  assert.equal(db.prepare("SELECT status FROM paper_positions WHERE id='foreign'").pluck().get(),'OPEN');
+  assert.equal(resetOwnedPaperPositions(db,'a'),2);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM manual_paper_review_outbox_v1').pluck().get(),2);
+ }finally{db.close();}
+});
+test('later group receipt corruption rolls back all group closes and newly queued receipts',()=>{
+ const db=reviewFixture();try{
+  insertReviewLeg(db,'setup','a','setup');closeOwnedPaperGroup(db,'a','setup','setup',true);
+  insertReviewLeg(db,'leg-a','a','g');insertReviewLeg(db,'leg-b','a','g');
+  db.exec("CREATE TRIGGER tamper_review AFTER INSERT ON manual_paper_review_outbox_v1 WHEN NEW.position_id='leg-b' BEGIN UPDATE manual_paper_review_outbox_v1 SET pnl=999 WHERE position_id='leg-a'; END");
+  assert.throws(()=>closeOwnedPaperGroup(db,'a','g','operator close',true),/RECEIPT_UNCONFIRMED/);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM paper_positions WHERE strategy_group_id='g' AND status='OPEN'").pluck().get(),2);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM manual_paper_review_outbox_v1').pluck().get(),1);
+ }finally{db.close();}
+});
+test('group close rejects changed immutable leg data rather than certifying partial writeback',()=>{
+ const db=reviewFixture();try{
+  insertReviewLeg(db,'leg-a','a','g');insertReviewLeg(db,'leg-b','a','g');
+  db.exec("CREATE TRIGGER tamper_qty AFTER UPDATE OF status ON paper_positions WHEN NEW.id='leg-b' BEGIN UPDATE paper_positions SET quantity=1 WHERE id='leg-a'; END");
+  assert.throws(()=>closeOwnedPaperGroup(db,'a','g','operator close',true),/WRITE_UNCONFIRMED/);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM paper_positions WHERE status='OPEN' AND quantity=50").pluck().get(),2);
+ }finally{db.close();}
+});
