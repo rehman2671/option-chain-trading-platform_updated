@@ -49,6 +49,7 @@ export type PositionalPaperEvent =
   | {kind:'OPTION_L1_OBSERVED';at:string;quote:OfflineOptionBid}
   | {kind:'OPERATOR_EXIT_REVIEW_REQUESTED';at:string;requestId:string;
      quantity:number;reason:string}
+  | {kind:'OPERATOR_EXIT_REVIEW_WITHDRAWN';at:string;requestId:string;reason:'OPERATOR_WITHDRAWN'|'STALE_REVIEW'}
   | {kind:'SIMULATED_EXIT_FILL';at:string;requestId:string;quantity:number;
      quoteObservedAt:string;bid:number};
 
@@ -245,6 +246,7 @@ export function replayAdaptivePositionalPaperJournal(
   let filledQuoteTime=-Infinity;
   let firstUnconsumedPostRequestQuoteTime:number|null=null;
   let exitFillCount=0;
+  const usedRequestIds=new Set<string>();
   const seenIds=new Set<string>();
   for(let i=0;i<journal.entries.length;i++){
     const row=journal.entries[i];
@@ -329,14 +331,29 @@ export function replayAdaptivePositionalPaperJournal(
       }
       case 'OPERATOR_EXIT_REVIEW_REQUESTED':{
         if(!position||position.remaining<=0||request||
-           !ident(event.requestId)||!ident(event.reason)||
+           !ident(event.requestId)||usedRequestIds.has(event.requestId)||!ident(event.reason)||
            !Number.isInteger(event.quantity)||event.quantity<=0||
            event.quantity>position.remaining||
            event.quantity%position.lotSize!==0){
           errors.push('INVALID_OR_DUPLICATE_OPERATOR_EXIT_REVIEW');break;
         }
+        usedRequestIds.add(event.requestId);
+        exitFillCount=0;
         request={requestId:event.requestId,remaining:event.quantity,at:t};
         firstUnconsumedPostRequestQuoteTime=null;
+        break;
+      }
+      case 'OPERATOR_EXIT_REVIEW_WITHDRAWN':{
+        if(!position||!request||event.requestId!==request.requestId||
+           !['OPERATOR_WITHDRAWN','STALE_REVIEW'].includes(event.reason)){
+          errors.push('INVALID_OR_UNKNOWN_EXIT_REVIEW_WITHDRAWAL');break;
+        }
+        // Only the unfilled review is withdrawn. Prior hypothetical fills
+        // and the consumed quote watermark are immutable. This is NOT a
+        // broker cancellation; a replacement needs a fresh request ID and quote.
+        request=null;
+        firstUnconsumedPostRequestQuoteTime=null;
+        exitFillCount=0;
         break;
       }
       case 'SIMULATED_EXIT_FILL':{
