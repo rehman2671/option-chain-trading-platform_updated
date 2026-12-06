@@ -58,6 +58,13 @@ const OwnerRecoveryPanel:React.FC<{ownerId:string}>=({ownerId})=>{
   </div>
   {outcome&&<p role="status" className="text-xs text-amber-300">{outcome}</p>}
   {status==='UNAVAILABLE'&&<p role="alert" className="text-xs text-amber-300">Recovery unavailable or access not established. Do not assume there are no pending orders or reservations.</p>}
+  {view&&<p role="status" className="text-xs text-amber-300">Native evidence receipt: {({
+   EMPTY:'No local candidate or receipt recorded',
+   LOCAL_RECEIPT_MATCHED:'Original local receipt matches candidate (not independent broker certification)',
+   LEGACY_RECEIPT_MISSING:'Legacy candidate has no original receipt; independent review required',
+   REVIEW_REQUIRED:'Receipt mismatch or orphan; independent review required',
+   UNKNOWN:'Receipt state unavailable; do not infer absence or release eligibility'
+  } as const)[view.nativeReceiptStatus]}.</p>}
   {view?.status==='EMPTY'&&<p className="text-xs text-slate-300">No records in this owner’s preparation journal at last check. This does not establish broker account flatness.</p>}
   {view?.status==='REVIEW_REQUIRED'&&<div className="overflow-x-auto">
    <table className="w-full text-xs text-left">
