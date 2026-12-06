@@ -20,6 +20,9 @@ import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.
 import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLeg} from './src/server/engine/paperManualMutation.js';
 import {manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvidence.js';
 import {applyVerifiedManualPaperMark} from './src/server/engine/verifiedManualPaperMark.js';
+import {readBoundedPaperMtmPage} from './src/server/engine/boundedPaperMtmPage.js';
+import {pruneOrphanPaperMarkWatermarks} from './src/server/engine/paperMarkWatermarkMaintenance.js';
+import {deliverManualPaperReviews} from './src/server/engine/manualPaperReviewOutbox.js';
 import {randomUUID} from 'node:crypto';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
@@ -155,30 +158,43 @@ async function getPaperPortfolioData(userId?: string | null, limit?: number, off
       complete:!!evidence&&pageOffset===0&&allPositions.length===evidence.snapshot.rows.length}};
 }
 
+let globalPaperMtmCursor:string|null=null;
 function updatePaperPositionsMTM(targetUserId?: string | null) {
-  const openPositions = dbEngine.getAllOpenPaperPositionsForMtm(targetUserId);
-  if (!openPositions || openPositions.length === 0) return;
-
   const db=dbEngine.getRawDatabase();
+  const global=targetUserId===undefined;
+  if(!global&&!targetUserId)return;
+  const page=readBoundedPaperMtmPage(db,global?null:targetUserId!,global?globalPaperMtmCursor:null);
+  if(global)globalPaperMtmCursor=page.nextCursor;
+  // An owner with an unexpectedly oversized legacy ledger requires review;
+  // do not treat a partial owner refresh as a complete portfolio mutation.
+  else if(!page.complete)return;
+  const openPositions=page.positions;
   for(const pos of openPositions){
     try{
       const expiry=manualPaperSnapshotExpiry(pos);
       if(expiry===null)continue;
-      const saved=applyVerifiedManualPaperMark(db,pos,globalMarketFeed.peekCachedPaperSnapshot(pos.symbol,expiry),Date.now());
-      if(saved.status==='CLOSED'&&saved.mark.autoCloseReason){
-        const {mark,timestamp}=saved;
-        // No review before verified settlement commit.
-        dbEngine.saveTradeReviewFromPaperPosition(pos,mark.currentPrice,mark.pnl,mark.autoCloseReason,timestamp);
-        tradeReviewEngine.recordFromPaperPosition(pos,mark.currentPrice,mark.pnl,mark.autoCloseReason,timestamp);
-      }
+      applyVerifiedManualPaperMark(db,pos,globalMarketFeed.peekCachedPaperSnapshot(pos.symbol,expiry),Date.now());
     }catch{/* Unavailable evidence does not settle a position. */}
   }
 }
 
+let paperReviewDeliveryCursor:number|null=null;
+let watermarkMaintenanceCursor:number|null=null;
+let lastWatermarkMaintenanceMs=0;
 // Background MTM interval every 5 seconds (5000ms)
 setInterval(() => {
   try {
     updatePaperPositionsMTM();
+    const reviews=deliverManualPaperReviews(dbEngine.getRawDatabase(),paperReviewDeliveryCursor,(pos,exitPrice,pnl,reason,closedAt)=>{
+      dbEngine.saveTradeReviewFromPaperPosition(pos,exitPrice,pnl,reason,closedAt);
+    });
+    if(reviews.status==='OK')paperReviewDeliveryCursor=reviews.nextCursor;
+    const now=Date.now();
+    if(now-lastWatermarkMaintenanceMs>=60000){
+      lastWatermarkMaintenanceMs=now;
+      const result=pruneOrphanPaperMarkWatermarks(dbEngine.getRawDatabase(),watermarkMaintenanceCursor,now);
+      if(result.status==='OK')watermarkMaintenanceCursor=result.nextCursor;
+    }
   } catch (err) {
     console.error('Error in paper trading MTM loop:', err);
   }

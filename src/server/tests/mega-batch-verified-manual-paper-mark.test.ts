@@ -72,3 +72,21 @@ test('watermark rolls back together with an unconfirmed settlement',()=>{
   assert.equal(db.prepare('SELECT status FROM paper_positions').pluck().get(),'OPEN');
  }finally{db.close();}
 });
+
+test('verified automatic settlement commits an exact durable pending review receipt',()=>{
+ const db=fixture();try{
+  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(75),now).status,'CLOSED');
+  assert.deepEqual(db.prepare('SELECT owner_id,position_id,opened_at,closed_at,exit_price,pnl,reason,state FROM manual_paper_review_outbox_v1').get(),
+   {owner_id:pos.userId,position_id:pos.id,opened_at:pos.openedAt,closed_at:new Date(now).toISOString(),exit_price:75,pnl:-1250,reason:'Stop Loss Hit',state:'PENDING'});
+ }finally{db.close();}
+});
+test('unconfirmed durable review receipt rolls back automatic settlement and watermark',()=>{
+ const db=fixture();try{
+  db.exec("CREATE TABLE manual_paper_review_outbox_v1(owner_id TEXT NOT NULL,position_id TEXT NOT NULL,opened_at TEXT NOT NULL,closed_at TEXT NOT NULL,symbol TEXT NOT NULL,strategy_name TEXT NOT NULL,leg_label TEXT NOT NULL,entry_price REAL NOT NULL,stop_loss REAL,exit_price REAL NOT NULL,pnl REAL NOT NULL,reason TEXT NOT NULL,state TEXT NOT NULL,PRIMARY KEY(owner_id,position_id,opened_at)); CREATE TRIGGER ignore_review BEFORE INSERT ON manual_paper_review_outbox_v1 BEGIN SELECT RAISE(IGNORE); END");
+  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(100),now).status,'SKIPPED');
+  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(75,'PRACTICE',now+1),now+1).status,'UNAVAILABLE');
+  assert.equal(db.prepare('SELECT status FROM paper_positions').pluck().get(),'OPEN');
+  assert.equal(db.prepare('SELECT received_ms FROM manual_paper_mark_watermark_v1').pluck().get(),now);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM manual_paper_review_outbox_v1').pluck().get(),0);
+ }finally{db.close();}
+});

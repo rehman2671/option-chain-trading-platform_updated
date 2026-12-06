@@ -2481,6 +2481,8 @@ class DatabaseEngine {
       'CREATE INDEX IF NOT EXISTS idx_option_chains_lookup ON option_chains(symbol, expiry, strike_price, option_type);',
       'CREATE INDEX IF NOT EXISTS idx_basket_orders_strategy_status ON basket_orders(strategy_id, status, created_at DESC);',
       'CREATE INDEX IF NOT EXISTS idx_paper_positions_status ON paper_positions(status, symbol);',
+      'CREATE INDEX IF NOT EXISTS idx_paper_positions_mtm_cursor ON paper_positions(status, id);',
+      'CREATE INDEX IF NOT EXISTS idx_paper_positions_owner_mtm_cursor ON paper_positions(user_id, status, id);',
       'CREATE INDEX IF NOT EXISTS idx_paper_positions_group_status ON paper_positions(strategy_group_id, status);',
       'CREATE INDEX IF NOT EXISTS idx_oi_anomalies_zscore ON oi_anomalies(symbol, z_score DESC, timestamp DESC);',
       'CREATE INDEX IF NOT EXISTS idx_autonomous_strategies_armed ON autonomous_strategies(armed, status);',
