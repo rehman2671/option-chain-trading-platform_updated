@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
 import {validOrderIntent,type OrderIntentEvidence} from './brokerOrderReconciliationEvidence.js';
+import {validStoredIntentState} from './durableOrderIntentLedger.js';
 import type {ReleaseReview} from './brokerCapitalReleaseReview.js';
 export interface OwnerCapitalReviewProvider{
  getLiveConnectionStatus:()=>{isConnected:boolean;userId?:string};
@@ -15,20 +16,20 @@ const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9:_-]{1,128}$/
 function connection(p:OwnerCapitalReviewProvider):NativeConnectionIdentity{
  const s=p.getLiveConnectionStatus();return {isConnected:s.isConnected,userId:s.userId,authEpoch:p.getBrokerAuthEpoch()};
 }
-type Target={account:string;epoch:number;owner:string;intent:OrderIntentEvidence;observedAt:number;amount:number;reservationState:string};
+type Target={account:string;epoch:number;owner:string;intent:OrderIntentEvidence;observedAt:number;amount:number;reservationState:string;reservationCreatedAt:number};
 function target(db:Database.Database,p:VerifiedPrincipal,c:NativeConnectionIdentity,intentId:string,now:number):Target|null{
  const user=db.prepare('SELECT session_version FROM users WHERE id=? AND is_active=1').get(p.userId) as {session_version:number}|undefined;
  const b=resolveServerBrokerOwnerBinding(p,user?.session_version??null,c,process.env.BROKER_PREPARATION_OWNER_MAP,now);
  if(!b)return null;
- const r=db.prepare(`SELECT i.*,r.amount_paise,r.state AS reservation_state FROM execution_intent_v1 i
+ const r=db.prepare(`SELECT i.*,r.amount_paise,r.state AS reservation_state,r.created_at AS reservation_created_at FROM execution_intent_v1 i
  JOIN capital_reservation_v1 r ON r.account_scope=i.account_scope AND r.intent_id=i.intent_id AND r.owner_id=i.owner_id
  WHERE i.account_scope=? AND i.owner_id=? AND i.intent_id=?`).get(b.accountId,b.ownerId,intentId) as any;
- if(!r||r.state!=='TERMINAL_NO_FILL'||r.terminal!==1||r.filled_quantity!==0||
+ if(!r||!validStoredIntentState(r,now)||!Number.isSafeInteger(r.reservation_created_at)||r.reservation_created_at<=0||r.reservation_created_at>r.observed_at||r.state!=='TERMINAL_NO_FILL'||r.terminal!==1||r.filled_quantity!==0||
   !Number.isSafeInteger(r.amount_paise)||r.amount_paise<=0||r.reservation_state!=='UNKNOWN'||
   !Number.isSafeInteger(r.observed_at)||r.observed_at<=0||r.observed_at>now)return null;
  const intent:OrderIntentEvidence={orderId:r.broker_order_id,instrumentKey:r.instrument_key,product:r.product,side:r.side,quantity:r.quantity,tag:r.tag};
  if(!validOrderIntent(intent))return null;
- return {account:b.accountId,epoch:b.authEpoch,owner:b.ownerId,intent,observedAt:r.observed_at,amount:r.amount_paise,reservationState:r.reservation_state};
+ return {account:b.accountId,epoch:b.authEpoch,owner:b.ownerId,intent,observedAt:r.observed_at,amount:r.amount_paise,reservationState:r.reservation_state,reservationCreatedAt:r.reservation_created_at};
 }
 export function initOwnerCapitalReview(db:Database.Database){
  db.exec(`CREATE TABLE IF NOT EXISTS owner_capital_review_v1(
