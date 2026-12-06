@@ -20,6 +20,7 @@ import { calculateOrderAndBasketMargin } from './src/server/engine/marginEngine.
 import {paperId,paperPremium,paperReason,updateOwnedPaperRisk,validManualPaperLeg} from './src/server/engine/paperManualMutation.js';
 import {manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvidence.js';
 import {applyVerifiedManualPaperMark} from './src/server/engine/verifiedManualPaperMark.js';
+import {readBoundedPaperMtmPage} from './src/server/engine/boundedPaperMtmPage.js';
 import {randomUUID} from 'node:crypto';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
@@ -155,11 +156,17 @@ async function getPaperPortfolioData(userId?: string | null, limit?: number, off
       complete:!!evidence&&pageOffset===0&&allPositions.length===evidence.snapshot.rows.length}};
 }
 
+let globalPaperMtmCursor:string|null=null;
 function updatePaperPositionsMTM(targetUserId?: string | null) {
-  const openPositions = dbEngine.getAllOpenPaperPositionsForMtm(targetUserId);
-  if (!openPositions || openPositions.length === 0) return;
-
   const db=dbEngine.getRawDatabase();
+  const global=targetUserId===undefined;
+  if(!global&&!targetUserId)return;
+  const page=readBoundedPaperMtmPage(db,global?null:targetUserId!,global?globalPaperMtmCursor:null);
+  if(global)globalPaperMtmCursor=page.nextCursor;
+  // An owner with an unexpectedly oversized legacy ledger requires review;
+  // do not treat a partial owner refresh as a complete portfolio mutation.
+  else if(!page.complete)return;
+  const openPositions=page.positions;
   for(const pos of openPositions){
     try{
       const expiry=manualPaperSnapshotExpiry(pos);
