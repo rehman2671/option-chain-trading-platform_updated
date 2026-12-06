@@ -45,7 +45,7 @@ function validSessions(s:unknown,entry:string,expiry:string):s is DeclaredTradin
   prior=x.sessionDate;
  }
  const first=s.find(x=>x.sessionDate===day(iso(entry)));
- return !!first&&iso(entry)>=iso(first.openAt)&&iso(entry)<=iso(first.closeAt)&&s.some(x=>x.sessionDate===expiry);
+ return !!first&&iso(entry)>=iso(first.openAt)&&iso(entry)<iso(first.closeAt)&&s.some(x=>x.sessionDate===expiry);
 }
 function validEvent(e:unknown):e is PositionalPaperEvent{
  if(!e||typeof e!=='object'||Array.isArray(e))return false;
@@ -113,7 +113,7 @@ function check(s:Scenario,owner:string,scenarioId:string,now:number){
   if(e.kind==='OPTION_L1_OBSERVED'||e.kind==='SIMULATED_EXIT_FILL'){
    const t=iso(e.kind==='OPTION_L1_OBSERVED'?e.quote.observedAt:e.quoteObservedAt);
    const session=s.sessions.find(x=>x.sessionDate===day(t));
-   if(!session||day(t)>opening.expiry||iso(e.at)>iso(session.closeAt)||t<iso(session.openAt)||t>iso(session.closeAt))return null;
+   if(!session||day(t)>opening.expiry||iso(e.at)>=iso(session.closeAt)||iso(e.at)<t||t<iso(session.openAt)||t>=iso(session.closeAt))return null;
   }
  }
  const last=s.journal.entries.at(-1)!;

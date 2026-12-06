@@ -191,7 +191,7 @@ function sessionAudit(declared:DeclaredTradingSession[]|undefined,
   // The calendar MUST extend to the expiry date (even if expiry is a holiday:
   // last declared session is then less than expiry, so the operator must verify
   // a special-session/holiday expiry schedule rather than silently assume it).
-  if(declared[declared.length-1].sessionDate<expiry)
+  if(!declared.some(s=>s.sessionDate===expiry))
     return {valid:false,remaining,reason:'EXPIRY_SESSION_COVERAGE_UNVERIFIED'};
   if(nowDay>expiry)return {valid:true,remaining:0,reason:null};
   return {valid:true,remaining,reason:null};
@@ -280,6 +280,9 @@ export function replayAdaptivePositionalPaperJournal(
            event.initialStop>=event.entryAsk){
           errors.push('INVALID_OR_SECOND_PAPER_NRML_ENTRY');break;
         }
+        if(sessionAudit(declaredSessions,t,event.expiry).valid&&!activeDeclaredWindow(declaredSessions,t,event.expiry)){
+          errors.push('PAPER_OPEN_OUTSIDE_DECLARED_SESSION');break;
+        }
         position={
           positionId:event.positionId,accountScopeId:event.accountScopeId,
           instrumentKey:event.instrumentKey,expiry:event.expiry,
@@ -324,6 +327,13 @@ export function replayAdaptivePositionalPaperJournal(
            !Number.isInteger(q.askQty)||q.askQty<=0||
            (quote&&qt<=ts(quote.observedAt))){
           errors.push('INVALID_STALE_OR_WRONG_OPTION_L1');break;
+        }
+        if(sessionAudit(declaredSessions,t,position.expiry).valid){
+          const observationWindow=activeDeclaredWindow(declaredSessions,qt,position.expiry);
+          const receiptWindow=activeDeclaredWindow(declaredSessions,t,position.expiry);
+          if(!observationWindow||!receiptWindow||observationWindow.sessionDate!==receiptWindow.sessionDate){
+            errors.push('OPTION_L1_OUTSIDE_DECLARED_SESSION');break;
+          }
         }
         if(request&&qt>request.at&&qt>filledQuoteTime&&
            firstUnconsumedPostRequestQuoteTime===null)

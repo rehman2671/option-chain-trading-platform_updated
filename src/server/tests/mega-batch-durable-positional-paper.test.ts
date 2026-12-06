@@ -336,3 +336,24 @@ test('operator parser rejects contradictory review identity and quantity and dis
   assert.equal(buildPaperWithdrawal(view,'withdraw',at(13),'CANCEL_BROKER' as any),null);
  }finally{db.close();}
 });
+
+test('durable positional opening rejects exact close and retains no scenario',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const i=input();i.opening.at='2026-11-25T15:30:00+05:30';
+  assert.equal(createPositionalPaperScenario(db,principal,id,i,Date.parse(i.opening.at)).status,'INVALID');
+  assert.equal((listPositionalPaperScenarios(db,principal,Date.parse(i.opening.at)) as any).items.length,0);
+ }finally{db.close();}
+});
+test('durable closing-instant quote receipt rejects without advancing revision',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const r=ok(create(db));const close='2026-11-25T15:30:00+05:30',closeMs=Date.parse(close);
+  for(const observedAt of [close,'2026-11-25T15:29:59+05:30']){
+   const event={...quote(0),at:close,quote:{...quote(0).quote,observedAt}};
+   const result=appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId:'close-quote',event},closeMs);
+   assert.equal(result.status,'INVALID');
+   assert.equal(ok(readPositionalPaperScenario(db,principal,id,close,closeMs)).revision,1);
+  }
+ }finally{db.close();}
+});

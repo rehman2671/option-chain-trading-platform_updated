@@ -421,3 +421,26 @@ it('second fill requires a new snapshot observed strictly after first fill, not 
  j=add(j,'second',{kind:'SIMULATED_EXIT_FILL',at:iso(16,18),requestId:'X',quantity:65,quoteObservedAt:iso(16,17),bid:105});
  assert.equal(audit(j,iso(16,18)).status,'PAPER_CLOSED_PENDING_RECONCILIATION');
 });
+
+it('requires the exact expiry session rather than merely a later calendar date',()=>{
+ const missing=sessions.filter(s=>s.sessionDate!=='2026-11-30').concat({sessionDate:'2026-12-01',openAt:'2026-12-01T03:45:00Z',closeAt:'2026-12-01T10:00:00Z',sourceRecordId:'LATER_FIXTURE'});
+ const r=audit(evidence(),asOf,policy,missing);
+ assert.equal(r.status,'WAITING_FOR_RECONCILIATION');
+ assert.ok(r.reasons.includes('EXPIRY_SESSION_COVERAGE_UNVERIFIED'));
+ assert.equal(r.declaredTradingSessionsUntilExpiry,null);
+});
+it('rejects openings at the declared closing instant',()=>{
+ const j=add(emptyAdaptivePositionalPaperJournal(),'close-open',{...open,at:'2026-11-16T10:00:00Z'} as PositionalPaperEvent);
+ assert.ok(audit(j,'2026-11-16T10:00:00Z').errors.includes('PAPER_OPEN_OUTSIDE_DECLARED_SESSION'));
+});
+it('rejects quotes observed or received outside the same declared active session',()=>{
+ for(const [observedAt,receivedAt] of [
+  ['2026-11-16T10:00:00Z','2026-11-16T10:00:00Z'],
+  ['2026-11-16T09:59:00Z','2026-11-16T10:00:00Z'],
+  ['2026-11-16T09:59:00Z','2026-11-17T04:00:00Z'],
+  ['2026-11-17T03:44:00Z','2026-11-17T04:00:00Z']
+ ]){
+  const j=add(journalBase(),'bad-quote',{kind:'OPTION_L1_OBSERVED',at:receivedAt,quote:bid(observedAt)});
+  assert.ok(audit(j,receivedAt).errors.includes('OPTION_L1_OUTSIDE_DECLARED_SESSION'));
+ }
+});
