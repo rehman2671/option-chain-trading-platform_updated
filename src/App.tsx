@@ -276,6 +276,7 @@ export default function App() {
             </div>
           ) : (
             <PaperTradingManager
+              key={user?.id}
               snapshot={snapshot}
             />
           )
