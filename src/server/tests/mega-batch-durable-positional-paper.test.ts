@@ -171,3 +171,55 @@ test('stored premium review derives marks from owner journal and clears confirma
   assert.equal(reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(14),policy:reviewPolicy,quotes:[]},now).status,'INVALID');
  }finally{db.close();}
 });
+
+test('positional creation rolls back if insert revokes owner session',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  db.exec("CREATE TRIGGER revoke_create AFTER INSERT ON positional_paper_scenario_v1 BEGIN UPDATE users SET session_version=3 WHERE id=NEW.owner_id; END");
+  assert.equal(create(db).status,'UNAVAILABLE');
+  assert.equal(db.prepare('SELECT COUNT(*) FROM positional_paper_scenario_v1').pluck().get(),0);
+  assert.equal(db.prepare("SELECT session_version FROM users WHERE id='owner-a'").pluck().get(),2);
+ }finally{db.close();}
+});
+test('positional append rolls back when a trigger revokes the session',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const original=ok(create(db));
+  db.exec("CREATE TRIGGER revoke_append AFTER UPDATE ON positional_paper_scenario_v1 BEGIN UPDATE users SET is_active=0 WHERE id=NEW.owner_id; END");
+  assert.equal(append(db,original,'broker',snapshot(original.simulatedScope,10)).status,'UNAVAILABLE');
+  assert.equal(db.prepare("SELECT is_active FROM users WHERE id='owner-a'").pluck().get(),1);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(10),now)).revision,1);
+ }finally{db.close();}
+});
+test('positional append rolls back sibling scenario modification',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const original=ok(create(db));const sibling=ok(createPositionalPaperScenario(db,principal,'sibling',input(),now));
+  db.exec("CREATE TRIGGER damage_sibling AFTER UPDATE ON positional_paper_scenario_v1 WHEN NEW.scenario_id='scenario-a' BEGIN UPDATE positional_paper_scenario_v1 SET payload_json='{}' WHERE owner_id=NEW.owner_id AND scenario_id='sibling'; END");
+  assert.equal(append(db,original,'broker',snapshot(original.simulatedScope,10)).status,'UNAVAILABLE');
+  assert.equal(ok(readPositionalPaperScenario(db,principal,'sibling',at(10),now)).tailHash,sibling.tailHash);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(10),now)).revision,1);
+ }finally{db.close();}
+});
+test('positional create rolls back sibling deletion caused by insert trigger',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const original=ok(create(db));
+  db.exec("CREATE TRIGGER delete_sibling AFTER INSERT ON positional_paper_scenario_v1 WHEN NEW.scenario_id='sibling' BEGIN DELETE FROM positional_paper_scenario_v1 WHERE owner_id=NEW.owner_id AND scenario_id='scenario-a'; END");
+  assert.equal(createPositionalPaperScenario(db,principal,'sibling',input(),now).status,'UNAVAILABLE');
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(10),now)).tailHash,original.tailHash);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM positional_paper_scenario_v1').pluck().get(),1);
+ }finally{db.close();}
+});
+test('positional batch rolls back earlier valid events if later event revokes session',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  const original=ok(create(db));
+  db.exec("CREATE TRIGGER revoke_later AFTER UPDATE ON positional_paper_scenario_v1 WHEN NEW.revision=3 BEGIN UPDATE users SET session_version=3 WHERE id=NEW.owner_id; END");
+  const result=appendPositionalPaperBatch(db,principal,id,{expectedRevision:original.revision,expectedTailHash:original.tailHash,events:[
+    {eventId:'broker',event:snapshot(original.simulatedScope,10)},{eventId:'quote',event:quote(11)}]},now);
+  assert.equal(result.status,'UNAVAILABLE');
+  assert.equal(db.prepare("SELECT session_version FROM users WHERE id='owner-a'").pluck().get(),2);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(12),now)).revision,1);
+ }finally{db.close();}
+});
