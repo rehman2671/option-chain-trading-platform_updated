@@ -12,16 +12,16 @@ function fixture(){
  db.prepare("INSERT INTO paper_positions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'OPEN',NULL,NULL,NULL)").run(pos.id,pos.userId,pos.symbol,pos.expiry,pos.strikePrice,pos.type,pos.action,pos.quantity,pos.entryPrice,pos.currentPrice,pos.pnl,pos.openedAt,pos.stopLoss,pos.targetPrice);
  return db;
 }
-function chain(price:number,mode:'PRACTICE'|'LIVE'='PRACTICE'):OptionChainSnapshot{
+function chain(price:number,mode:'PRACTICE'|'LIVE'='PRACTICE',received=now):OptionChainSnapshot{
  const ce={strikePrice:25000,type:'CE',ltp:price,available:true,ltpAvailable:true,quoteSource:mode==='PRACTICE'?'PRACTICE':'UPSTOX_CHAIN_UNTIMED'} as OptionContract;
- return {symbol:'NIFTY',selectedExpiry:pos.expiry,providerMode:mode,isBrokerConnected:true,timestamp:new Date(now).toISOString(),strikes:[{strikePrice:25000,ce,pe:{...ce,type:'PE'}}]} as OptionChainSnapshot;
+ return {symbol:'NIFTY',selectedExpiry:pos.expiry,providerMode:mode,isBrokerConnected:true,timestamp:new Date(received).toISOString(),strikes:[{strikePrice:25000,ce,pe:{...ce,type:'PE'}}]} as OptionChainSnapshot;
 }
 test('verified MTM persists signed mark and exact close price atomically and repeated old state is skipped',()=>{
  const db=fixture();try{
  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(120),now).status,'MARKED');
  const marked={...pos,currentPrice:120,pnl:1000};
  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(75),now).status,'SKIPPED');
- assert.equal(applyVerifiedManualPaperMark(db,marked,chain(75),now).status,'CLOSED');
+ assert.equal(applyVerifiedManualPaperMark(db,marked,chain(75,'PRACTICE',now+1),now+1).status,'CLOSED');
  assert.deepEqual(db.prepare('SELECT status,current_price,exit_price,pnl,close_reason FROM paper_positions').get(),{status:'CLOSED',current_price:75,exit_price:75,pnl:-1250,close_reason:'Stop Loss Hit'});
  assert.equal(applyVerifiedManualPaperMark(db,marked,chain(75),now).status,'SKIPPED');
  }finally{db.close();}
@@ -51,5 +51,24 @@ test('untimed live-chain mark never auto closes even when stop is crossed',()=>{
  const db=fixture();try{
  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(75,'LIVE'),now).status,'MARKED');
  assert.deepEqual(db.prepare('SELECT status,exit_price,current_price,pnl FROM paper_positions').get(),{status:'OPEN',exit_price:null,current_price:75,pnl:-1250});
+ }finally{db.close();}
+});
+
+test('durable mark watermark rejects equal or older receipts even if a newer mark was unchanged',()=>{
+ const db=fixture();try{
+  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(100),now).status,'SKIPPED');
+  assert.equal(db.prepare('SELECT received_ms FROM manual_paper_mark_watermark_v1').pluck().get(),now);
+  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(75),now+1).status,'SKIPPED');
+  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(75,'PRACTICE',now-1),now+1).status,'SKIPPED');
+  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(75,'PRACTICE',now+1),now+1).status,'CLOSED');
+ }finally{db.close();}
+});
+test('watermark rolls back together with an unconfirmed settlement',()=>{
+ const db=fixture();try{
+  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(100),now).status,'SKIPPED');
+  db.exec("CREATE TRIGGER ignore_mark BEFORE UPDATE ON paper_positions BEGIN SELECT RAISE(IGNORE); END");
+  assert.equal(applyVerifiedManualPaperMark(db,pos,chain(75,'PRACTICE',now+1),now+1).status,'UNAVAILABLE');
+  assert.equal(db.prepare('SELECT received_ms FROM manual_paper_mark_watermark_v1').pluck().get(),now);
+  assert.equal(db.prepare('SELECT status FROM paper_positions').pluck().get(),'OPEN');
  }finally{db.close();}
 });
