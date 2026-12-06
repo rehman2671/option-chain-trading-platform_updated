@@ -22,7 +22,7 @@ import {manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvide
 import {applyVerifiedManualPaperMark} from './src/server/engine/verifiedManualPaperMark.js';
 import {readBoundedPaperMtmPage} from './src/server/engine/boundedPaperMtmPage.js';
 import {pruneOrphanPaperMarkWatermarks} from './src/server/engine/paperMarkWatermarkMaintenance.js';
-import {deliverManualPaperReviews,inspectOwnerPaperReviewReceipts} from './src/server/engine/manualPaperReviewOutbox.js';
+import {deliverManualPaperReviews,inspectOwnerPaperReviewReceipts,readOwnerPaperReviewLedger} from './src/server/engine/manualPaperReviewOutbox.js';
 import {randomUUID} from 'node:crypto';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
@@ -935,6 +935,22 @@ async function startServer() {
       const summary=inspectOwnerPaperReviewReceipts(dbEngine.getRawDatabase(),owner);
       return res.status(summary.status==='UNAVAILABLE'?503:200).json(summary);
     }catch{return res.status(503).json({error:'Paper review receipt evidence unavailable'});}
+  });
+
+  app.get('/api/paper-trading/review-ledger',expensiveApiLimiter,(req,res)=>{
+    res.setHeader('Cache-Control','no-store');
+    const owner=getUserFromRequest(req)?.id;
+    if(!owner)return res.status(401).json({error:'Authentication required'});
+    const limit=req.query.limit===undefined?20:Number(req.query.limit);
+    const offset=req.query.offset===undefined?0:Number(req.query.offset);
+    if((req.query.limit!==undefined&&(typeof req.query.limit!=='string'||!/^\d+$/.test(req.query.limit)))||
+       (req.query.offset!==undefined&&(typeof req.query.offset!=='string'||!/^\d+$/.test(req.query.offset)))||
+       !Number.isSafeInteger(limit)||limit<1||limit>100||!Number.isSafeInteger(offset)||offset<0||offset>1000)
+      return res.status(400).json({error:'Invalid paper review ledger pagination'});
+    try{
+      const ledger=readOwnerPaperReviewLedger(dbEngine.getRawDatabase(),owner,limit,offset);
+      return res.status(ledger.status==='UNAVAILABLE'?503:200).json(ledger);
+    }catch{return res.status(503).json({error:'Paper review ledger unavailable'});}
   });
 
   // BUG 6 & BUG 5: /start endpoint replaces /order with margin gate and multi-leg group placement
