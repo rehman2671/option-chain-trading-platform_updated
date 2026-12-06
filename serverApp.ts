@@ -22,7 +22,7 @@ import {manualPaperSnapshotExpiry} from './src/server/engine/manualPaperMtmEvide
 import {applyVerifiedManualPaperMark} from './src/server/engine/verifiedManualPaperMark.js';
 import {readBoundedPaperMtmPage} from './src/server/engine/boundedPaperMtmPage.js';
 import {pruneOrphanPaperMarkWatermarks} from './src/server/engine/paperMarkWatermarkMaintenance.js';
-import {deliverManualPaperReviews,inspectOwnerPaperReviewReceipts,readOwnerPaperReviewLedger} from './src/server/engine/manualPaperReviewOutbox.js';
+import {deliverManualPaperReviews,inspectOwnerPaperReviewReceipts,readOwnerPaperReviewLedger,backfillOwnerModeledPaperReviews,inspectOwnerModeledReviewCoverage} from './src/server/engine/manualPaperReviewOutbox.js';
 import {randomUUID} from 'node:crypto';
 import {validPaperRequestKey,paperAdmissionRequestHash,readPaperAdmissionReceipt,checkPaperAdmissionReceipt,commitPaperAdmissionWithReceipt} from './src/server/engine/paperAdmissionReceipts.js';
 import {readPaperPortfolioEvidence,buildPaperPortfolioLedger,closeOwnedPaperGroup,closeOwnedPaperLeg,resetOwnedPaperPositions} from './src/server/engine/paperPortfolioIntegrity.js';
@@ -179,6 +179,7 @@ function updatePaperPositionsMTM(targetUserId?: string | null) {
 }
 
 let paperReviewDeliveryCursor:number|null=null;
+let ownerReviewBackfillCursor:number|null=null;
 let watermarkMaintenanceCursor:number|null=null;
 let lastWatermarkMaintenanceMs=0;
 // Background MTM interval every 5 seconds (5000ms)
@@ -189,6 +190,8 @@ setInterval(() => {
       dbEngine.saveTradeReviewFromPaperPosition(pos,exitPrice,pnl,reason,closedAt);
     });
     if(reviews.status==='OK')paperReviewDeliveryCursor=reviews.nextCursor;
+    const backfill=backfillOwnerModeledPaperReviews(dbEngine.getRawDatabase(),ownerReviewBackfillCursor);
+    if(backfill.status==='OK')ownerReviewBackfillCursor=backfill.nextCursor;
     const now=Date.now();
     if(now-lastWatermarkMaintenanceMs>=60000){
       lastWatermarkMaintenanceMs=now;
@@ -935,6 +938,16 @@ async function startServer() {
       const summary=inspectOwnerPaperReviewReceipts(dbEngine.getRawDatabase(),owner);
       return res.status(summary.status==='UNAVAILABLE'?503:200).json(summary);
     }catch{return res.status(503).json({error:'Paper review receipt evidence unavailable'});}
+  });
+
+  app.get('/api/paper-trading/owner-review-coverage',expensiveApiLimiter,(req,res)=>{
+    res.setHeader('Cache-Control','no-store');
+    const owner=getUserFromRequest(req)?.id;
+    if(!owner)return res.status(401).json({error:'Authentication required'});
+    try{
+      const coverage=inspectOwnerModeledReviewCoverage(dbEngine.getRawDatabase(),owner);
+      return res.status(coverage.status==='UNAVAILABLE'?503:coverage.status==='CONFLICT'?409:200).json(coverage);
+    }catch{return res.status(503).json({error:'Owner modeled review coverage unavailable'});}
   });
 
   app.get('/api/paper-trading/review-ledger',expensiveApiLimiter,(req,res)=>{

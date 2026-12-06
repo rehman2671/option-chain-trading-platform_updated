@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import Database from 'better-sqlite3';
 import type {PaperPosition} from '../../types.js';
-import {enqueueManualPaperReview,deliverManualPaperReviews,inspectOwnerPaperReviewReceipts,readOwnerPaperReviewLedger,PAPER_REVIEW_DELIVERY_LIMIT} from '../engine/manualPaperReviewOutbox.js';
+import {enqueueManualPaperReview,deliverManualPaperReviews,inspectOwnerPaperReviewReceipts,readOwnerPaperReviewLedger,PAPER_REVIEW_DELIVERY_LIMIT,backfillOwnerModeledPaperReviews,inspectOwnerModeledReviewCoverage,OWNER_PAPER_REVIEW_BACKFILL_LIMIT} from '../engine/manualPaperReviewOutbox.js';
 const opened='2026-12-01T10:00:00+05:30',closed='2026-12-06T10:00:00+05:30';
 const pos:PaperPosition={id:'leg',userId:'owner-a',symbol:'NIFTY',strategyName:'paper',strikePrice:25000,type:'CE',action:'BUY',quantity:50,lotSize:50,entryPrice:100,currentPrice:75,pnl:-1250,pnlPercent:-25,status:'OPEN',openedAt:opened,expiry:'2026-12-24',stopLoss:80,targetPrice:130};
 function fixture(){
@@ -163,5 +163,89 @@ test('review delivery state or receipt contents changing invalidate ledger navig
   db.prepare("UPDATE manual_paper_review_outbox_v1 SET pnl=1 WHERE position_id='second'").run();
   assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,1,b.snapshotHash!).status,'SNAPSHOT_CHANGED');
   assert.equal(readOwnerPaperReviewLedger(db,'owner-a',1,0,'invalid').status,'UNAVAILABLE');
+ }finally{db.close();}
+});
+
+test('owner modeled backfill isolates identical legacy position IDs and does not touch global reviews',()=>{
+ const db=fixture();try{
+  seed(db);db.transaction(()=>enqueueManualPaperReview(db,{...pos,userId:'owner-b'},90,-500,'Other close',closed)).immediate();
+  writer(db)(pos,75,999,'Conflicting legacy',closed);
+  assert.equal(inspectOwnerModeledReviewCoverage(db,'owner-a').missingCount,1);
+  const r=backfillOwnerModeledPaperReviews(db,null);
+  assert.equal(r.inserted,2);assert.equal(r.blocked,0);
+  assert.equal(inspectOwnerModeledReviewCoverage(db,'owner-a').matchingCount,1);
+  assert.equal(inspectOwnerModeledReviewCoverage(db,'owner-b').matchingCount,1);
+  assert.equal(db.prepare('SELECT gross_pnl FROM quant_trade_reviews').pluck().get(),999);
+  assert.deepEqual(db.prepare('SELECT pnl FROM owner_modeled_paper_reviews_v1 ORDER BY owner_id').pluck().all(),[-1250,-500]);
+  assert.equal(backfillOwnerModeledPaperReviews(db,null).alreadyPresent,2);
+ }finally{db.close();}
+});
+test('owner modeled backfill distinguishes separate entry lifetimes and ignores delivery state changes',()=>{
+ const db=fixture();try{
+  seed(db);db.transaction(()=>enqueueManualPaperReview(db,{...pos,openedAt:'2026-12-02T10:00:00+05:30'},75,-1250,'Manual close',closed)).immediate();
+  assert.equal(backfillOwnerModeledPaperReviews(db,null).inserted,2);
+  db.prepare("UPDATE manual_paper_review_outbox_v1 SET state='MATCHING_REVIEW_PRESENT'").run();
+  assert.equal(backfillOwnerModeledPaperReviews(db,null).alreadyPresent,2);
+  assert.equal(inspectOwnerModeledReviewCoverage(db,'owner-a').matchingCount,2);
+ }finally{db.close();}
+});
+test('owner modeled backfill blocks conflicts without overwriting and continues unaffected rows',()=>{
+ const db=fixture();try{
+  seed(db,'first');backfillOwnerModeledPaperReviews(db,null);
+  db.prepare("UPDATE owner_modeled_paper_reviews_v1 SET pnl=7").run();seed(db,'second');
+  const r=backfillOwnerModeledPaperReviews(db,null);
+  assert.equal(r.blocked,1);assert.equal(r.inserted,1);
+  assert.equal(db.prepare("SELECT pnl FROM owner_modeled_paper_reviews_v1 WHERE position_id='first'").pluck().get(),7);
+  const c=inspectOwnerModeledReviewCoverage(db,'owner-a');
+  assert.equal(c.status,'CONFLICT');assert.equal(c.conflictCount,1);assert.equal(c.matchingCount,1);
+ }finally{db.close();}
+});
+test('owner modeled backfill verifies exact writes and rolls back trigger mutation',()=>{
+ const db=fixture();try{
+  seed(db,'first');backfillOwnerModeledPaperReviews(db,null);seed(db,'second');
+  db.exec("CREATE TRIGGER mutate_projection AFTER INSERT ON owner_modeled_paper_reviews_v1 BEGIN UPDATE owner_modeled_paper_reviews_v1 SET pnl=77 WHERE position_id=NEW.position_id; END");
+  assert.equal(backfillOwnerModeledPaperReviews(db,null).blocked,1);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM owner_modeled_paper_reviews_v1 WHERE position_id='second'").pluck().get(),0);
+  assert.equal(inspectOwnerModeledReviewCoverage(db,'owner-a').missingCount,1);
+ }finally{db.close();}
+});
+test('owner modeled backfill bounds scan, advances past invalid evidence and wraps',()=>{
+ const db=fixture();try{
+  for(let i=0;i<OWNER_PAPER_REVIEW_BACKFILL_LIMIT+1;i++)seed(db,'leg-'+i);
+  db.prepare("UPDATE manual_paper_review_outbox_v1 SET state='INVALID' WHERE position_id='leg-0'").run();
+  const a=backfillOwnerModeledPaperReviews(db,null);
+  assert.equal(a.scanned,OWNER_PAPER_REVIEW_BACKFILL_LIMIT);assert.equal(a.blocked,1);
+  const b=backfillOwnerModeledPaperReviews(db,a.nextCursor);
+  assert.equal(b.inserted,1);assert.equal(b.nextCursor,null);
+  assert.equal(inspectOwnerModeledReviewCoverage(db,'owner-a').status,'UNAVAILABLE');
+  assert.equal(backfillOwnerModeledPaperReviews(db,-1).status,'UNAVAILABLE');
+ }finally{db.close();}
+});
+test('owner modeled coverage detects orphan projections and refuses global or foreign attribution',()=>{
+ const db=fixture();try{
+  seed(db);backfillOwnerModeledPaperReviews(db,null);
+  db.prepare('DELETE FROM manual_paper_review_outbox_v1').run();
+  const r=inspectOwnerModeledReviewCoverage(db,'owner-a');
+  assert.equal(r.status,'CONFLICT');assert.equal(r.orphanCount,1);
+  assert.equal(r.orderAuthorized,false);assert.equal(r.capitalReleaseAuthorized,false);
+  assert.equal(r.legacyReviewOwnerCertified,false);assert.equal(r.feesVerified,false);assert.equal(r.brokerFillVerified,false);
+  assert.equal(inspectOwnerModeledReviewCoverage(db,'owner-b').receiptCount,0);
+  assert.equal(inspectOwnerModeledReviewCoverage(db,'GLOBAL').status,'UNAVAILABLE');
+ }finally{db.close();}
+});
+test('owner modeled backfill rejects changed source and retains immutable prior projection',()=>{
+ const db=fixture();try{
+  seed(db);backfillOwnerModeledPaperReviews(db,null);
+  db.prepare('UPDATE manual_paper_review_outbox_v1 SET pnl=5').run();
+  assert.equal(backfillOwnerModeledPaperReviews(db,null).blocked,1);
+  assert.equal(inspectOwnerModeledReviewCoverage(db,'owner-a').conflictCount,1);
+  assert.equal(db.prepare('SELECT pnl FROM owner_modeled_paper_reviews_v1').pluck().get(),-1250);
+ }finally{db.close();}
+});
+test('owner modeled coverage reports empty history without creating a table on read',()=>{
+ const db=fixture();try{
+  assert.equal(inspectOwnerModeledReviewCoverage(db,'owner-a').status,'LOCAL_COVERAGE_COMPLETE');
+  assert.equal(backfillOwnerModeledPaperReviews(db,null).scanned,0);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM sqlite_master WHERE name='owner_modeled_paper_reviews_v1'").pluck().get(),0);
  }finally{db.close();}
 });
