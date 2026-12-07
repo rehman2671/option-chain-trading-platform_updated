@@ -270,3 +270,38 @@ test('terminal receipt inventory suppresses foreign owner and malformed or orpha
  db.exec("UPDATE execution_terminal_evidence_v1 SET owner_id='owner-a'");
  assert.equal(inspect().status,'REVIEW_REQUIRED');assert.deepEqual(inspect().linkedIntentIds,[]);
 }));
+
+test('terminal receipt rewrite during reservation retention rolls back new terminal evidence',()=>withDb(async db=>{
+ const p=fixture();p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0});
+ const originalIntent=db.prepare('SELECT * FROM execution_intent_v1').get();
+ const originalReserve=db.prepare('SELECT * FROM capital_reservation_v1').get();
+ db.exec("CREATE TRIGGER corrupt_receipt_on_retention AFTER UPDATE OF state ON capital_reservation_v1 BEGIN UPDATE execution_terminal_evidence_v1 SET evidence_hash='"+'f'.repeat(64)+"' WHERE account_scope=NEW.account_scope AND intent_id=NEW.intent_id; END");
+ const result=await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1);
+ assert.equal(result.status,'UNKNOWN');assert.equal(result.capitalReleaseAuthorized,false);assert.equal(result.retryAuthorized,false);
+ assert.deepEqual(db.prepare('SELECT * FROM execution_intent_v1').get(),originalIntent);
+ assert.deepEqual(db.prepare('SELECT * FROM capital_reservation_v1').get(),originalReserve);
+ assert.equal(db.prepare('SELECT COUNT(*) FROM execution_terminal_evidence_v1').pluck().get(),0);
+}));
+test('terminal receipt deletion during reservation retention rolls back new terminal evidence',()=>withDb(async db=>{
+ const p=fixture();p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0});
+ db.exec('CREATE TRIGGER delete_receipt_on_retention AFTER UPDATE OF state ON capital_reservation_v1 BEGIN DELETE FROM execution_terminal_evidence_v1 WHERE account_scope=NEW.account_scope AND intent_id=NEW.intent_id; END');
+ const result=await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1);
+ assert.equal(result.status,'UNKNOWN');assert.equal(result.accountFlatCertified,false);
+ assert.equal(db.prepare('SELECT state FROM execution_intent_v1').pluck().get(),'CLAIMED_UNRESOLVED');
+ assert.equal(db.prepare('SELECT state FROM capital_reservation_v1').pluck().get(),'HELD');
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+ assert.equal(db.prepare('SELECT COUNT(*) FROM execution_terminal_evidence_v1').pluck().get(),0);
+}));
+test('terminal replay cannot mutate the existing receipt during retained-capital update',()=>withDb(async db=>{
+ const p=fixture();p.getOrderDetails=async()=>({...base,status:'CANCELLED',pending_quantity:0});
+ assert.equal((await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1)).status,'RECORDED');
+ const originalReceipt=db.prepare('SELECT * FROM execution_terminal_evidence_v1').get();
+ const originalIntent=db.prepare('SELECT * FROM execution_intent_v1').get();
+ const originalReserve=db.prepare('SELECT * FROM capital_reservation_v1').get();
+ db.exec("CREATE TRIGGER corrupt_replay_receipt AFTER UPDATE OF state ON capital_reservation_v1 BEGIN UPDATE execution_terminal_evidence_v1 SET evidence_hash='"+'f'.repeat(64)+"' WHERE account_scope=NEW.account_scope AND intent_id=NEW.intent_id; END");
+ const result=await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+2);
+ assert.equal(result.status,'UNKNOWN');assert.equal(result.capitalReleaseAuthorized,false);assert.equal(result.retryAuthorized,false);
+ assert.deepEqual(db.prepare('SELECT * FROM execution_terminal_evidence_v1').get(),originalReceipt);
+ assert.deepEqual(db.prepare('SELECT * FROM execution_intent_v1').get(),originalIntent);
+ assert.deepEqual(db.prepare('SELECT * FROM capital_reservation_v1').get(),originalReserve);
+}));
