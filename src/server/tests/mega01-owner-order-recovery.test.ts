@@ -305,3 +305,22 @@ test('terminal replay cannot mutate the existing receipt during retained-capital
  assert.deepEqual(db.prepare('SELECT * FROM execution_intent_v1').get(),originalIntent);
  assert.deepEqual(db.prepare('SELECT * FROM capital_reservation_v1').get(),originalReserve);
 }));
+
+test('mixed native epoch and account snapshot prevents order discovery',()=>withDb(async db=>{
+ const p=fixture();let epoch=2,calls=0;
+ p.getBrokerAuthEpoch=()=>epoch;
+ p.getLiveConnectionStatus=()=>{epoch++;return {isConnected:true,userId:'account-a'};};
+ p.getOrderBook=async()=>{calls++;return [base];};
+ const r=await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1);
+ assert.equal(r.status,'DENIED');assert.equal(calls,0);assert.equal(r.retryAuthorized,false);
+ assert.equal(db.prepare('SELECT state FROM capital_reservation_v1').pluck().get(),'HELD');
+}));
+test('mixed native identity after broker evidence read prevents recovery write',()=>withDb(async db=>{
+ const p=fixture();let epoch=2,rotate=false;
+ p.getBrokerAuthEpoch=()=>epoch;
+ p.getLiveConnectionStatus=()=>{if(rotate)epoch++;return {isConnected:true,userId:'account-a'};};
+ p.getOrderTrades=async()=>{rotate=true;return [trade];};
+ const r=await reconcileOwnerPreparedOrder(db,principal,p,intent.intentId,()=>now+1);
+ assert.equal(r.status,'DENIED');assert.equal(r.capitalReleaseAuthorized,false);
+ assert.equal(db.prepare('SELECT broker_order_id FROM execution_intent_v1').pluck().get(),null);
+}));
