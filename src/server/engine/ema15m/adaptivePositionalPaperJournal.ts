@@ -335,7 +335,7 @@ export function replayAdaptivePositionalPaperJournal(
             errors.push('OPTION_L1_OUTSIDE_DECLARED_SESSION');break;
           }
         }
-        if(request&&qt>request.at&&qt>filledQuoteTime&&
+        if(request&&qt>request.at&&qt>filledQuoteTime&&qt>lastFillAt&&qt>lastRestart&&
            firstUnconsumedPostRequestQuoteTime===null)
           firstUnconsumedPostRequestQuoteTime=qt;
         quote=q;break;
@@ -380,6 +380,7 @@ export function replayAdaptivePositionalPaperJournal(
            !positive(event.bid)||Math.abs(event.bid-quote.bid)>1e-8||
            ts(quote.observedAt)<=request.at||
            ts(quote.observedAt)<=filledQuoteTime||
+           ts(quote.observedAt)<=lastFillAt||ts(quote.observedAt)<=lastRestart||
            t<ts(quote.observedAt)||
            t-ts(quote.observedAt)>policy.maxSimulatedFillDelaySeconds*1000||
            event.quantity>quote.bidQty){
@@ -428,9 +429,10 @@ export function replayAdaptivePositionalPaperJournal(
   const currentWindow=calendar.valid?activeDeclaredWindow(declaredSessions,evalAt,p.expiry):null;
   const expiryWindow=calendar.valid?declaredSessions.find(x=>x.sessionDate===p.expiry):undefined;
   const expiryEnded=!!expiryWindow&&evalAt>=ts(expiryWindow.closeAt);
-  const quoteFresh=!!q&&!!currentWindow&&ts(q.observedAt)>=ts(currentWindow.openAt)&&
+  const quoteAfterBoundary=!!q&&ts(q.observedAt)>lastFillAt&&ts(q.observedAt)>lastRestart;
+  const quoteFresh=!!q&&quoteAfterBoundary&&!!currentWindow&&ts(q.observedAt)>=ts(currentWindow.openAt)&&
     evalAt-ts(q.observedAt)<=policy.maxQuoteAgeMinutes*MS_MIN;
-  const fullBidDepth=!!q&&q.bidQty>=p.remaining;
+  const fullBidDepth=!!q&&quoteAfterBoundary&&q.bidQty>=p.remaining;
   const recovered=!!s&&ts(s.checkedAt)>lastRestart&&brokerFresh;
   if(!brokerFresh)reasons.push('MOCK_BROKER_RECONCILIATION_MISSING_OR_STALE');
   if(!quoteFresh&&p.remaining>0)reasons.push('OPTION_BID_MISSING_OR_STALE');
