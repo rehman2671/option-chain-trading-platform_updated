@@ -32,3 +32,20 @@ export function resolveServerBrokerOwnerBinding(principal:VerifiedPrincipal,acti
  if(!mapping||mapping.get(principal.userId)!==connection.userId)return null;
  return {ownerId:principal.userId,accountId:connection.userId,authEpoch:connection.authEpoch,verifiedAt:now};
 }
+
+/** Read local provider identity with a generation fence. Never combine an
+ * account observation from one connection with another connection's epoch.
+ * This is a synchronous consistency check, not independent broker proof. */
+export function readStableNativeConnection(provider:{
+ getLiveConnectionStatus?:()=>{isConnected:boolean;userId?:string};
+ getBrokerAuthEpoch?:()=>number;
+}|null|undefined):NativeConnectionIdentity|null{
+ try{
+  if(!provider||typeof provider.getLiveConnectionStatus!=='function'||typeof provider.getBrokerAuthEpoch!=='function')return null;
+  const before=provider.getBrokerAuthEpoch(),live=provider.getLiveConnectionStatus();
+  const connected=live?.isConnected,account=live?.userId;
+  const after=provider.getBrokerAuthEpoch();
+  if(connected!==true||!id(account)||!version(before)||before===0||before!==after)return null;
+  return {isConnected:true,userId:account,authEpoch:before};
+ }catch{return null;}
+}
