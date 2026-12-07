@@ -45,6 +45,19 @@ export function initOwnerCapitalReview(db:Database.Database){
  status TEXT NOT NULL CHECK(status IN ('REVIEW_REQUIRED','BLOCKED','UNKNOWN')),
  recorded_at INTEGER NOT NULL,PRIMARY KEY(account_scope,intent_id))`);
 }
+type ReviewRow={account_scope:string;owner_id:string;intent_id:string;session_version:number;auth_epoch:number;order_id:string;intent_observed_at:number;reserved_paise:number;status:'REVIEW_REQUIRED'|'BLOCKED'|'UNKNOWN';recorded_at:number};
+const positive=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>0;
+/** Bounded local review metadata only. Old session versions remain historical,
+ * but malformed, foreign-owner and future-dated rows are never overwritten. */
+function reviewScope(db:Database.Database,account:string,owner:string,now:number):ReviewRow[]|null{
+ const rows=db.prepare('SELECT * FROM owner_capital_review_v1 WHERE account_scope=? ORDER BY intent_id LIMIT 501').all(account) as ReviewRow[];
+ if(rows.length>500||rows.some(r=>r.account_scope!==account||r.owner_id!==owner||!id(r.intent_id)||
+  !Number.isSafeInteger(r.session_version)||r.session_version<0||!positive(r.auth_epoch)||
+  typeof r.order_id!=='string'||!/^[A-Za-z0-9-]{1,128}$/.test(r.order_id)||
+  !positive(r.intent_observed_at)||!positive(r.reserved_paise)||!positive(r.recorded_at)||
+  r.recorded_at<r.intent_observed_at||r.recorded_at>now||!['REVIEW_REQUIRED','BLOCKED','UNKNOWN'].includes(r.status)))return null;
+ return rows;
+}
 /** Latest review only; no authority to mutate reservations, retry or certify flatness.
  * Bind server-derived owner and exact durable terminal no-fill identity before
  * native read, then recheck unchanged target and active session inside SQLite.
@@ -56,6 +69,11 @@ export async function reviewOwnerCapital(db:Database.Database,principal:Verified
   if(!Number.isSafeInteger(start)||start<=0)return out('UNKNOWN','REVIEW_CLOCK_INVALID');
   const initial=db.transaction(()=>target(db,principal,connection(provider),intentId,start))();
   if(!initial)return out('DENIED','TERMINAL_NO_FILL_TARGET_UNAVAILABLE');
+  const originalReviews=reviewScope(db,initial.account,initial.owner,start);
+  if(!originalReviews)return out('UNKNOWN','REVIEW_METADATA_UNAVAILABLE');
+  const originalSelected=originalReviews.find(r=>r.intent_id===intentId);
+  if(originalSelected&&(originalSelected.order_id!==initial.intent.orderId||originalSelected.intent_observed_at!==initial.observedAt||originalSelected.reserved_paise!==initial.amount))
+   return out('UNKNOWN','REVIEW_METADATA_IDENTITY_CONFLICT');
   const review=await provider.getBrokerCapitalReleaseReview(initial.account,initial.epoch,{...initial.intent});
   const now=clock();
   if(!Number.isSafeInteger(now)||now<start||now-start>15000)return out('UNKNOWN','REVIEW_EVIDENCE_STALE');
@@ -64,7 +82,9 @@ export async function reviewOwnerCapital(db:Database.Database,principal:Verified
   return db.transaction(()=>{
    const current=target(db,principal,connection(provider),intentId,now);
    if(!current||JSON.stringify(initial)!==JSON.stringify(current))return out('DENIED','REVIEW_TARGET_OR_SESSION_CHANGED');
-   initOwnerCapitalReview(db);
+   const currentReviews=reviewScope(db,initial.account,initial.owner,now);
+   if(!currentReviews||JSON.stringify(currentReviews)!==JSON.stringify(originalReviews))return out('DENIED','REVIEW_METADATA_CHANGED');
+   if(!originalSelected&&currentReviews.length>=500)return out('UNKNOWN','REVIEW_METADATA_CAPACITY');
    const previous=db.prepare('SELECT owner_id,recorded_at FROM owner_capital_review_v1 WHERE account_scope=? AND intent_id=?').get(initial.account,intentId) as {owner_id:string;recorded_at:number}|undefined;
    if(previous&&(previous.owner_id!==initial.owner||!Number.isSafeInteger(previous.recorded_at)||previous.recorded_at<=0||previous.recorded_at>=now))return out('UNKNOWN','REVIEW_CLOCK_OR_OWNER_CONFLICT');
    const w=db.prepare(`INSERT INTO owner_capital_review_v1 VALUES(?,?,?,?,?,?,?,?,?,?)
@@ -78,6 +98,12 @@ export async function reviewOwnerCapital(db:Database.Database,principal:Verified
      saved.reserved_paise!==initial.amount||saved.status!==review.status||saved.recorded_at!==now)throw Error('REVIEW_WRITE_UNCONFIRMED');
    const final=target(db,principal,connection(provider),intentId,now);
    if(!final||JSON.stringify(initial)!==JSON.stringify(final))throw Error('REVIEW_ACCOUNT_OR_SESSION_CHANGED');
+   const finalReviews=reviewScope(db,initial.account,initial.owner,now);
+   const expectedReviews:ReviewRow[]=[...originalReviews.filter(r=>r.intent_id!==intentId),{
+    account_scope:initial.account,owner_id:initial.owner,intent_id:intentId,session_version:principal.sessionVersion,auth_epoch:initial.epoch,
+    order_id:initial.intent.orderId,intent_observed_at:initial.observedAt,reserved_paise:initial.amount,status:review.status,recorded_at:now
+   }].sort((a,b)=>a.intent_id<b.intent_id?-1:a.intent_id>b.intent_id?1:0) as ReviewRow[];
+   if(!finalReviews||JSON.stringify(finalReviews)!==JSON.stringify(expectedReviews))throw Error('REVIEW_SCOPE_READBACK_UNCONFIRMED');
    return out(review.status,review.status==='REVIEW_REQUIRED'?'INDEPENDENT_RECONCILIATION_REQUIRED':review.status==='BLOCKED'?'BROKER_EXPOSURE_OR_ORDER_BLOCKED':'BROKER_EVIDENCE_UNAVAILABLE',now);
   }).immediate();
  }catch{return out('UNKNOWN','REVIEW_UNAVAILABLE_CAPITAL_RETAINED');}

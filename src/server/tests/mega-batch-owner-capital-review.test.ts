@@ -149,3 +149,51 @@ test('capital review rolls back trigger-induced terminal receipt deletion',()=>f
  assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
  assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
 }));
+
+function seedSiblingReview(db:Database.Database,owner='owner-a'){
+ // Synthetic historical review metadata; not a broker-certified terminal intent.
+ db.prepare('INSERT INTO owner_capital_review_v1 VALUES(?,?,?,?,?,?,?,?,?,?)').run('account-a',owner,'intent-b',2,2,'order-b',now,20000,'BLOCKED',now+1);
+}
+test('capital review denies foreign-owner review metadata before native evidence read',()=>fixture(async(db,p)=>{
+ seedSiblingReview(db,'owner-b');
+ let calls=0;p.getBrokerCapitalReleaseReview=async()=>{calls++;return {status:'REVIEW_REQUIRED',reason:'fixture',...flags};};
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'UNKNOWN');
+ assert.equal(calls,0);assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),1);
+}));
+test('capital review rejects mismatched prior selected order identity without overwriting it',()=>fixture(async(db,p)=>{
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'REVIEW_REQUIRED');
+ db.exec("UPDATE owner_capital_review_v1 SET order_id='order-other'");
+ let calls=0;p.getBrokerCapitalReleaseReview=async()=>{calls++;return {status:'BLOCKED',reason:'fixture',...flags};};
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+3)).status,'UNKNOWN');
+ assert.equal(calls,0);assert.equal(db.prepare('SELECT order_id FROM owner_capital_review_v1').pluck().get(),'order-other');
+}));
+test('capital review refuses selected receipt changed during native read',()=>fixture(async(db,p)=>{
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'REVIEW_REQUIRED');
+ p.getBrokerCapitalReleaseReview=async()=>{db.exec("UPDATE owner_capital_review_v1 SET status='BLOCKED'");return {status:'REVIEW_REQUIRED',reason:'fixture',...flags};};
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+3)).status,'DENIED');
+ assert.equal(db.prepare('SELECT status FROM owner_capital_review_v1').pluck().get(),'BLOCKED');
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+}));
+test('capital review refuses newly appearing sibling receipt during native read',()=>fixture(async(db,p)=>{
+ p.getBrokerCapitalReleaseReview=async()=>{seedSiblingReview(db);return {status:'REVIEW_REQUIRED',reason:'fixture',...flags};};
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'DENIED');
+ assert.equal(db.prepare('SELECT intent_id FROM owner_capital_review_v1').pluck().get(),'intent-b');
+}));
+test('capital review rolls back trigger-induced sibling rewrite or deletion',()=>fixture(async(db,p)=>{
+ seedSiblingReview(db);
+ const original=db.prepare('SELECT * FROM owner_capital_review_v1').all();
+ for(const sql of ["UPDATE owner_capital_review_v1 SET status='UNKNOWN' WHERE intent_id='intent-b'","DELETE FROM owner_capital_review_v1 WHERE intent_id='intent-b'"]){
+  db.exec("CREATE TRIGGER mutate_review_sibling AFTER INSERT ON owner_capital_review_v1 WHEN NEW.intent_id='intent-a' BEGIN "+sql+"; END");
+  const result=await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2);
+  assert.equal(result.status,'UNKNOWN');assert.equal(result.capitalReleaseAuthorized,false);
+  assert.deepEqual(db.prepare('SELECT * FROM owner_capital_review_v1').all(),original);
+  assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+  db.exec('DROP TRIGGER mutate_review_sibling');
+ }
+}));
+test('capital review leaves unchanged sibling review metadata intact on successful write',()=>fixture(async(db,p)=>{
+ seedSiblingReview(db);const original=db.prepare("SELECT * FROM owner_capital_review_v1 WHERE intent_id='intent-b'").get();
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'REVIEW_REQUIRED');
+ assert.deepEqual(db.prepare("SELECT * FROM owner_capital_review_v1 WHERE intent_id='intent-b'").get(),original);
+ assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),2);
+}));
