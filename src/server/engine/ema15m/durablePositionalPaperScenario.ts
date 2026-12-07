@@ -365,10 +365,15 @@ export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:Verifie
   if(opening.kind!=='OPEN_PAPER_NRML'||!units(lifecycle.paperRemainingQuantity)||lifecycle.paperRemainingQuantity%opening.lotSize!==0)
    return fail('INVALID','NO_OPEN_SIMULATED_RESIDUAL');
   let quotes:Phase76PaperQuote[]=[];
+  let confirmationBoundary=-Infinity;
   for(const row of s.journal.entries){
    const e=row.event;
-   if(e.kind==='RECOVERY_STARTED'||e.kind==='SIMULATED_EXIT_FILL'){quotes=[];continue;}
-   if(e.kind==='OPTION_L1_OBSERVED')quotes.push({
+   if(e.kind==='RECOVERY_STARTED'||e.kind==='SIMULATED_EXIT_FILL'){
+    quotes=[];confirmationBoundary=iso(e.at);continue;
+   }
+   // Receipt after a reset is insufficient: the observation must also be
+   // strictly newer than the simulated fill or recovery boundary.
+   if(e.kind==='OPTION_L1_OBSERVED'&&iso(e.quote.observedAt)>confirmationBoundary)quotes.push({
     source:'MANUAL_OR_SYNTHETIC_PAPER_MARK_NOT_VERIFIED_L1',
     observedAt:e.quote.observedAt,receivedAt:e.at,bestBidPremiumPoints:e.quote.bid,
     displayedBestBidDepthLots:Math.floor(e.quote.bidQty/opening.lotSize)
