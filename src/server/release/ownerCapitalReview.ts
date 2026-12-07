@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import {fingerprintRecoveryCandidateEvidence} from './nativeCandidateEvidenceReceipt.js';
-import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
+import {readStableNativeConnection,resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
 import {validOrderIntent,type OrderIntentEvidence} from './brokerOrderReconciliationEvidence.js';
 import {fingerprintTerminalReceiptScope,validStoredIntentState} from './durableOrderIntentLedger.js';
 import {fingerprintOwnerAccountJournal} from './entryPreparationJournal.js';
@@ -16,7 +16,7 @@ const out=(status:OwnerCapitalReview['status'],reason:string,recordedAt:number|n
  ({status,reason,recordedAt,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false,orderAuthorized:false});
 const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9:_-]{1,128}$/.test(v);
 function connection(p:OwnerCapitalReviewProvider):NativeConnectionIdentity{
- const s=p.getLiveConnectionStatus();return {isConnected:s.isConnected,userId:s.userId,authEpoch:p.getBrokerAuthEpoch()};
+ return readStableNativeConnection(p)??{isConnected:false,authEpoch:0};
 }
 type Target={account:string;epoch:number;owner:string;intent:OrderIntentEvidence;observedAt:number;amount:number;reservationState:string;reservationCreatedAt:number;accountFingerprint:string;candidateFingerprint:string;terminalFingerprint:string;};
 function target(db:Database.Database,p:VerifiedPrincipal,c:NativeConnectionIdentity,intentId:string,now:number):Target|null{
