@@ -473,3 +473,30 @@ test('stored premium review parser rejects missing provenance, inconsistent conf
   assert.equal(parse({...raw,lifecycleStatus:'INVALID_JOURNAL'}),null);
  }finally{db.close();}
 });
+
+test('stored residual premium review excludes delayed pre-fill observation and re-arms only from fresh pair',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));
+  r=ok(append(db,r,'snapshot',snapshot(r.simulatedScope,10)));
+  r=ok(append(db,r,'initial',quote(11)));
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:65,reason:'MANUAL_REVIEW'}));
+  r=ok(append(db,r,'post',quote(13)));
+  r=ok(append(db,r,'fill',{kind:'SIMULATED_EXIT_FILL',at:at(14),requestId:'exit-a',quantity:65,quoteObservedAt:at(13),bid:105}));
+  r=ok(append(db,r,'snapshot2',snapshot(r.simulatedScope,15,65)));
+  r=ok(append(db,r,'delayed',{...quote(16,180,65),quote:{...quote(16,180,65).quote,observedAt:at(14)}}));
+  const evaluate=(min:number)=>{
+   const raw=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(min),policy:explicitPremiumPolicy},now);
+   const view=parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(min),explicitPremiumPolicy);
+   assert.ok(view);return view;
+  };
+  const blocked=evaluate(16);
+  assert.equal(blocked.mark,null);assert.equal(blocked.trail,null);assert.equal(blocked.cashAtRisk,6500);
+  r=ok(append(db,r,'fresh1',quote(17,160,65)));
+  assert.equal(evaluate(17).trail,null);
+  r=ok(append(db,r,'fresh2',quote(18,160,65)));
+  const confirmed=evaluate(18);assert.equal(confirmed.trail,140);assert.equal(confirmed.confirmationCount,2);
+  assert.equal(confirmed.mark,10400);
+ }finally{db.close();}
+});
