@@ -72,6 +72,26 @@ const OwnerRecoveryPanel:React.FC<{ownerId:string}>=({ownerId})=>{
    REVIEW_REQUIRED:'Terminal evidence inconsistent; independent review required',
    UNKNOWN:'Terminal receipt state unavailable'
   } as const)[view.terminalReceiptStatus]}.</p>}
+  {view&&<div className="border border-slate-700 rounded-lg p-3 space-y-2 text-xs">
+   <h4 className="font-semibold text-slate-100">Local capital reservation evidence</h4>
+   {view.reservationEvidence.status==='LOCAL_RESERVATION_EVIDENCE'?<div className="grid grid-cols-2 gap-2 text-slate-300">
+    <div>Held: {(view.reservationEvidence.heldPaise/100).toLocaleString('en-IN',{style:'currency',currency:'INR'})}</div>
+    <div>Unresolved: {(view.reservationEvidence.unknownPaise/100).toLocaleString('en-IN',{style:'currency',currency:'INR'})}</div>
+    <div>Total reserved: {(view.reservationEvidence.totalPaise/100).toLocaleString('en-IN',{style:'currency',currency:'INR'})}</div>
+    <div>Reservation records: {view.reservationEvidence.count}</div>
+   </div>:<p className="text-amber-300">Reservation totals unavailable; do not infer zero capital exposure.</p>}
+   <p className="text-slate-400">Local reservations only. Broker margin, free capital and release eligibility are not established.</p>
+   <h4 className="font-semibold text-slate-100">Cross-journal integrity</h4>
+   <p className="text-amber-300">{({
+    EMPTY:'No local intent, reservation or candidate records in the audited scope',
+    LOCAL_JOURNALS_CONSISTENT:'Local journal records agree; independent broker evidence still required',
+    REVIEW_REQUIRED:'Local journal inconsistencies or missing candidate evidence require review',
+    UNKNOWN:'Journal integrity unavailable; do not infer consistency'
+   } as const)[view.journalIntegrity.status]}.</p>
+   {view.journalIntegrity.status==='REVIEW_REQUIRED'&&<details><summary>{view.journalIntegrity.items.filter(r=>r.issues.length>0).length} record(s) with review reasons</summary>
+    <ul className="space-y-1 mt-2">{view.journalIntegrity.items.filter(r=>r.issues.length>0).map(r=><li key={r.intentId} className="break-words text-amber-300"><span className="font-mono">{r.intentId}</span>: {r.issues.map(i=>i.replaceAll('_',' ')).join(', ')}</li>)}</ul>
+   </details>}
+  </div>}
   {view?.status==='EMPTY'&&<p className="text-xs text-slate-300">No records in this owner’s preparation journal at last check. This does not establish broker account flatness.</p>}
   {view?.status==='REVIEW_REQUIRED'&&<div className="overflow-x-auto">
    <table className="w-full text-xs text-left">
