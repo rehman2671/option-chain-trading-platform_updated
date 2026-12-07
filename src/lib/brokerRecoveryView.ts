@@ -4,7 +4,11 @@ export interface RecoveryItemView{
 }
 export type NativeReceiptRecoveryStatus='EMPTY'|'LOCAL_RECEIPT_MATCHED'|'LEGACY_RECEIPT_MISSING'|'REVIEW_REQUIRED'|'UNKNOWN';
 export type TerminalReceiptRecoveryStatus='EMPTY'|'LOCAL_RECEIPTS_LINKED'|'LEGACY_RECEIPT_MISSING'|'REVIEW_REQUIRED'|'UNKNOWN';
-export interface RecoveryView{terminalReceiptStatus:TerminalReceiptRecoveryStatus;linkedTerminalIntentIds:string[];status:'EMPTY'|'UNKNOWN'|'REVIEW_REQUIRED';items:RecoveryItemView[];nativeReceiptStatus:NativeReceiptRecoveryStatus}
+export type ReservationEvidenceView={status:'UNKNOWN';heldPaise:null;unknownPaise:null;totalPaise:null;count:null}|{status:'LOCAL_RESERVATION_EVIDENCE';heldPaise:number;unknownPaise:number;totalPaise:number;count:number};
+const journalIssues=['RESERVATION_MISSING','INTENT_MISSING','INVALID_INTENT','INVALID_RESERVATION','CANDIDATE_MISMATCH','CANDIDATE_MISSING'] as const;
+type JournalIssue=typeof journalIssues[number];
+export type JournalIntegrityView={status:'EMPTY'|'LOCAL_JOURNALS_CONSISTENT'|'REVIEW_REQUIRED'|'UNKNOWN';items:{intentId:string;issues:JournalIssue[]}[];reservedPaise:number|null};
+export interface RecoveryView{reservationEvidence:ReservationEvidenceView;journalIntegrity:JournalIntegrityView;terminalReceiptStatus:TerminalReceiptRecoveryStatus;linkedTerminalIntentIds:string[];status:'EMPTY'|'UNKNOWN'|'REVIEW_REQUIRED';items:RecoveryItemView[];nativeReceiptStatus:NativeReceiptRecoveryStatus}
 const object=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const states=['CLAIMED_UNRESOLVED','ACKNOWLEDGED','PARTIAL_OPEN','FILLED','TERMINAL_PARTIAL','TERMINAL_NO_FILL'];
 const stateOrNull=(v:unknown):v is string|null=>v===null||typeof v==='string'&&states.includes(v);
@@ -72,7 +76,57 @@ export function parseRecoveryResponse(raw:unknown):RecoveryView|null{
     ((d.status==='UNKNOWN'||d.status==='REVIEW_REQUIRED')&&linked.size!==0))return null;
   terminalReceiptStatus=d.status;linkedTerminalIntentIds=[...linked];
  }
- return {status:raw.status,items,nativeReceiptStatus,terminalReceiptStatus,linkedTerminalIntentIds};
+ let reservationEvidence:ReservationEvidenceView={status:'UNKNOWN',heldPaise:null,unknownPaise:null,totalPaise:null,count:null};
+ if(raw.reservationEvidence!==undefined){
+  const d=raw.reservationEvidence;
+  if(!object(d)||d.orderAuthorized!==false||d.capitalReleaseAuthorized!==false||d.retryAuthorized!==false||d.brokerMarginPaise!==null)return null;
+  if(d.status==='UNKNOWN'){
+   if([d.heldPaise,d.unknownPaise,d.totalPaise,d.count].some(v=>v!==null))return null;
+  }else if(d.status==='LOCAL_RESERVATION_EVIDENCE'){
+   const {heldPaise,unknownPaise,totalPaise,count}=d;
+   if(!qty(heldPaise)||heldPaise===null||!qty(unknownPaise)||unknownPaise===null||!qty(totalPaise)||totalPaise===null||!qty(count)||count===null||count>500||
+    BigInt(heldPaise)+BigInt(unknownPaise)!==BigInt(totalPaise)||(count===0)!==(totalPaise===0)||totalPaise<count)return null;
+   if(raw.status!=='UNKNOWN'){
+    const reservations=items.filter(r=>r.reservationState!==null);
+    const sumHeld=reservations.filter(r=>r.reservationState==='HELD').reduce((n,r)=>n+BigInt(r.reservedPaise!),0n);
+    if(count!==reservations.length||BigInt(totalPaise)!==total||BigInt(heldPaise)!==sumHeld)return null;
+   }
+   reservationEvidence={status:d.status,heldPaise,unknownPaise,totalPaise,count};
+  }else return null;
+ }
+ let journalIntegrity:JournalIntegrityView={status:'UNKNOWN',items:[],reservedPaise:null};
+ if(raw.journalIntegrity!==undefined){
+  const d=raw.journalIntegrity;
+  if(!object(d)||d.orderAuthorized!==false||d.capitalReleaseAuthorized!==false||d.retryAuthorized!==false||d.accountFlatCertified!==false||
+   !Array.isArray(d.items)||d.items.length>500||!qty(d.reservedPaise))return null;
+  if(d.status!=='EMPTY'&&d.status!=='LOCAL_JOURNALS_CONSISTENT'&&d.status!=='REVIEW_REQUIRED'&&d.status!=='UNKNOWN')return null;
+  const entries:JournalIntegrityView['items']=[],ids=new Set<string>();
+  for(const row of d.items){
+   if(!object(row)||typeof row.intentId!=='string'||!/^[A-Za-z0-9:_-]{1,128}$/.test(row.intentId)||ids.has(row.intentId)||
+    !Array.isArray(row.issues)||row.issues.length>journalIssues.length||new Set(row.issues).size!==row.issues.length||
+    row.issues.some(v=>!journalIssues.includes(v as JournalIssue)))return null;
+   const issues=row.issues as JournalIssue[];
+   if(issues.includes('CANDIDATE_MISSING')&&issues.includes('CANDIDATE_MISMATCH'))return null;
+   if(raw.status!=='UNKNOWN'){
+    const item=items.find(r=>r.intentId===row.intentId);
+    if(!item){if(!issues.includes('INTENT_MISSING')||!issues.includes('RESERVATION_MISSING'))return null;}
+    else if(issues.includes('INTENT_MISSING')!==(item.intentState===null)||issues.includes('RESERVATION_MISSING')!==(item.reservationState===null))return null;
+   }
+   ids.add(row.intentId);entries.push({intentId:row.intentId,issues:[...issues]});
+  }
+  const hasIssues=entries.some(r=>r.issues.length>0);
+  if(d.status==='UNKNOWN'?(entries.length!==0||d.reservedPaise!==null):
+   d.status==='EMPTY'?(entries.length!==0||d.reservedPaise!==0):
+   d.status==='REVIEW_REQUIRED'?(!hasIssues||d.reservedPaise!==null):
+   (entries.length===0||hasIssues||d.reservedPaise===null))return null;
+  if(d.status!=='UNKNOWN'&&raw.status!=='UNKNOWN'&&items.some(r=>!ids.has(r.intentId)))return null;
+  if(d.status==='EMPTY'||d.status==='LOCAL_JOURNALS_CONSISTENT'){
+   if(raw.status!=='UNKNOWN'&&BigInt(d.reservedPaise!)!==total)return null;
+   if(reservationEvidence.status==='LOCAL_RESERVATION_EVIDENCE'&&d.reservedPaise!==reservationEvidence.totalPaise)return null;
+  }
+  journalIntegrity={status:d.status,items:entries,reservedPaise:d.reservedPaise};
+ }
+ return {status:raw.status,items,nativeReceiptStatus,terminalReceiptStatus,linkedTerminalIntentIds,reservationEvidence,journalIntegrity};
 }
 
 export function parseRecoveryAction(raw:unknown,kind:'reconcile'|'capital-review'):{status:string;message:string}|null{
