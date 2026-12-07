@@ -125,3 +125,37 @@ test('missing terminal inventory from an older server never enables capital revi
  const view=parseRecoveryResponse(terminalEnvelope);assert.ok(view);assert.equal(view.terminalReceiptStatus,'UNKNOWN');
  assert.equal(recoveryActionEligibility(view.items[0],view).capitalReview,false);
 });
+
+const localReservation={status:'LOCAL_RESERVATION_EVIDENCE',heldPaise:326000,unknownPaise:0,totalPaise:326000,count:1,orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,brokerMarginPaise:null};
+const journalFlags={orderAuthorized:false,capitalReleaseAuthorized:false,retryAuthorized:false,accountFlatCertified:false};
+const consistentJournal={...journalFlags,status:'LOCAL_JOURNALS_CONSISTENT',items:[{intentId:'intent-a',issues:[]}],reservedPaise:326000};
+test('reservation and integrity diagnostics preserve exact local totals and redact private fields',()=>{
+ const view=parseRecoveryResponse({...envelope,reservationEvidence:{...localReservation,accountScope:'private'},journalIntegrity:{...consistentJournal,receiptHash:'private'}});
+ assert.ok(view);assert.equal(view.reservationEvidence.totalPaise,326000);assert.equal(view.journalIntegrity.status,'LOCAL_JOURNALS_CONSISTENT');
+ assert.equal(JSON.stringify(view).includes('private'),false);
+ const old=parseRecoveryResponse(envelope);assert.equal(old?.reservationEvidence.status,'UNKNOWN');assert.equal(old?.journalIntegrity.status,'UNKNOWN');
+});
+test('reservation diagnostics reject inconsistent totals, counts, states and authority',()=>{
+ for(const patch of [{heldPaise:0,unknownPaise:326000},{totalPaise:1},{count:2},{count:0},{heldPaise:-1},{brokerMarginPaise:10},{retryAuthorized:true},{capitalReleaseAuthorized:true},{status:'UNKNOWN'}])
+  assert.equal(parseRecoveryResponse({...envelope,reservationEvidence:{...localReservation,...patch}}),null);
+ const unknown={...localReservation,status:'UNKNOWN',heldPaise:null,unknownPaise:null,totalPaise:null,count:null};
+ assert.equal(parseRecoveryResponse({...envelope,reservationEvidence:unknown})?.reservationEvidence.status,'UNKNOWN');
+});
+test('journal diagnostics reject inconsistent totals, issue flags, omitted and duplicate identities',()=>{
+ for(const patch of [{reservedPaise:1},{status:'EMPTY'},{status:'REVIEW_REQUIRED'},{items:[]},{items:[{intentId:'intent-b',issues:[]}]},{items:[...consistentJournal.items,...consistentJournal.items]},{items:[{intentId:'intent-a',issues:['BOGUS']}]},{accountFlatCertified:true},{retryAuthorized:true}])
+  assert.equal(parseRecoveryResponse({...envelope,journalIntegrity:{...consistentJournal,...patch}}),null);
+});
+test('journal-only orphan candidate remains visible without synthesizing an actionable recovery record',()=>{
+ const journalIntegrity={...journalFlags,status:'REVIEW_REQUIRED',reservedPaise:null,items:[{intentId:'intent-b',issues:['INTENT_MISSING','RESERVATION_MISSING','CANDIDATE_MISMATCH']}]};
+ const view=parseRecoveryResponse({...envelope,status:'EMPTY',items:[],journalIntegrity});
+ assert.ok(view);assert.equal(view.items.length,0);assert.equal(view.journalIntegrity.items[0].intentId,'intent-b');
+ assert.equal(parseRecoveryResponse({...envelope,status:'EMPTY',items:[],journalIntegrity:{...journalIntegrity,items:[{intentId:'intent-b',issues:['CANDIDATE_MISMATCH']}]}}),null);
+});
+test('mixed held and unresolved reservations reconcile exact totals without implying broker margin',()=>{
+ const items=[item,{...terminalItem,intentId:'intent-b',reservedPaise:74000}];
+ const reservationEvidence={...localReservation,heldPaise:326000,unknownPaise:74000,totalPaise:400000,count:2};
+ const journalIntegrity={...journalFlags,status:'REVIEW_REQUIRED',reservedPaise:null,items:[{intentId:'intent-a',issues:['CANDIDATE_MISSING']},{intentId:'intent-b',issues:[]}]};
+ const view=parseRecoveryResponse({...envelope,items,reservationEvidence,journalIntegrity});
+ assert.ok(view);assert.equal(view.reservationEvidence.unknownPaise,74000);assert.equal(view.journalIntegrity.items[0].issues[0],'CANDIDATE_MISSING');
+ assert.equal(recoveryActionEligibility(view.items[1],view).capitalReview,false);
+});
