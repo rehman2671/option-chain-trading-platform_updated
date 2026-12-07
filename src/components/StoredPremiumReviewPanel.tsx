@@ -1,40 +1,49 @@
+import {validPaperPremiumPolicy,parsePaperPremiumPolicyFields,premiumPolicyFields,type PremiumPolicyKey} from '../lib/paperPremiumPolicy.js';
 import React,{useEffect,useRef,useState} from 'react';
 import {apiFetch} from '../lib/api.js';
 
 const object=(x:unknown):x is Record<string,any>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const amount=(x:unknown):x is number=>typeof x==='number'&&Number.isFinite(x)&&Math.abs(x)<=1e11;
 const alerts=['PAID_DEBIT_EXCEEDS_BUDGET','FULL_DEBIT_AT_RISK_EXCEEDS_BUDGET','STALE_OR_MISSING_QUOTE_REVIEW','BID_DEPTH_UNAVAILABLE_REVIEW','UNCONFIRMED_PREMIUM_SPIKE_IGNORED','PRE_TARGET_GIVEBACK_REVIEW','OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW','TRAIL_BREACH_REVIEW','TARGET_MARK_REVIEW_NOT_EXIT','INDICATIVE_LOSS_BUDGET_REVIEW','EXPIRY_APPROACHING_REVIEW','EXPIRY_DAY_REVIEW','EXPIRY_PASSED_REVIEW'];
-const policyKeys=['source','armGainPremiumPoints','givebackAlertPremiumPoints','targetAlertPremiumPoints','minimumConfirmGapSeconds','minimumBidDepthLotsForIndicativeMark','maximumQuoteAgeSeconds','maximumPaidDebitPlusFeesINR','maximumIndicativeLossINR','expiryReviewCalendarDays'];
+const reasonCodes=['PAPER_MARKS_NOT_ACTUAL_HISTORICAL_QUOTES_OR_BROKER_FILLS','FULL_LONG_PREMIUM_DEBIT_REMAINS_AT_RISK','ALL_ALERTS_REQUIRE_OPERATOR_REVIEW_NO_ORDER_WRITES','CURRENT_MARK_OUTSIDE_DECLARED_SESSION_OR_UNAVAILABLE'];
+const lifecycleStatuses=['WAITING_FOR_RECONCILIATION','BLOCKED_PROTECTION','EXIT_REVIEW','RECONCILED_PAPER_HOLD','PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'];
 export function matchesStoredPremiumPolicy(actual:unknown,expected:unknown){
- if(!object(actual)||!object(expected)||Object.keys(actual).length!==policyKeys.length||Object.keys(expected).length!==policyKeys.length)return false;
- return policyKeys.every(k=>Object.hasOwn(actual,k)&&Object.hasOwn(expected,k)&&actual[k]===expected[k]&&(k==='source'?actual[k]==='PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP':typeof actual[k]==='number'&&Number.isFinite(actual[k])));
+ return validPaperPremiumPolicy(actual)&&validPaperPremiumPolicy(expected)&&premiumPolicyFields.every(f=>actual[f.key]===expected[f.key]);
 }
 export function parseStoredPremiumReview(raw:unknown,scenarioId:string,revision:number,tailHash:string,asOf:string,expectedPolicy:unknown){
  if(!object(raw)||raw.status!=='OK'||raw.mode!=='OFFLINE_PAPER_ONLY'||raw.orderAuthorized!==false||raw.liveExecutionAuthorized!==false||raw.brokerAuthenticated!==false||
  raw.scenarioId!==scenarioId||raw.revision!==revision||raw.tailHash!==tailHash||raw.asOf!==asOf||!matchesStoredPremiumPolicy(raw.evaluatedPolicy,expectedPolicy)||raw.feesExcluded!==true||raw.calendarAuthenticated!==false||
- raw.confirmationWindowResetAfterPartialOrRecovery!==true||typeof raw.markInDeclaredSession!=='boolean'||!object(raw.review))return null;
+ raw.confirmationWindowResetAfterPartialOrRecovery!==true||typeof raw.markInDeclaredSession!=='boolean'||!lifecycleStatuses.includes(raw.lifecycleStatus)||!object(raw.review))return null;
  const r=raw.review;
  if(r.mode!=='OFFLINE_NRML_PAPER_RISK_REVIEW_V1'||!['PAPER_REVIEW_REQUIRED','PAPER_MONITOR_ONLY'].includes(r.status)||
  r.marketSourceAuthenticated!==false||r.genuineBrokerPositionOrFillVerified!==false||r.realBrokerStopOrGttAcknowledged!==false||r.trailingAlertIsNotGuaranteedExit!==true||
- r.forced1515NrmlExit!==false||r.automaticExpiryRoll!==false||r.recommendedHorizonOrContract!==null||r.realizedPnLINR!==null||r.brokerOrderInstruction!==null||r.liveExecutionAuthorized!==false||r.productionSafe!==false||
+ r.existingMisIntradaySquareOffUnchanged!==true||r.forced1515NrmlExit!==false||r.automaticExpiryRoll!==false||r.recommendedHorizonOrContract!==null||r.realizedPnLINR!==null||r.brokerOrderInstruction!==null||r.liveExecutionAuthorized!==false||r.productionSafe!==false||
  !Array.isArray(r.alerts)||r.alerts.length>alerts.length||new Set(r.alerts).size!==r.alerts.length||r.alerts.some((x:unknown)=>typeof x!=='string'||!alerts.includes(x))||
- !amount(r.maximumLongOptionCashAtRiskINR)||r.maximumLongOptionCashAtRiskINR<=0||
+ !Array.isArray(r.reasonCodes)||r.reasonCodes.length<3||r.reasonCodes.length>reasonCodes.length||new Set(r.reasonCodes).size!==r.reasonCodes.length||r.reasonCodes.some((x:unknown)=>typeof x!=='string'||!reasonCodes.includes(x))||!reasonCodes.slice(0,3).every(x=>r.reasonCodes.includes(x))||
+ (r.reasonCodes.includes(reasonCodes[3])===raw.markInDeclaredSession)||
+ !Number.isSafeInteger(r.paperConfirmationCount)||r.paperConfirmationCount<0||r.paperConfirmationCount>10000||r.paperConfirmationCount%2!==0||
+ !Number.isSafeInteger(r.daysUntilClaimedExpiryIST)||r.daysUntilClaimedExpiryIST>80||
+ (r.status==='PAPER_MONITOR_ONLY')!==(r.alerts.length===0)||
+ !amount(r.maximumLongOptionCashAtRiskINR)||r.maximumLongOptionCashAtRiskINR<=0||r.assumedPaidDebitPlusFeesINR!==r.maximumLongOptionCashAtRiskINR||
  ![r.latestIndicativeBidMarkINR,r.latestIndicativePnLAfterFeesINR,r.confirmedPeakPremiumGainPoints,r.hypotheticalTrailAlertPremiumPoints].every(x=>x===null||amount(x))||
  (r.latestIndicativeBidMarkINR===null)!==(r.latestIndicativePnLAfterFeesINR===null)||
- (!raw.markInDeclaredSession&&r.latestIndicativeBidMarkINR!==null))return null;
- return {status:r.status as string,alerts:r.alerts as string[],cashAtRisk:r.maximumLongOptionCashAtRiskINR as number,mark:r.latestIndicativeBidMarkINR as number|null,pnl:r.latestIndicativePnLAfterFeesINR as number|null,peak:r.confirmedPeakPremiumGainPoints as number|null,trail:r.hypotheticalTrailAlertPremiumPoints as number|null};
+ (r.latestIndicativeBidMarkINR!==null&&r.latestIndicativeBidMarkINR<0)||
+ (r.confirmedPeakPremiumGainPoints===null)!==(r.hypotheticalTrailAlertPremiumPoints===null)||
+ (r.paperConfirmationCount===0)!==(r.confirmedPeakPremiumGainPoints===null)||
+ (!raw.markInDeclaredSession&&(r.latestIndicativeBidMarkINR!==null||!r.alerts.includes('STALE_OR_MISSING_QUOTE_REVIEW'))))return null;
+ return {status:r.status as string,reasonCodes:[...r.reasonCodes] as string[],markInDeclaredSession:raw.markInDeclaredSession as boolean,lifecycleStatus:raw.lifecycleStatus as string,confirmationCount:r.paperConfirmationCount as number,daysUntilExpiry:r.daysUntilClaimedExpiryIST as number,alerts:[...r.alerts] as string[],cashAtRisk:r.maximumLongOptionCashAtRiskINR as number,mark:r.latestIndicativeBidMarkINR as number|null,pnl:r.latestIndicativePnLAfterFeesINR as number|null,peak:r.confirmedPeakPremiumGainPoints as number|null,trail:r.hypotheticalTrailAlertPremiumPoints as number|null};
 }
 type Props={scenarioId:string;revision:number;tailHash:string};
 export const StoredPremiumReviewPanel:React.FC<Props>=(props)=>{
- const [asOf,setAsOf]=useState(''),[policy,setPolicy]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState('');
+ const [asOf,setAsOf]=useState(''),[policy,setPolicy]=useState<Partial<Record<PremiumPolicyKey,string>>>({}),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const [result,setResult]=useState<ReturnType<typeof parseStoredPremiumReview>>(null);
  const request=useRef<AbortController|null>(null);
  useEffect(()=>()=>{request.current?.abort();request.current=null;},[]);
  const run=async()=>{
   if(request.current)return;
   setError('');setResult(null);
-  let parsed:unknown;
-  try{parsed=JSON.parse(policy);if(!matchesStoredPremiumPolicy(parsed,parsed)||policy.length>4096||!asOf.trim())throw Error('input');}catch{setError('Supply explicit paper policy JSON and evaluation timestamp.');return;}
+  const parsed=parsePaperPremiumPolicyFields(policy);
+  if(!parsed||!asOf.trim()){setError('Supply every policy field within its bounds, with giveback < arm gain < target, and an evaluation timestamp.');return;}
   const c=new AbortController();request.current=c;setBusy(true);
   try{
    const at=asOf.trim();
@@ -50,10 +59,14 @@ export const StoredPremiumReviewPanel:React.FC<Props>=(props)=>{
  return <details className="border border-slate-700 rounded p-3 space-y-2 text-xs"><summary>Stored premium risk review</summary>
  <p className="text-amber-300">Hypothetical alerts only, not executable stops. Fees excluded. Supply your own research policy; no market data or policy is generated.</p>
  <label className="block">Evaluation timestamp<input className="w-full bg-slate-950 border rounded p-2" value={asOf} disabled={busy} maxLength={40} onChange={e=>{setAsOf(e.target.value);setResult(null);}} placeholder="ISO timestamp with timezone"/></label>
- <label className="block">Paper alert policy JSON<textarea className="w-full bg-slate-950 border rounded p-2 font-mono" value={policy} disabled={busy} maxLength={4096} rows={5} onChange={e=>{setPolicy(e.target.value);setResult(null);}}/></label>
- <p>Required: source PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP, armGainPremiumPoints, givebackAlertPremiumPoints, targetAlertPremiumPoints, minimumConfirmGapSeconds, minimumBidDepthLotsForIndicativeMark, maximumQuoteAgeSeconds, maximumPaidDebitPlusFeesINR, maximumIndicativeLossINR, expiryReviewCalendarDays.</p>
- <button type="button" disabled={busy||!asOf||!policy} onClick={()=>void run()} className="border rounded p-2 disabled:opacity-50">Evaluate stored paper risk</button>
+ <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+ {premiumPolicyFields.map(f=><label key={f.key} className="block">{f.label}
+ <input type="text" inputMode={f.integer?'numeric':'decimal'} className="w-full bg-slate-950 border rounded p-2" value={policy[f.key]??''} disabled={busy} maxLength={24} onChange={e=>{setPolicy(old=>({...old,[f.key]:e.target.value}));setResult(null);}}/>
+ <span className="text-slate-500">Allowed {f.min}–{f.max}{f.integer?' (whole number)':''}</span></label>)}
+ </div>
+ <p>All fields required. Giveback must be below arm gain, and arm gain below target. No suggested values or automatic calibration.</p>
+ <button type="button" disabled={busy||!asOf.trim()||!parsePaperPremiumPolicyFields(policy)} onClick={()=>void run()} className="border rounded p-2 disabled:opacity-50">Evaluate stored paper risk</button>
  {error&&<p role="status" className="text-amber-300">{error}</p>}
- {result&&<div className="space-y-1"><p>{result.status} · revision {props.revision} · {asOf}</p><p>Residual cash at risk (INR): {display(result.cashAtRisk)}</p><p>Indicative bid mark (INR): {display(result.mark)} · indicative P&amp;L (INR): {display(result.pnl)}</p><p>Confirmed peak gain (points): {display(result.peak)} · hypothetical trailing alert (points): {display(result.trail)}</p>{result.alerts.map(a=><p key={a} className="text-amber-300">{a}</p>)}</div>}
+ {result&&<div className="space-y-1"><p>{result.status} · revision {props.revision} · {asOf}</p><p>Lifecycle: {result.lifecycleStatus.replaceAll('_',' ')} · claimed expiry in {result.daysUntilExpiry} calendar days · confirmed observations: {result.confirmationCount}</p><p>{result.markInDeclaredSession?'Latest observation belongs to the declared session; freshness and depth still required.':'No current-session mark; previous peak and trail are historical only.'}</p><p>Residual cash at risk (INR): {display(result.cashAtRisk)}</p><p>Indicative bid mark (INR): {display(result.mark)} · indicative P&amp;L (INR): {display(result.pnl)}</p><p>Confirmed peak gain (points): {display(result.peak)} · hypothetical trailing alert (points): {display(result.trail)}</p>{result.reasonCodes.map(reason=><p key={reason} className="text-slate-400">{reason.replaceAll('_',' ')}</p>)}{result.alerts.map(a=><p key={a} className="text-amber-300">{a}</p>)}</div>}
  </details>;
 }
