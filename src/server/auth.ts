@@ -1,3 +1,4 @@
+import {readOwnerRecoverySnapshot} from './release/ownerRecoverySnapshot.js';
 import {reviewNativePaperRisk} from './engine/ema15m/nativePaperRiskReview.js';
 import {getNativePaperObservationWorker} from './engine/ema15m/nativePaperObservationWorker.js';
 import {captureNativePaperObservation,readNativePaperObservations,type NativePaperQuoteProvider} from './engine/ema15m/nativePaperObservationArchive.js';
@@ -634,26 +635,21 @@ authRouter.get('/me', (req: Request, res: Response) => {
  * identifiers, no order calls and no release or retry actions. */
 authRouter.get('/broker-preparation/recovery',async(req:Request,res:Response)=>{
   res.setHeader('Cache-Control','no-store');
-  if(!getVerifiedSessionPrincipal(req))return res.status(401).json({error:'Authentication required.'});
-  try{
-    const {activeProvider}=await import('./engine/providers/index.js');
-    const provider=activeProvider as unknown as {
-      getLiveConnectionStatus?:()=>{isConnected:boolean;userId?:string};
-      getBrokerAuthEpoch?:()=>number;
-    };
-    // Reverify the original session after asynchronous import.
-    const principal=getVerifiedSessionPrincipal(req);
-    if(!principal)return res.status(401).json({error:'Authentication required.'});
-    if(typeof provider.getLiveConnectionStatus!=='function'||typeof provider.getBrokerAuthEpoch!=='function')
-      return res.status(503).json({error:'Verified broker connection unavailable.'});
-    const connection=provider.getLiveConnectionStatus();
-    const epoch=provider.getBrokerAuthEpoch();
-    if(!connection.isConnected)return res.status(503).json({error:'Verified broker connection unavailable.'});
-    const result=dbEngine.inspectAuthorizedBrokerPreparation({userId:principal.user.id,sessionVersion:principal.sessionVersion},
-      {isConnected:connection.isConnected,userId:connection.userId,authEpoch:epoch},Date.now());
-    if(!result)return res.status(403).json({error:'Broker preparation access not established.'});
-    return res.json(result);
-  }catch{return res.status(503).json({error:'Broker preparation recovery unavailable.'});}
+  const result=await readOwnerRecoverySnapshot({
+    principal:()=>{const session=getVerifiedSessionPrincipal(req);return session?{userId:session.user.id,sessionVersion:session.sessionVersion}:null;},
+    loadProvider:async()=>{
+      const {activeProvider}=await import('./engine/providers/index.js');
+      return activeProvider as unknown as {
+        getLiveConnectionStatus?:()=>{isConnected:boolean;userId?:string};
+        getBrokerAuthEpoch?:()=>number;
+      };
+    },
+    inspect:(principal,connection,now)=>dbEngine.inspectAuthorizedBrokerPreparation(principal,connection,now),
+    mapping:()=>process.env.BROKER_PREPARATION_OWNER_MAP,
+    clock:()=>Date.now()
+  });
+  if(result.status!==200)return res.status(result.status).json({error:result.error});
+  return res.json(result.value);
 });
 
 
