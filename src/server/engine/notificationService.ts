@@ -12,7 +12,7 @@ import { Ema15mSignal, EmaNotificationLog, EmaNotificationSettings } from '../..
 
 export class NotificationService {
   private static instance: NotificationService | null = null;
-  private mailTransporter: nodemailer.Transporter | null = null;
+  private mailTransporter: ReturnType<typeof nodemailer.createTransport> | null = null;
 
   private constructor() {
     this.initMailTransporter();

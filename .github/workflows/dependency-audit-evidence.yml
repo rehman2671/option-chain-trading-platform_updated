@@ -1,0 +1,95 @@
+name: Dependency vulnerability evidence (no broker)
+on:
+  pull_request:
+    paths:
+      - 'package.json'
+      - 'package-lock.json'
+      - 'scripts/dependency_audit_report.mjs'
+      - 'scripts/dependency_audit_report.test.mjs'
+      - 'scripts/dependency_fix_preview.mjs'
+      - 'scripts/dependency_fix_preview.test.mjs'
+      - 'scripts/nodemailer_candidate_smoke.mjs'
+      - 'src/server/engine/notificationService.ts'
+      - '.github/workflows/dependency-audit-evidence.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Audit report parser tests
+        run: node --test scripts/dependency_audit_report.test.mjs scripts/dependency_fix_preview.test.mjs
+      - name: Locked full and production dependency audit (no install or lifecycle scripts)
+        run: node scripts/dependency_audit_report.mjs
+
+  compatible-fix-preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Generate compatible lockfile candidate (ephemeral only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp package-lock.json "$RUNNER_TEMP/original-package-lock.json"
+          cp package.json "$RUNNER_TEMP/original-package.json"
+          set +e
+          npm audit fix --package-lock-only --ignore-scripts --no-fund --json > "$RUNNER_TEMP/fix-result.json"
+          result=$?
+          set -e
+          test "$result" -eq 0 || test "$result" -eq 1
+          cmp package.json "$RUNNER_TEMP/original-package.json"
+          node scripts/dependency_fix_preview.mjs "$RUNNER_TEMP/original-package-lock.json" package-lock.json
+      - name: Audit candidate dependency tree
+        run: node scripts/dependency_audit_report.mjs
+
+  nodemailer-major-preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Generate explicitly scoped mail dependency candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp package-lock.json "$RUNNER_TEMP/original-package-lock.json"
+          cp package.json "$RUNNER_TEMP/original-package.json"
+          version=$(node -p 'require("./package.json").dependencies.nodemailer')
+          if [ "$version" = "10.6.4" ]; then
+            node -e 'if(require("./package-lock.json").packages["node_modules/nodemailer"].version!=="10.6.4") process.exit(1)'
+            cmp package.json "$RUNNER_TEMP/original-package.json"
+            node scripts/dependency_fix_preview.mjs "$RUNNER_TEMP/original-package-lock.json" package-lock.json
+          elif [ "$version" = "^9.0.4" ]; then
+            npm install nodemailer@10.6.4 --save-exact --package-lock-only --ignore-scripts --no-fund --no-audit
+            node --input-type=module -e 'import {readFileSync} from "node:fs"; import {validateNodemailerUpgrade} from "./scripts/dependency_fix_preview.mjs"; validateNodemailerUpgrade(JSON.parse(readFileSync(process.argv[1],"utf8")),JSON.parse(readFileSync("package.json","utf8")));' "$RUNNER_TEMP/original-package.json"
+            node scripts/dependency_fix_preview.mjs "$RUNNER_TEMP/original-package-lock.json" package-lock.json nodemailer
+          else
+            echo "Mail dependency requires a newly reviewed upgrade policy."
+            exit 2
+          fi
+      - name: Install candidate without lifecycle scripts for compatibility checks
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Typecheck candidate
+        run: npm run lint
+      - name: Compose synthetic email in memory (no SMTP or external delivery)
+        run: node scripts/nodemailer_candidate_smoke.mjs
+      - name: Check candidate vulnerabilities
+        run: node scripts/dependency_audit_report.mjs
