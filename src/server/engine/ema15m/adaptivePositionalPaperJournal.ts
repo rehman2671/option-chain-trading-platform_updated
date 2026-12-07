@@ -292,7 +292,7 @@ export function replayAdaptivePositionalPaperJournal(
         break;
       }
       case 'RECOVERY_STARTED':
-        lastRestart=t;snapshot=null;quote=null;break;
+        lastRestart=t;snapshot=null;quote=null;firstUnconsumedPostRequestQuoteTime=null;break;
       case 'MOCK_BROKER_SNAPSHOT':{
         if(!position){errors.push('SNAPSHOT_WITHOUT_PAPER_POSITION');break;}
         const s=event.snapshot,st=ts(s?.checkedAt);
