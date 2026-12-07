@@ -197,3 +197,20 @@ test('capital review leaves unchanged sibling review metadata intact on successf
  assert.deepEqual(db.prepare("SELECT * FROM owner_capital_review_v1 WHERE intent_id='intent-b'").get(),original);
  assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),2);
 }));
+
+test('mixed native epoch and account snapshot prevents capital review read',()=>fixture(async(db,p)=>{
+ let epoch=2,calls=0;p.getBrokerAuthEpoch=()=>epoch;
+ p.getLiveConnectionStatus=()=>{epoch++;return {isConnected:true,userId:'account-a'};};
+ p.getBrokerCapitalReleaseReview=async()=>{calls++;return {status:'REVIEW_REQUIRED',reason:'fixture',...flags};};
+ assert.equal((await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2)).status,'DENIED');
+ assert.equal(calls,0);assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
+}));
+test('mixed native identity after review read prevents metadata write',()=>fixture(async(db,p)=>{
+ let epoch=2,rotate=false;p.getBrokerAuthEpoch=()=>epoch;
+ p.getLiveConnectionStatus=()=>{if(rotate)epoch++;return {isConnected:true,userId:'account-a'};};
+ p.getBrokerCapitalReleaseReview=async()=>{rotate=true;return {status:'REVIEW_REQUIRED',reason:'fixture',...flags};};
+ const r=await reviewOwnerCapital(db,principal,p,intent.intentId,()=>now+2);
+ assert.equal(r.status,'DENIED');assert.equal(r.capitalReleaseAuthorized,false);
+ assert.equal(db.prepare('SELECT COUNT(*) FROM owner_capital_review_v1').pluck().get(),0);
+ assert.equal(db.prepare('SELECT amount_paise FROM capital_reservation_v1').pluck().get(),10000);
+}));
