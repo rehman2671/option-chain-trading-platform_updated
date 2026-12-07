@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import {fingerprintRecoveryCandidateEvidence} from './nativeCandidateEvidenceReceipt.js';
-import {resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
+import {readStableNativeConnection,resolveServerBrokerOwnerBinding,type VerifiedPrincipal,type NativeConnectionIdentity} from './serverBrokerOwnerBinding.js';
 import {validOrderIntent,reconcileOrderEvidence,type OrderIntentEvidence} from './brokerOrderReconciliationEvidence.js';
 import {guardFullBrokerOrderBook} from '../engine/ema15m/adaptiveUpstoxNativeReadCardinalityGuard.js';
 import {recordPreparedEntryEvidence,fingerprintOwnerAccountJournal} from './entryPreparationJournal.js';
@@ -43,7 +43,7 @@ function target(db:Database.Database,principal:VerifiedPrincipal,connection:Nati
   filledQuantity:r.filled_quantity,terminal:r.terminal,reservedPaise:r.amount_paise,reservationState:r.reservation_state,reservationCreatedAt:r.reservation_created_at,accountFingerprint,candidateFingerprint,terminalFingerprint,siblingTerminalFingerprint};
 }
 function connection(p:NativeProvider):NativeConnectionIdentity{
- const s=p.getLiveConnectionStatus();return {isConnected:s.isConnected,userId:s.userId,authEpoch:p.getBrokerAuthEpoch()};
+ return readStableNativeConnection(p)??{isConnected:false,authEpoch:0};
 }
 /** Current-day order-book discovery cannot establish the identity of an
  * unbound earlier-day claim. IST civil date is only a conservative boundary,
