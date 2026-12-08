@@ -1143,3 +1143,31 @@ describe('separately pinned chronological excursion comparison',()=>{
   assert.equal(classifyPhase79ChronologicalPair('2026-12-01','2026-12-08',p),'TEST');
  });
 });
+
+
+describe('fixed candidate alert comparison over identical chronological cohorts',()=>{
+ const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',outcomeThroughDate:'2027-01-15',embargoCalendarDays:0,minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+ const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+ const candidates=[{id:'early',armPoints:30,givebackPoints:20,targetPoints:60},{id:'late',armPoints:50,givebackPoints:20,targetPoints:100}];
+ const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates)};
+ it('compares first alerts without selecting winner or assuming exit fills',()=>{
+  const f=fixture();const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison;assert.ok(x);assert.equal(x.rows.length,2);assert.equal(x.rows[0].test.originalPairs,8);
+  assert.equal(x.rows[0].test.targetAlert,8);assert.equal(x.rows[0].test.meanObservedAlertGainPoints,70);
+  assert.equal(x.rows[1].test.givebackAlert,8);assert.equal(x.rows[1].test.meanObservedAlertGainPoints,20);
+  assert.equal(x.rows[1].train.originalPairs,0);assert.equal(x.winner,null);assert.equal(x.executionAuthorized,false);
+ });
+ it('rejects changed grid, duplicate policies, and absent chronological split',()=>{
+  const f=fixture();for(const x of [{...grid,candidates:[{...candidates[0],targetPoints:65},candidates[1]]},{...grid,candidates:[candidates[0],{...candidates[0],id:'copy'}],expectedCandidatesSha256:hashPhase79Object([candidates[0],{...candidates[0],id:'copy'}])}]){
+   assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,x).status,'INVALID_EVIDENCE');
+  }
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,undefined,grid).status,'INVALID_EVIDENCE');
+ });
+ it('same-receipt superseded high cannot create target or giveback; zero depth is not an alert',async()=>{
+  const {replayFixedAlert}=await import('../../server/engine/ema15m/phase79FixedAlertReplay.js');
+  const q=(event:number,available:number,bid:number,bidQty=50)=>({event,available,bid,bidQty});
+  assert.equal(replayFixedAlert(candidates[0],100,[q(1,3,180),q(2,3,110)],50).outcome,'NO_ALERT_OBSERVED');
+  assert.equal(replayFixedAlert(candidates[1],100,[q(1,1,170),q(2,2,0,0),q(3,3,160)],50).outcome,'NO_ALERT_OBSERVED');
+  assert.equal(replayFixedAlert(candidates[1],100,[q(1,1,0,0)],50).outcome,'NO_ELIGIBLE_BID');
+ });
+});
