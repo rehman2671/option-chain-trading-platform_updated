@@ -509,3 +509,42 @@ describe('Pending paper exit first-quote readiness',()=>{
   assert.equal(r.paperRemainingQuantity,130);assert.equal(r.openExitRequestQuantity,65);
  });
 });
+
+
+describe('Causal simulated close clearance',()=>{
+ function closedJournal(){
+  let j=evidence();
+  j=add(j,'close-review',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,12),requestId:'CLOSE',quantity:130,reason:'TEST'});
+  j=add(j,'close-quote',{kind:'OPTION_L1_OBSERVED',at:iso(16,13),quote:bid(iso(16,13))});
+  return add(j,'close-fill',{kind:'SIMULATED_EXIT_FILL',at:iso(16,14),requestId:'CLOSE',quantity:130,quoteObservedAt:iso(16,13),bid:105});
+ }
+ const clear=(captured:string)=>snap(captured,0,{protectionStatus:'CANCELLED',protectedQuantity:0,protectionOrderId:null,stopTrigger:null});
+ it('accepts delayed fresh post-fill capture without treating receipt time as capture time',()=>{
+  let j=closedJournal();
+  j=add(j,'clear',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,17),snapshot:clear(iso(16,15))});
+  assert.equal(audit(j,iso(16,17)).status,'PAPER_CLOSED_RECONCILED');
+  j=add(j,'later-mark',{kind:'OPTION_L1_OBSERVED',at:iso(16,18),quote:bid(iso(16,18))});
+  assert.equal(audit(j,iso(16,18)).status,'PAPER_CLOSED_RECONCILED');
+  assert.equal(audit(j,iso(16,26)).status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+ });
+ it('rejects same-fill and same-restart captures for closed clearance',()=>{
+  let j=closedJournal();
+  j=add(j,'same-fill',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,15),snapshot:clear(iso(16,14))});
+  assert.equal(audit(j,iso(16,15)).status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+  j=add(j,'restart',{kind:'RECOVERY_STARTED',at:iso(16,16)});
+  j=add(j,'same-restart',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,16),snapshot:clear(iso(16,16))});
+  const blocked=audit(j,iso(16,16));
+  assert.equal(blocked.status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+  assert.equal(blocked.recoveredAfterRestart,false);
+  assert.ok(blocked.reasons.includes('MOCK_BROKER_RECONCILIATION_MISSING_OR_STALE'));
+  j=add(j,'fresh',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,18),snapshot:clear(iso(16,17))});
+  const r=audit(j,iso(16,18));assert.equal(r.status,'PAPER_CLOSED_RECONCILED');
+  assert.equal(r.recoveredAfterRestart,true);assert.equal(r.executionAuthorized,false);
+ });
+ it('does not clear a contradictory or competing-sell snapshot after close',()=>{
+  for(const patch of [{netLongQuantity:65},{netShortQuantity:65},{unresolvedOtherSellOrders:1},{protectedQuantity:65},{protectionStatus:'ACTIVE_NATIVE_SELL' as const}]){
+   const j=add(closedJournal(),'contradiction',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,16),snapshot:{...clear(iso(16,15)),...patch}});
+   assert.equal(audit(j,iso(16,16)).status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+  }
+ });
+});

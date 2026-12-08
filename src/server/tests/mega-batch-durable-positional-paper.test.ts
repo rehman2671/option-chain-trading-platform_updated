@@ -525,3 +525,23 @@ test('derived paper exit reports missed first quote and explicit withdrawal perm
   assert.equal(filled.report.status,'PAPER_CLOSED_PENDING_RECONCILIATION');
  }finally{db.close();}
 });
+
+
+test('durable close clearance uses post-fill and post-restart capture clocks, with queue parity',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const scope=r.simulatedScope;
+  r=ok(append(db,r,'broker',snapshot(scope,10)));r=ok(append(db,r,'initial',quote(11)));
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:130,reason:'MANUAL_REVIEW'}));
+  r=ok(append(db,r,'post',quote(13)));
+  r=ok(append(db,r,'fill',{kind:'SIMULATED_EXIT_FILL',at:at(14),requestId:'exit-a',quantity:130,quoteObservedAt:at(13),bid:105}));
+  const clear=(receipt:number,capture:number)=>{const s=snapshot(scope,receipt,0);return {...s,snapshot:{...s.snapshot,checkedAt:at(capture),protectionStatus:'CANCELLED',protectionOrderId:null,stopTrigger:null}};};
+  const queue=(minute:number)=>(listPositionalPaperScenarios(db,principal,Date.parse(at(minute))) as any).reviewQueue.items[0].priority;
+  r=ok(append(db,r,'clear',clear(17,15)));assert.equal(r.report.status,'PAPER_CLOSED_RECONCILED');assert.equal(queue(17),'CLOSED');
+  r=ok(append(db,r,'restart',{kind:'RECOVERY_STARTED',at:at(18)}));assert.equal(queue(18),'CLOSED_REVIEW');
+  r=ok(append(db,r,'same-boundary',clear(18,18)));assert.equal(r.report.status,'PAPER_CLOSED_PENDING_RECONCILIATION');assert.equal(queue(18),'CLOSED_REVIEW');
+  r=ok(append(db,r,'fresh',clear(20,19)));assert.equal(r.report.status,'PAPER_CLOSED_RECONCILED');assert.equal(queue(20),'CLOSED');
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(20),now)).report.paperRemainingQuantity,0);
+  assert.equal(r.simulatedCashFlow.actualRealizedPnlPaise,null);
+ }finally{db.close();}
+});

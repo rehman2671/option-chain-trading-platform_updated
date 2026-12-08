@@ -424,7 +424,7 @@ export function replayAdaptivePositionalPaperJournal(
   const reasons:string[]=[];
   const calendar=sessionAudit(declaredSessions,evalAt,p.expiry);
   if(!calendar.valid)reasons.push(calendar.reason!);
-  const brokerFresh=!!s&&ts(s.checkedAt)>lastFillAt&&evalAt-ts(s.checkedAt)<=
+  const brokerFresh=!!s&&ts(s.checkedAt)>lastFillAt&&ts(s.checkedAt)>lastRestart&&evalAt-ts(s.checkedAt)<=
     policy.maxSnapshotAgeMinutes*MS_MIN;
   const currentWindow=calendar.valid?activeDeclaredWindow(declaredSessions,evalAt,p.expiry):null;
   const expiryWindow=calendar.valid?declaredSessions.find(x=>x.sessionDate===p.expiry):undefined;
@@ -482,11 +482,13 @@ export function replayAdaptivePositionalPaperJournal(
   // After a paper close we still need another fresh mock broker snapshot
   // confirming 0 quantity and no active/pending SELL before calling CLOSED.
   if(p.remaining===0){
-    const clean=brokerFresh&&s?.netLongQuantity===0&&s?.netShortQuantity===0&&
+    // Clearance is based on the capture clock relative to the last fill and
+    // recovery, not the receipt clock of the latest unrelated journal event.
+    // A delayed but fresh zero-position snapshot is valid fixture evidence.
+    const clean=calendar.valid&&brokerFresh&&s?.netLongQuantity===0&&s?.netShortQuantity===0&&
       s?.unresolvedOtherSellOrders===0&&
       ['ABSENT','CANCELLED','FILLED','REJECTED'].includes(s?.protectionStatus??'')&&
-      s?.protectedQuantity===0&&
-      ts(s.checkedAt)>=priorTime;
+      s?.protectedQuantity===0;
     return{...result,status:clean?'PAPER_CLOSED_RECONCILED':
       'PAPER_CLOSED_PENDING_RECONCILIATION',
       reasons:clean?[]:[...reasons,'POST_EXIT_SIMULATED_BROKER_CLEARANCE_REQUIRED']};
