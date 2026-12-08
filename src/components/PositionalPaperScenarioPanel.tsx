@@ -2,6 +2,7 @@ import React,{useEffect,useRef,useState} from 'react';
 import {apiFetch} from '../lib/api.js';
 import {NativePaperObservationPanel} from './NativePaperObservationPanel.js';
 import {StoredPremiumReviewPanel} from './StoredPremiumReviewPanel.js';
+import {StructuredPositionalOpening,blankOpening,buildStructuredOpening} from './StructuredPositionalOpening.js';
 type Item={scenarioId:string;revision?:number;horizon?:string;optionType?:string;status:string};
 type Report={instrumentKey:string;openedAt:string;latestQuoteAt:string|null;observationBoundaryAt:string|null;lotSize:number;latestEventAt:string;pendingExitReviewId:string|null;horizon:string;optionType:string;revision:number;tailHash:string;simulatedScope:string;cashFlow:{gross:number;proceeds:number;remainingCost:number}|null;status:string;paperRemainingQuantity:number;openExitRequestQuantity:number;simulatedStressedLossINR:number|null;reasons:string[]};
 const object=(x:unknown):x is Record<string,any>=>!!x&&typeof x==='object'&&!Array.isArray(x);
@@ -185,7 +186,8 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
  const [quoteInput,setQuoteInput]=useState(blankQuote),[recoveryId,setRecoveryId]=useState(''),[recoveryAt,setRecoveryAt]=useState('');
  const resetEvidence=()=>{setQuoteInput(blankQuote);setRecoveryId('');setRecoveryAt('');};
  const [notice,setNotice]=useState('');
- const [entryMode,setEntryMode]=useState<'manual'|'adaptive'>('manual');
+ const [entryMode,setEntryMode]=useState<'structured'|'manual'|'adaptive'>('structured');
+ const [openingDraft,setOpeningDraft]=useState(blankOpening);
  const request=async(id?:string)=>{
   if(mutation.current)return;
   resetReview();resetEvidence();setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
@@ -207,9 +209,13 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
   let payload:unknown;
   try{
    if(action==='create'){
-    if(createJson.length>(entryMode==='adaptive'?524288:262144))throw Error('too large');
-    payload=JSON.parse(createJson);
-    if(!object(payload))throw Error('invalid object');
+    if(entryMode==='structured'){
+     const built=buildStructuredOpening(openingDraft);if(!built.ok)throw Error('invalid structured opening');
+     payload=built.payload;
+    }else{
+     if(createJson.length>(entryMode==='adaptive'?524288:262144))throw Error('too large');
+     payload=JSON.parse(createJson);if(!object(payload))throw Error('invalid object');
+    }
    }else if(action==='batch'){
     if(eventJson.length>131072)throw Error('too large');
     const events=JSON.parse(eventJson);
@@ -243,12 +249,12 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
    if(!controller.signal.aborted){
     setSelected(id);setDetail(parsed);setNotice('Simulated journal updated. No broker order or actual fill.');
     setItems(old=>{const item={scenarioId:id,revision:parsed.revision,horizon:parsed.horizon,optionType:parsed.optionType,status:'STORED_SIMULATION'};return [...(old??[]).filter(x=>x.scenarioId!==id),item].sort((a,b)=>a.scenarioId.localeCompare(b.scenarioId));});
-    resetReview();resetEvidence();setCreateJson('');setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
+    resetReview();resetEvidence();if(action==='create'){setOpeningDraft(blankOpening());setCreateJson('');}setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
    }
   }catch{if(!controller.signal.aborted){setDetail(null);setError('Update rejected or outcome unconfirmed. Refresh before retrying; never assume a fill.');}}
   finally{if(mutation.current===controller){mutation.current=null;setBusy(false);}}
  };
- useEffect(()=>{setBusy(false);setNotice('');setNewId('');setCreateJson('');setEntryMode('manual');void request();return ()=>{pending.current?.abort();mutation.current?.abort();mutation.current=null;};},[ownerId]);
+ useEffect(()=>{setBusy(false);setNotice('');setNewId('');setCreateJson('');setEntryMode('structured');setOpeningDraft(blankOpening());void request();return ()=>{pending.current?.abort();mutation.current?.abort();mutation.current=null;};},[ownerId]);
  return <section className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
   <div className="flex items-center justify-between"><h2 className="font-semibold text-slate-100">Positional NRML paper scenarios</h2><button type="button" disabled={busy} onClick={()=>void request()} className="border rounded px-3 py-1 text-xs">Refresh</button></div>
   <p className="text-xs text-amber-300">Owner-operated hypothetical 1/2/4/8-week research only. Not broker positions, verified exchange calendar, actual fills, or live stops. Existing MIS trading is separate.</p>
@@ -273,13 +279,13 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
   </div>}
   {items?.length===0&&<p className="text-xs text-slate-400">No stored scenarios. Create a hypothetical scenario below.</p>}
   {items?.map(x=><div key={x.scenarioId} className="flex items-center justify-between gap-2 border-b border-slate-800 py-2 text-xs"><span>{x.scenarioId} · {x.horizon||'Unknown'} {x.optionType||''} · revision {x.revision??'—'}</span><button type="button" disabled={busy||x.status!=='STORED_SIMULATION'} className="border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void request(x.scenarioId)}>Review</button></div>)}
-  <details className="border border-slate-700 rounded p-3 text-xs space-y-2"><summary>Create hypothetical scenario (advanced JSON)</summary>
-   <label className="block">Scenario source <select value={entryMode} disabled={busy} onChange={e=>{setEntryMode(e.target.value==='adaptive'?'adaptive':'manual');setCreateJson('');}} className="bg-slate-950 border rounded p-2"><option value="manual">Manual hypothetical opening</option><option value="adaptive">Adaptive replay fixture (derive opening)</option></select></label>
-   {entryMode==='manual'?<p>Supply horizon, optionType, maxPaidDebitPaise, policy, sessions and opening (at, instrumentKey, expiry, lotSize, quantity, entryAsk, initialStop).</p>:<p>Supply SIMULATED_ADAPTIVE_REPLAY source, instrument, horizon, decisionAt, candles, chainObservedAt, chainAvailableAt, brokerContracts, chainByExpiry, nextQuote, lots, maxPaidDebitPaise, initialStopPercent, policy and sessions. Entry is derived only from the supplied causal fixture. No live market source authenticated.</p>}
+  <details className="border border-slate-700 rounded p-3 text-xs space-y-2"><summary>Create hypothetical scenario</summary>
+   <label className="block">Scenario source <select value={entryMode} disabled={busy} onChange={e=>{setEntryMode(e.target.value==='adaptive'?'adaptive':e.target.value==='manual'?'manual':'structured');setCreateJson('');setOpeningDraft(blankOpening());}} className="bg-slate-950 border rounded p-2"><option value="structured">Structured hypothetical opening</option><option value="manual">Manual opening (advanced JSON)</option><option value="adaptive">Adaptive replay fixture (derive opening)</option></select></label>
+   {entryMode==='structured'?null:entryMode==='manual'?<p>Supply horizon, optionType, maxPaidDebitPaise, policy, sessions and opening (at, instrumentKey, expiry, lotSize, quantity, entryAsk, initialStop).</p>:<p>Supply SIMULATED_ADAPTIVE_REPLAY source, instrument, horizon, decisionAt, candles, chainObservedAt, chainAvailableAt, brokerContracts, chainByExpiry, nextQuote, lots, maxPaidDebitPaise, initialStopPercent, policy and sessions. Entry is derived only from the supplied causal fixture. No live market source authenticated.</p>}
    <p>No calendar or quotes are generated automatically.</p>
    <input aria-label="Scenario ID" value={newId} maxLength={128} disabled={busy} onChange={e=>setNewId(e.target.value)} placeholder="Scenario ID" className="w-full bg-slate-950 border rounded p-2"/>
-   <textarea aria-label="Scenario JSON" value={createJson} maxLength={entryMode==='adaptive'?524288:262144} disabled={busy} onChange={e=>setCreateJson(e.target.value)} rows={5} placeholder="Paste explicit hypothetical scenario JSON" className="w-full bg-slate-950 border rounded p-2 font-mono"/>
-   <button type="button" disabled={busy||!newId||!createJson} onClick={()=>void mutate('create')} className="border rounded p-2 disabled:opacity-50">Create simulated scenario</button>
+   {entryMode==='structured'?<StructuredPositionalOpening draft={openingDraft} onChange={setOpeningDraft} busy={busy}/>:<textarea aria-label="Scenario JSON" value={createJson} maxLength={entryMode==='adaptive'?524288:262144} disabled={busy} onChange={e=>setCreateJson(e.target.value)} rows={5} placeholder="Paste explicit hypothetical scenario JSON" className="w-full bg-slate-950 border rounded p-2 font-mono"/>}
+   <button type="button" disabled={busy||!identifier(newId.trim())||(entryMode==='structured'?!buildStructuredOpening(openingDraft).ok:!createJson)} onClick={()=>void mutate('create')} className="border rounded p-2 disabled:opacity-50">Create simulated scenario</button>
   </details>
   {detail&&<div className="border border-slate-700 rounded p-3 text-xs space-y-2"><p className="font-semibold">{selected}: {detail.status}</p><p>Remaining simulated units: {detail.paperRemainingQuantity} · pending review units: {detail.openExitRequestQuantity}</p><p>Stressed scenario loss: {detail.simulatedStressedLossINR===null?'Unavailable':'₹'+detail.simulatedStressedLossINR.toLocaleString('en-IN')}</p>{detail.reasons.map(reason=><p key={reason} className="text-amber-300">{reason}</p>)}
    {!busy&&detail.paperRemainingQuantity>0&&<StoredPremiumReviewPanel key={ownerId+':'+selected+':'+detail.revision+':'+detail.tailHash} scenarioId={selected} revision={detail.revision} tailHash={detail.tailHash}/>}

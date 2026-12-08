@@ -659,3 +659,50 @@ test('structured observation parser rejects contradictory contract, sequence and
   assert.equal(parsePositionalPaperReport({...r,journal:{...r.journal,entries}},id),null);
  }finally{db.close();}
 });
+
+
+test('structured manual opening builds exact durable payload across all four horizons and both option types',async()=>{
+ const {buildStructuredOpening,blankOpening}=await import('../../components/StructuredPositionalOpening.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  for(const [h,expiry] of [['1W','2026-12-02'],['2W','2026-12-09'],['4W','2026-12-23'],['8W','2027-01-20']]){
+   for(const optionType of ['CE','PE']){
+    const i=input(expiry,h);
+    const d={...blankOpening(),...i.opening,optionType,horizon:h,lotSize:'65',lots:'2',entryAsk:'100',initialStop:'80',maxPaidDebitPaise:'1400000',policy:Object.fromEntries(Object.entries(i.policy).map(([k,v])=>[k,String(v)])) as ReturnType<typeof blankOpening>['policy'],sessions:i.sessions};
+    const v=buildStructuredOpening(d);assert.ok(v.ok);if(!v.ok)continue;
+    assert.deepEqual(v.payload,{...i,optionType});assert.equal(v.debitPaise,1300000);
+    const r=ok(createPositionalPaperScenario(db,principal,h+'-'+optionType,v.payload,now));
+    assert.equal(r.report.paperRemainingQuantity,130);assert.equal(r.report.status,'WAITING_FOR_RECONCILIATION');
+    assert.equal(r.calendarAuthenticated,false);
+   }
+  }
+  assert.equal((listPositionalPaperScenarios(db,principal,now) as any).items.length,8);
+  assert.equal((listPositionalPaperScenarios(db,other,now) as any).items.length,0);
+ }finally{db.close();}
+});
+
+test('structured opening refuses invalid horizon, lot, premiums, debit, clocks and missing fixture calendar',async()=>{
+ const {buildStructuredOpening,blankOpening}=await import('../../components/StructuredPositionalOpening.js');
+ const i=input();
+ const d={...blankOpening(),...i.opening,horizon:i.horizon,lotSize:'65',lots:'2',entryAsk:'100',initialStop:'80',maxPaidDebitPaise:'1400000',policy:Object.fromEntries(Object.entries(i.policy).map(([k,v])=>[k,String(v)])) as ReturnType<typeof blankOpening>['policy'],sessions:i.sessions};
+ assert.ok(buildStructuredOpening(d).ok);
+ for(const patch of [{horizon:'8W'},{optionType:'FUT'},{instrumentKey:'NSE_EQ|123'},{expiry:'2026-11-31'},{at:'2026-11-25T15:30:00+05:30'},{at:'2026-11-25T09:30:00'},{lotSize:'0'},{lots:'1.5'},{lots:'200000'},{entryAsk:'0'},{initialStop:'100'},{maxPaidDebitPaise:'1299999'},{sessions:[]},{sessions:i.sessions.slice(0,-1)},{sessions:[...i.sessions].reverse()},{sessions:[i.sessions[0],...i.sessions]},{policy:{...d.policy,maxQuoteAgeMinutes:'61'}},{policy:{...d.policy,overnightGapStressPercent:'-1'}},{policy:{...d.policy,minDeclaredSessionsBeforeExpiry:'0'}}])assert.equal(buildStructuredOpening({...d,...patch}).ok,false);
+ assert.equal(buildStructuredOpening(blankOpening()).ok,false);
+ const changed=buildStructuredOpening({...d,entryAsk:'100.001',maxPaidDebitPaise:'1300130'});assert.ok(changed.ok);if(changed.ok)assert.equal(changed.debitPaise,1300130);
+ assert.equal(buildStructuredOpening({...d,entryAsk:'100.001',maxPaidDebitPaise:'1300129'}).ok,false);
+});
+
+test('structured opening keeps durable server authority for future event, duplicate scenario and revoked owner',async()=>{
+ const {buildStructuredOpening,blankOpening}=await import('../../components/StructuredPositionalOpening.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  const i=input();const d={...blankOpening(),...i.opening,at:at(56),horizon:i.horizon,lotSize:'65',lots:'2',entryAsk:'100',initialStop:'80',maxPaidDebitPaise:'1400000',policy:Object.fromEntries(Object.entries(i.policy).map(([k,v])=>[k,String(v)])) as ReturnType<typeof blankOpening>['policy'],sessions:i.sessions};
+  const future=buildStructuredOpening(d);assert.ok(future.ok);if(!future.ok)return;
+  assert.equal(createPositionalPaperScenario(db,principal,id,future.payload,now).status,'INVALID');
+  const valid=buildStructuredOpening({...d,at:at(0)});assert.ok(valid.ok);if(!valid.ok)return;
+  ok(createPositionalPaperScenario(db,principal,id,valid.payload,now));
+  assert.equal(createPositionalPaperScenario(db,principal,id,valid.payload,now).status,'CONFLICT');
+  db.prepare("UPDATE users SET session_version=3 WHERE id='owner-a'").run();
+  assert.equal(createPositionalPaperScenario(db,principal,'new-id',valid.payload,now).status,'DENIED');
+ }finally{db.close();}
+});
