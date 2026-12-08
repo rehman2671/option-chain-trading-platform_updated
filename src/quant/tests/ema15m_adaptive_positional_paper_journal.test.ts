@@ -476,3 +476,36 @@ describe('Post-fill and recovery quote causal boundaries',()=>{
   assert.equal(audit(j,iso(16,16)).status,'PAPER_CLOSED_PENDING_RECONCILIATION');
  });
 });
+
+describe('Pending paper exit first-quote readiness',()=>{
+ it('distinguishes pending request from first eligible quote readiness',()=>{
+  let j=evidence();
+  j=add(j,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,12),requestId:'X',quantity:130,reason:'TEST'});
+  assert.ok(audit(j,iso(16,12)).reasons.includes('EXIT_REVIEW_AWAITING_FIRST_ELIGIBLE_QUOTE'));
+  j=add(j,'first',{kind:'OPTION_L1_OBSERVED',at:iso(16,13),quote:bid(iso(16,13))});
+  assert.equal(audit(j,iso(16,13)).reasons.some(r=>r.startsWith('EXIT_REVIEW_')),false);
+  assert.equal(audit(j,iso(16,14)).reasons.some(r=>r.startsWith('EXIT_REVIEW_')),false);
+  const expired=audit(j,iso(16,15));
+  assert.ok(expired.reasons.includes('EXIT_REVIEW_FIRST_QUOTE_EXPIRED'));
+  assert.equal(expired.openExitRequestQuantity,130);
+  assert.equal(expired.executionAuthorized,false);
+ });
+ it('does not reprice a missed first quote to a newer favorable bid',()=>{
+  let j=evidence();
+  j=add(j,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,12),requestId:'X',quantity:130,reason:'TEST'});
+  const first='2026-11-16T04:13:00Z',later='2026-11-16T04:13:30Z';
+  j=add(j,'first',{kind:'OPTION_L1_OBSERVED',at:first,quote:bid(first,105)});
+  j=add(j,'later',{kind:'OPTION_L1_OBSERVED',at:later,quote:bid(later,120)});
+  const r=audit(j,later);assert.ok(r.reasons.includes('EXIT_REVIEW_FIRST_QUOTE_SUPERSEDED'));
+  assert.equal(r.openExitRequestQuantity,130);
+  const invalid=add(j,'optimistic',{kind:'SIMULATED_EXIT_FILL',at:later,requestId:'X',quantity:130,quoteObservedAt:later,bid:120});
+  assert.equal(audit(invalid,later).status,'INVALID_JOURNAL');
+ });
+ it('insufficient full residual depth is a review blocker, not automatic partial exit',()=>{
+  let j=evidence();
+  j=add(j,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,12),requestId:'X',quantity:65,reason:'TEST'});
+  j=add(j,'thin',{kind:'OPTION_L1_OBSERVED',at:iso(16,13),quote:bid(iso(16,13),105,65)});
+  const r=audit(j,iso(16,13));assert.ok(r.reasons.includes('EXIT_REVIEW_FIRST_QUOTE_DEPTH_INSUFFICIENT'));
+  assert.equal(r.paperRemainingQuantity,130);assert.equal(r.openExitRequestQuantity,65);
+ });
+});
