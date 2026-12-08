@@ -1,3 +1,4 @@
+import {summarizeHorizonRisk,type HorizonRiskInput} from '../../../lib/positionalHorizonRisk.js';
 import {reviewPositionalExpiry} from './positionalExpiryReview.js';
 import {reviewOvernightStress} from './positionalOvernightStress.js';
 import {validRegimeContext,reviewPositionRegime} from './positionalRegimeReview.js';
@@ -255,6 +256,7 @@ export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrin
   if(rows.length>100)return fail('UNAVAILABLE','SCENARIO_LIMIT_INVALID');
   const total=emptyExposure(),byHorizon=new Map<ExposureHorizon,ExposureTotals>(exposureHorizon.map(h=>[h,emptyExposure()]));
   let invalidCount=0;
+  const horizonInputs:HorizonRiskInput[]=[];
   const reviewItems:{scenarioId:string;horizon:ExposureHorizon;expiry:string;remainingQuantity:number;lifecycleStatus:string;declaredSessionsRemaining:number|null;expirySessionEnded:boolean;priority:string;reasons:string[]}[]=[];
   const priorities=['EXPIRED_RESIDUAL','EXPIRY_NEAR','RECONCILIATION','PROTECTION','EXIT_REVIEW','CLOSED_REVIEW','HOLD','CLOSED'];
   const items=rows.map(r=>{
@@ -280,9 +282,14 @@ export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrin
       ['EXIT_REVIEW','PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'].includes(lifecycle.status)?'EXIT_REVIEW':'HOLD';
     reviewItems.push({scenarioId:r.scenario_id,horizon:s.horizon,expiry:opening.expiry,remainingQuantity:remaining,lifecycleStatus:lifecycle.status,
       declaredSessionsRemaining:sessionsRemaining,expirySessionEnded,priority,reasons:lifecycle.reasons});
+    const expiryReview=reviewPositionalExpiry({asOf:new Date(now).toISOString(),expiry:opening.expiry,sessions:s.sessions,entryAsk:opening.entryAsk,policy:s.policy,report:lifecycle});
+    const stressedLossPaise=lifecycle.simulatedStressedLossINR===null?null:Math.round(lifecycle.simulatedStressedLossINR*100);
+    const horizonInput={horizon:s.horizon,remainingQuantity:remaining,remainingPremiumCostPaise:flow.remainingPremiumCostPaise,priority,
+      declaredSessionsRemaining:expiryReview.remainingDeclaredSessions,remainingDeclaredMinutes:expiryReview.remainingDeclaredMinutes,stressedLossPaise};
+    horizonInputs.push(horizonInput);
     addExposure(total,flow);addExposure(byHorizon.get(s.horizon)!,flow);
     return {scenarioId:r.scenario_id,revision:r.revision,tailHash:r.tail_hash,horizon:s.horizon,optionType:s.optionType,
-     status:'STORED_SIMULATION',lifecycleStatus:lifecycle.status,remainingQuantity:lifecycle.paperRemainingQuantity,simulatedCashFlow:flow};
+     status:'STORED_SIMULATION',lifecycleStatus:lifecycle.status,remainingQuantity:lifecycle.paperRemainingQuantity,simulatedCashFlow:flow,horizonRiskInput:horizonInput};
    }catch{invalidCount++;return {scenarioId:r.scenario_id,status:'UNAVAILABLE'};}
   });
   let exposure;
@@ -296,7 +303,10 @@ export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrin
     orderAuthorized:false as const,capitalReleaseAuthorized:false as const,automaticSquareOff:false as const,
     status:invalidCount?'UNAVAILABLE' as const:'HYPOTHETICAL_COMPLETE' as const,
     items:invalidCount?null:reviewItems.sort((a,b)=>priorities.indexOf(a.priority)-priorities.indexOf(b.priority)||a.expiry.localeCompare(b.expiry)||a.scenarioId.localeCompare(b.scenarioId))};
-  return {...AUTH,status:'OK' as const,items,exposure,reviewQueue};
+  const horizonRows=invalidCount||exposure.status!=='HYPOTHETICAL_COMPLETE'?null:summarizeHorizonRisk(horizonInputs);
+  const horizonRisk={source:'DECLARED_OFFLINE_SCENARIO_REPLAY' as const,asOf:new Date(now).toISOString(),status:horizonRows?'HYPOTHETICAL_COMPLETE' as const:'UNAVAILABLE' as const,
+    rows:horizonRows,sharedCapitalLedger:false as const,calendarAuthenticated:false as const,orderAuthorized:false as const,optimalHorizon:null,empiricalProfitabilityProven:false as const};
+  return {...AUTH,status:'OK' as const,items,exposure,reviewQueue,horizonRisk};
  })();}catch{return fail('UNAVAILABLE','SCENARIO_LIST_UNAVAILABLE');}
 }
 

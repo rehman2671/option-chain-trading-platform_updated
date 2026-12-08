@@ -973,3 +973,33 @@ test('expiry review excludes closed-session gaps from remaining trading time',as
   assert.equal(raw.expiryReview.calendarAuthenticated,false);
  }finally{db.close();}
 });
+
+
+test('four-horizon risk comparison preserves unknown stress and owner isolation',async()=>{
+ const {parsePositionalHorizonRisk}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  for(const [h,expiry] of [['1W','2026-12-02'],['2W','2026-12-09'],['4W','2026-12-23'],['8W','2027-01-20']]){
+   ok(createPositionalPaperScenario(db,principal,'risk-'+h,input(expiry,h),now));
+  }
+  ok(createPositionalPaperScenario(db,other,'other-risk',input(),now));
+  const raw=listPositionalPaperScenarios(db,principal,now);assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('list unavailable');
+  const rows=parsePositionalHorizonRisk(raw);assert.ok(rows);assert.equal(rows.length,4);
+  for(const r of rows){assert.equal(r.openScenarios,1);assert.equal(r.residualDebitShareBps,2500);assert.equal(r.unknownStressCount,1);assert.equal(r.completeStressedLossPaise,null);assert.equal(r.reviewRequiredCount,1);}
+  assert.equal(parsePositionalHorizonRisk({...raw,horizonRisk:{...raw.horizonRisk,optimalHorizon:'1W'}}),null);
+  const changed=rows.map((r,i)=>i===0?{...r,unknownStressCount:0,completeStressedLossPaise:0}:r);
+  assert.equal(parsePositionalHorizonRisk({...raw,horizonRisk:{...raw.horizonRisk,rows:changed}}),null);
+  const empty=listPositionalPaperScenarios(db,{userId:'missing',sessionVersion:2},now);assert.equal(empty.status,'DENIED');
+ }finally{db.close();}
+});
+test('horizon risk aggregates only known stress, withholds complete totals and counts expired residuals',async()=>{
+ const {summarizeHorizonRisk}=await import('../../lib/positionalHorizonRisk.js');
+ const a={horizon:'1W',remainingQuantity:65,remainingPremiumCostPaise:650000,priority:'EXPIRED_RESIDUAL',declaredSessionsRemaining:0,remainingDeclaredMinutes:0,stressedLossPaise:null};
+ const b={...a,priority:'HOLD',declaredSessionsRemaining:3,remainingDeclaredMinutes:750,stressedLossPaise:130000};
+ const r=summarizeHorizonRisk([a,b]);assert.ok(r);
+ assert.equal(r[0].remainingPremiumCostPaise,1300000);assert.equal(r[0].residualDebitShareBps,10000);
+ assert.equal(r[0].expiredResidualCount,1);assert.equal(r[0].knownStressedLossPaise,130000);assert.equal(r[0].completeStressedLossPaise,null);
+ assert.equal(r[0].minimumDeclaredMinutes,0);assert.equal(r[1].openScenarios,0);
+ assert.equal(summarizeHorizonRisk([{...a,stressedLossPaise:650001}]),null);
+ assert.equal(summarizeHorizonRisk([])?.[0].residualDebitShareBps,null);
+});

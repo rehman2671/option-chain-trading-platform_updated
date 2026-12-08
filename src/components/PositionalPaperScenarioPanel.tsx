@@ -1,3 +1,4 @@
+import {summarizeHorizonRisk,type HorizonRiskRow,type HorizonRiskInput} from '../lib/positionalHorizonRisk.js';
 import React,{useEffect,useRef,useState} from 'react';
 import {apiFetch} from '../lib/api.js';
 import {NativePaperObservationPanel} from './NativePaperObservationPanel.js';
@@ -85,6 +86,25 @@ export function parsePositionalReviewQueue(raw:unknown):ReviewQueue|null{
    declaredSessionsRemaining:r.declaredSessionsRemaining,expirySessionEnded:r.expirySessionEnded,priority:r.priority,reasons:r.reasons});
  }
  return {asOf:q.asOf,items};
+}
+export function parsePositionalHorizonRisk(raw:unknown):HorizonRiskRow[]|null{
+ const exposure=parsePositionalExposure(raw),queue=parsePositionalReviewQueue(raw);
+ if(!exposure||!queue||!object(raw)||!object(raw.horizonRisk)||!Array.isArray(raw.items))return null;
+ const h=raw.horizonRisk;
+ if(h.source!=='DECLARED_OFFLINE_SCENARIO_REPLAY'||h.status!=='HYPOTHETICAL_COMPLETE'||h.asOf!==queue.asOf||h.sharedCapitalLedger!==false||
+  h.calendarAuthenticated!==false||h.orderAuthorized!==false||h.optimalHorizon!==null||h.empiricalProfitabilityProven!==false||!Array.isArray(h.rows)||h.rows.length!==4)return null;
+ const inputs:HorizonRiskInput[]=[];
+ for(const item of raw.items){
+  const q=queue.items.find(x=>x.scenarioId===item.scenarioId),r=item.horizonRiskInput,f=item.simulatedCashFlow;
+  if(!q||!object(r)||!object(f)||r.horizon!==q.horizon||r.remainingQuantity!==q.remainingQuantity||r.priority!==q.priority||
+   r.declaredSessionsRemaining!==q.declaredSessionsRemaining||r.remainingPremiumCostPaise!==f.remainingPremiumCostPaise)return null;
+  inputs.push(r as HorizonRiskInput);
+ }
+ const expected=summarizeHorizonRisk(inputs);
+ if(!expected||expected.some((r,i)=>!object(h.rows[i])||Object.keys(h.rows[i]).length!==Object.keys(r).length||
+  Object.entries(r).some(([k,v])=>h.rows[i][k]!==v)||r.remainingPremiumCostPaise!==exposure.byHorizon[i].remainingPremiumCostPaise||
+  r.openScenarios!==exposure.byHorizon[i].openScenarios))return null;
+ return expected;
 }
 export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
  if(!safe(raw)||!object(raw)||raw.scenarioId!==id||!['1W','2W','4W','8W'].includes(raw.horizon)||!['CE','PE'].includes(raw.optionType)||!object(raw.report)||!qty(raw.revision)||raw.revision<1||raw.revision>256||typeof raw.tailHash!=='string'||!/^[a-f0-9]{64}$/.test(raw.tailHash)||typeof raw.simulatedScope!=='string'||!/^SIMULATED_[a-f0-9]{64}$/.test(raw.simulatedScope))return null;
@@ -203,6 +223,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
  const [items,setItems]=useState<Item[]|null>(null),[detail,setDetail]=useState<Report|null>(null),[error,setError]=useState(''),[selected,setSelected]=useState('');
  const [exposure,setExposure]=useState<Exposure|null>(null);
  const [reviewQueue,setReviewQueue]=useState<ReviewQueue|null>(null);
+ const [horizonRisk,setHorizonRisk]=useState<HorizonRiskRow[]|null>(null);
  const pending=useRef<AbortController|null>(null);
  const mutation=useRef<AbortController|null>(null);
  const [busy,setBusy]=useState(false),[newId,setNewId]=useState(''),[createJson,setCreateJson]=useState(''),[eventJson,setEventJson]=useState(''),[fillAt,setFillAt]=useState(''),[fillId,setFillId]=useState('');
@@ -220,14 +241,14 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
   if(mutation.current)return;
   resetReview();resetEvidence();setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
   pending.current?.abort();const controller=new AbortController();pending.current=controller;setError('');setDetail(null);
-  if(!id){setItems(null);setSelected('');setExposure(null);setReviewQueue(null);}else setSelected(id);
+  if(!id){setItems(null);setSelected('');setExposure(null);setReviewQueue(null);setHorizonRisk(null);}else setSelected(id);
   try{
    const res=await apiFetch('/api/auth/positional-paper'+(id?'/'+encodeURIComponent(id):''),{signal:controller.signal});
    if(!res.ok)throw Error('unavailable');
    const raw:unknown=await res.json();
    if(controller.signal.aborted)return;
    if(id){const value=parsePositionalPaperReport(raw,id);if(!value)throw Error('invalid');setDetail(value);}
-   else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));setReviewQueue(parsePositionalReviewQueue(raw));}
+   else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));setReviewQueue(parsePositionalReviewQueue(raw));setHorizonRisk(parsePositionalHorizonRisk(raw));}
   }catch{if(!controller.signal.aborted)setError('Hypothetical scenario evidence unavailable. No execution authority.');}
  };
  const mutate=async(action:'create'|'batch'|'simulate'|'withdraw'|'review'|'quote'|'recovery'|'reconcile')=>{
@@ -269,7 +290,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
     payload={expectedRevision:detail!.revision,expectedTailHash:detail!.tailHash,eventId:fillId.trim(),at:fillAt.trim()};
    }
   }catch{setError('Invalid paper-only input. Use the documented JSON schema and explicit event timestamps.');return;}
-  pending.current?.abort();setExposure(null);setReviewQueue(null);
+  pending.current?.abort();setExposure(null);setReviewQueue(null);setHorizonRisk(null);
   const controller=new AbortController();mutation.current=controller;setBusy(true);setError('');setNotice('');
   try{
    const suffix=action==='batch'||action==='withdraw'||action==='review'||action==='quote'||action==='recovery'||action==='reconcile'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
@@ -301,6 +322,11 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
     </tbody></table></div></>:<p role="status" className="text-amber-300">Complete exposure unavailable or stale. Refresh to obtain a new owner snapshot.</p>}
   </div>}
   {items!==null&&<div className="border border-slate-700 rounded p-3 space-y-2 text-xs">
+   <h3 className="font-semibold text-slate-100">Four-horizon risk comparison</h3>
+   <p className="text-amber-300">Independent hypothetical scenarios; concentration is share of modeled residual debit, not shared capital. Unknown stress is never treated as zero. No optimal horizon inferred.</p>
+   {horizonRisk?<div className="overflow-x-auto"><table className="w-full text-left"><thead><tr><th>Horizon</th><th>Debit share</th><th>Review / open</th><th>Expiry risk</th><th>Stress loss</th><th>Minimum sessions / minutes</th></tr></thead><tbody>
+   {horizonRisk.map(r=><tr key={r.horizon}><td>{r.horizon}</td><td>{r.residualDebitShareBps===null?'—':(r.residualDebitShareBps/100).toFixed(2)+'%'}</td><td>{r.reviewRequiredCount} / {r.openScenarios}</td><td>{r.expiryRiskCount} ({r.expiredResidualCount} expired)</td><td>{r.completeStressedLossPaise===null?'Incomplete: known ₹'+(r.knownStressedLossPaise/100).toLocaleString('en-IN')+'; '+r.unknownStressCount+' unknown':'₹'+(r.completeStressedLossPaise/100).toLocaleString('en-IN')}</td><td>{r.minimumDeclaredSessions??'—'} / {r.minimumDeclaredMinutes??'—'}{r.unknownCalendarCount>0?' (incomplete)':''}</td></tr>)}
+   </tbody></table></div>:<p role="status" className="text-amber-300">Complete horizon comparison unavailable or stale.</p>}
    <h3 className="font-semibold text-slate-100">Positional lifecycle review queue</h3>
    <p className="text-amber-300">Declared offline sessions only. No automatic expiry settlement, 15:15 square-off, broker exit or capital release.</p>
    {reviewQueue?<><p>Snapshot: {reviewQueue.asOf} · review-required: {reviewQueue.items.filter(r=>!['HOLD','CLOSED'].includes(r.priority)).length}</p>
