@@ -1,4 +1,4 @@
-import {validPaperPremiumPolicy} from '../../../lib/paperPremiumPolicy.js';
+import {validPaperPremiumPolicy,type PaperVolatilityPolicy} from '../../../lib/paperPremiumPolicy.js';
 /**
  * Phase76: deterministic OFFLINE, PAPER-ONLY NRML positional risk review.
  * Does not place/modify/cancel orders, infer fills, select contracts or roll
@@ -14,7 +14,7 @@ export type Phase76Alert =
   |'OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'|'OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW'
   |'TARGET_MARK_REVIEW_NOT_EXIT'|'INDICATIVE_LOSS_BUDGET_REVIEW'
   |'EXPIRY_APPROACHING_REVIEW'|'EXPIRY_DAY_REVIEW'
-  |'EXPIRY_PASSED_REVIEW';
+  |'EXPIRY_PASSED_REVIEW'|'VOLATILITY_EVIDENCE_INSUFFICIENT_REVIEW';
 
 export interface Phase76PaperPosition {
   source: 'HYPOTHETICAL_LONG_OPTION_NOT_BROKER_POSITION';
@@ -40,6 +40,7 @@ export interface Phase76PaperPolicy {
   maximumPaidDebitPlusFeesINR: number;
   maximumIndicativeLossINR: number;
   expiryReviewCalendarDays: number;
+  volatility?:PaperVolatilityPolicy;
 }
 export interface Phase76PaperQuote {
   source: 'MANUAL_OR_SYNTHETIC_PAPER_MARK_NOT_VERIFIED_L1';
@@ -69,6 +70,10 @@ export interface Phase76PaperReport {
   confirmedPeakPremiumGainPoints: number|null;
   hypotheticalTrailAlertPremiumPoints: number|null;
   paperConfirmationCount: number;
+  trailingDistanceMode:'FIXED'|'VOLATILITY_AWARE';
+  volatilitySampleCount:number;
+  meanAbsoluteBidChangePoints:number|null;
+  lastConfirmedGivebackPoints:number|null;
   daysUntilClaimedExpiryIST: number|null;
   marketSourceAuthenticated: false;
   genuineBrokerPositionOrFillVerified: false;
@@ -112,6 +117,7 @@ function empty(reason:string):Phase76PaperReport {
     maximumLongOptionCashAtRiskINR:null,latestIndicativeBidMarkINR:null,
     latestIndicativePnLAfterFeesINR:null,confirmedPeakPremiumGainPoints:null,
     hypotheticalTrailAlertPremiumPoints:null,paperConfirmationCount:0,
+    trailingDistanceMode:'FIXED',volatilitySampleCount:0,meanAbsoluteBidChangePoints:null,lastConfirmedGivebackPoints:null,
     daysUntilClaimedExpiryIST:null,marketSourceAuthenticated:false,
     genuineBrokerPositionOrFillVerified:false,realBrokerStopOrGttAcknowledged:false,
     trailingAlertIsNotGuaranteedExit:true,existingMisIntradaySquareOffUnchanged:true,
@@ -183,16 +189,35 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
   let armed=false,peak:number|null=null,trail:number|null=null,confirmed=0;
   let previousUsable:{bid:number;day:string}|null=null;
   let lastGap=false,observedTrailBreach=false,observedOvernightGap=false;
+  // Contiguous eligible same-day observations only; no overnight jumps, stale
+  // or thin quotes in the variability estimate. This is not implied volatility.
+  let changes:number[]=[],volPrevious:{bid:number;at:number;day:string}|null=null;
+  let confirmedDistance:number|null=null;
+  const meanChange=()=>k.volatility&&changes.length===k.volatility.sampleChanges?
+    changes.reduce((sum,x)=>sum+x,0)/changes.length:null;
+  const distance=()=>{
+    if(!k.volatility)return k.givebackAlertPremiumPoints;
+    const m=meanChange();
+    return m===null?null:Math.min(k.volatility.maximumGivebackPoints,Math.max(k.givebackAlertPremiumPoints,m*k.volatility.multiplier));
+  };
   for(const q of input.quotes){
     const bid=q.bestBidPremiumPoints;
     const at=Date.parse(q.receivedAt),observed=Date.parse(q.observedAt);
     const usable=istDay(observed)===istDay(at)&&istDay(observed)<=p.assumedExchangeExpiryDateIST&&bid!==null&&q.displayedBestBidDepthLots>=
       Math.max(k.minimumBidDepthLotsForIndicativeMark,p.lots)&&
       at-Date.parse(q.observedAt)<=k.maximumQuoteAgeSeconds*1000;
-    if(!usable){ pending=null;continue; }
+    if(!usable){ pending=null;changes=[];volPrevious=null;continue; }
     const previous=previousUsable;
     const quoteDay=istDay(Date.parse(q.observedAt));
     previousUsable={bid:bid!,day:quoteDay};
+    if(k.volatility){
+      if(!volPrevious||volPrevious.day!==quoteDay||observed-volPrevious.at>k.maximumQuoteAgeSeconds*1000)changes=[];
+      else{
+        changes.push(Math.abs(bid!-volPrevious.bid));
+        if(changes.length>k.volatility.sampleChanges)changes.shift();
+      }
+      volPrevious={bid:bid!,at:observed,day:quoteDay};
+    }
     if(pending&&(pending.day!==quoteDay||at-pending.observed>k.maximumQuoteAgeSeconds*1000))pending=null;
     if(armed&&trail!==null&&bid!>trail)lastGap=false;
     if(!armed){
@@ -204,9 +229,10 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
       // not just its endpoints. An intervening dip limits the confirmed gain.
       pending.bid=Math.min(pending.bid,bid!);
       if(at-pending.at>=k.minimumConfirmGapSeconds*1000&&observed-pending.observed>=k.minimumConfirmGapSeconds*1000){
-        armed=true;confirmed+=2;peak=pending.bid;pending=null;
-        trail=Math.max(p.assumedEntryAskPremiumPoints,
-          peak-k.givebackAlertPremiumPoints);
+        const d=distance();
+        if(d===null){pending=null;continue;}
+        armed=true;confirmed+=2;peak=pending.bid;pending=null;confirmedDistance=d;
+        trail=Math.max(p.assumedEntryAskPremiumPoints,peak-d);
         // Neither isolated high can become the confirmed peak.
       }
     }else{
@@ -218,9 +244,10 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
         pending.bid=Math.min(pending.bid,bid!);
         if(at-pending.at>=k.minimumConfirmGapSeconds*1000&&observed-pending.observed>=k.minimumConfirmGapSeconds*1000){
           const confirmedHigh=pending.bid;
-          if(confirmedHigh>peak!){
-            confirmed+=2;peak=confirmedHigh;
-            trail=Math.max(trail!,peak-k.givebackAlertPremiumPoints);
+          const d=distance();
+          if(confirmedHigh>peak!&&d!==null){
+            confirmed+=2;peak=confirmedHigh;confirmedDistance=d;
+            trail=Math.max(trail!,peak-d);
           }
           pending=null;
         }
@@ -241,6 +268,8 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
   const sufficientDepth=!!last&&last.bestBidPremiumPoints!==null&&
     last.displayedBestBidDepthLots>=Math.max(k.minimumBidDepthLotsForIndicativeMark,p.lots);
   const validCurrent=quoteFresh&&sufficientDepth;
+  const currentMean=validCurrent&&days>=0?meanChange():null;
+  if(k.volatility&&currentMean===null)alerts.add('VOLATILITY_EVIDENCE_INSUFFICIENT_REVIEW');
   if(!quoteFresh)alerts.add('STALE_OR_MISSING_QUOTE_REVIEW');
   else if(!sufficientDepth)alerts.add('BID_DEPTH_UNAVAILABLE_REVIEW');
   if(pending&&istDay(now)===pending.day&&now-pending.observed<=k.maximumQuoteAgeSeconds*1000)alerts.add('UNCONFIRMED_PREMIUM_SPIKE_IGNORED');
@@ -274,6 +303,9 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
     confirmedPeakPremiumGainPoints:peak===null?null:
       rounded(peak-p.assumedEntryAskPremiumPoints),
     hypotheticalTrailAlertPremiumPoints:trail===null?null:rounded(trail),
-    paperConfirmationCount:confirmed,daysUntilClaimedExpiryIST:days
+    paperConfirmationCount:confirmed,daysUntilClaimedExpiryIST:days,
+    trailingDistanceMode:k.volatility?'VOLATILITY_AWARE':'FIXED',volatilitySampleCount:k.volatility&&validCurrent&&days>=0?changes.length:0,
+    meanAbsoluteBidChangePoints:currentMean===null?null:rounded(currentMean),
+    lastConfirmedGivebackPoints:confirmedDistance===null?null:rounded(confirmedDistance)
   };
 }

@@ -1,3 +1,5 @@
+import {validPartialProfitPolicy,previewPartialProfit} from '../../../lib/partialProfitPolicy.js';
+import {validPaperPremiumPolicy} from '../../../lib/paperPremiumPolicy.js';
 import {reviewPhase76NrmlPaperRisk,type Phase76PaperQuote,type Phase76PaperPolicy} from './adaptivePhase76NrmlPaperRiskMonitor.js';
 import type Database from 'better-sqlite3';
 import {createHash} from 'node:crypto';
@@ -352,10 +354,10 @@ export function simulatePendingPositionalExit(db:Database.Database,p:VerifiedPri
  * observations. A restart or partial exit clears the prior confirmation
  * window. Caller supplies a paper-only review policy, never marks or fills. */
 export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:VerifiedPrincipal,scenarioId:string,input:unknown,now=Date.now()){
- if(!id(scenarioId)||!Number.isSafeInteger(now)||now<=0||!exact(input,['asOf','policy'])||
+ if(!id(scenarioId)||!Number.isSafeInteger(now)||now<=0||!(exact(input,['asOf','policy'])||exact(input,['asOf','policy','partialProfit']))||
+  (Object.hasOwn(input,'partialProfit')&&!validPartialProfitPolicy(input.partialProfit))||
   !Number.isFinite(iso(input.asOf))||iso(input.asOf)>now||
-  !exact(input.policy,['source','armGainPremiumPoints','givebackAlertPremiumPoints','targetAlertPremiumPoints',
-   'minimumConfirmGapSeconds','minimumBidDepthLotsForIndicativeMark','maximumQuoteAgeSeconds','maximumPaidDebitPlusFeesINR','maximumIndicativeLossINR','expiryReviewCalendarDays']))
+  !validPaperPremiumPolicy(input.policy))
   return fail('INVALID','INVALID_PREMIUM_REVIEW_INPUT');
  try{return db.transaction(()=>{
   if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
@@ -395,12 +397,20 @@ export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:Verifie
   if(!markInDeclaredSession){
    risk.latestIndicativeBidMarkINR=null;
    risk.latestIndicativePnLAfterFeesINR=null;
+   risk.volatilitySampleCount=0;risk.meanAbsoluteBidChangePoints=null;
+   if(risk.trailingDistanceMode==='VOLATILITY_AWARE'&&!risk.alerts.includes('VOLATILITY_EVIDENCE_INSUFFICIENT_REVIEW'))risk.alerts.push('VOLATILITY_EVIDENCE_INSUFFICIENT_REVIEW');
    risk.status='PAPER_REVIEW_REQUIRED';
    if(!risk.alerts.includes('STALE_OR_MISSING_QUOTE_REVIEW'))risk.alerts.push('STALE_OR_MISSING_QUOTE_REVIEW');
    risk.alerts=risk.alerts.filter(a=>!['INDICATIVE_LOSS_BUDGET_REVIEW','TRAIL_BREACH_REVIEW','PRE_TARGET_GIVEBACK_REVIEW','OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW'].includes(a));
    risk.reasonCodes.push('CURRENT_MARK_OUTSIDE_DECLARED_SESSION_OR_UNAVAILABLE');
   }
-  return {...AUTH,status:'OK' as const,scenarioId,revision:row.revision,tailHash:row.tail_hash,asOf:input.asOf,evaluatedPolicy:{...input.policy},lifecycleStatus:lifecycle.status,
+  const partialProfit=validPartialProfitPolicy(input.partialProfit)?previewPartialProfit({
+   policy:input.partialProfit,lotSize:opening.lotSize,openingQuantity:opening.quantity,remainingQuantity:lifecycle.paperRemainingQuantity,
+   lifecycleStatus:lifecycle.status,pendingQuantity:lifecycle.openExitRequestQuantity,markInSession:markInDeclaredSession,
+   currentBid:risk.latestIndicativeBidMarkINR===null?null:lastQuote?.bestBidPremiumPoints??null,entryAsk:opening.entryAsk,
+   confirmedGain:risk.confirmedPeakPremiumGainPoints===null?null:risk.confirmedPeakPremiumGainPoints-0.005,trail:risk.hypotheticalTrailAlertPremiumPoints,
+   armGain:input.policy.armGainPremiumPoints,targetGain:input.policy.targetAlertPremiumPoints,alerts:risk.alerts}):null;
+  return {...AUTH,status:'OK' as const,scenarioId,revision:row.revision,tailHash:row.tail_hash,asOf:input.asOf,evaluatedPolicy:{...input.policy},evaluatedPartialProfitPolicy:input.partialProfit??null,partialProfit,lifecycleStatus:lifecycle.status,
    feesExcluded:true,calendarAuthenticated:false,confirmationWindowResetAfterPartialOrRecovery:true,markInDeclaredSession,review:risk};
  })();}catch{return fail('UNAVAILABLE','PREMIUM_REVIEW_UNAVAILABLE');}
 }

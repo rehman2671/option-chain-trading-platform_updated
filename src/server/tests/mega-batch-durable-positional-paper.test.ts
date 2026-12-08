@@ -817,3 +817,58 @@ test('stored premium review retains historical trail breach outside declared ses
   assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(362),lateNow)).report.paperRemainingQuantity,130);
  }finally{db.close();}
 });
+
+
+test('stored volatility-aware review binds explicit policy and clears current sample outside session',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const lateNow=Date.parse(at(361));
+  for(const [name,event] of [['v1',quote(355,160)],['v2',quote(356,170)],['v3',quote(357,180)],['v4',quote(358,190)]] as const)
+   r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId:name,event},lateNow));
+  const policy={...explicitPremiumPolicy,volatility:{sampleChanges:2,multiplier:3,maximumGivebackPoints:40}};
+  const evaluate=(t:number)=>reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(t),policy},lateNow);
+  const raw=evaluate(358);assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('review unavailable');
+  assert.equal(raw.review.hypotheticalTrailAlertPremiumPoints,150);
+  assert.equal(raw.review.lastConfirmedGivebackPoints,30);
+  const v=parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(358),policy);assert.ok(v);assert.equal(v.meanChange,10);
+  assert.equal(parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(358),{...policy,volatility:{...policy.volatility,multiplier:2}}),null);
+  const closed=evaluate(361);assert.equal(closed.status,'OK');if(closed.status!=='OK')throw Error('review unavailable');
+  assert.equal(closed.review.meanAbsoluteBidChangePoints,null);assert.equal(closed.review.volatilitySampleCount,0);
+  assert.equal(closed.review.hypotheticalTrailAlertPremiumPoints,150);
+  assert.ok(parseStoredPremiumReview(closed,id,r.revision,r.tailHash,at(361),policy));
+  assert.equal(closed.orderAuthorized,false);
+ }finally{db.close();}
+});
+
+
+test('partial profit review uses original lots, counts earlier exits and never allocates last residual lot',async()=>{
+ const {previewPartialProfit,validPartialProfitPolicy}=await import('../../lib/partialProfitPolicy.js');
+ const policy={armCumulativePercent:25,targetCumulativePercent:75};
+ assert.ok(validPartialProfitPolicy(policy));
+ for(const p of [{armCumulativePercent:0,targetCumulativePercent:75},{armCumulativePercent:75,targetCumulativePercent:75},{armCumulativePercent:25,targetCumulativePercent:100},{...policy,extra:true}])assert.equal(validPartialProfitPolicy(p),false);
+ const i={policy,lotSize:65,openingQuantity:260,remainingQuantity:260,lifecycleStatus:'RECONCILED_PAPER_HOLD',pendingQuantity:0,markInSession:true,currentBid:170,entryAsk:100,confirmedGain:70,trail:150,armGain:50,targetGain:100,alerts:[]};
+ const a=previewPartialProfit(i);assert.equal(a.reviewUnits,65);assert.equal(a.residualLotsAfterReview,3);
+ assert.equal(previewPartialProfit({...i,remainingQuantity:195}).reviewUnits,0);
+ const b=previewPartialProfit({...i,remainingQuantity:195,currentBid:220,confirmedGain:110,alerts:['TARGET_MARK_REVIEW_NOT_EXIT']});assert.equal(b.reviewUnits,130);assert.equal(b.residualLotsAfterReview,1);
+ assert.equal(previewPartialProfit({...i,remainingQuantity:65}).reviewUnits,0);
+ for(const patch of [{pendingQuantity:65},{lifecycleStatus:'BLOCKED_PROTECTION'},{alerts:['OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW']},{markInSession:false},{currentBid:null},{confirmedGain:40},{currentBid:140}])assert.equal(previewPartialProfit({...i,...patch}).reviewUnits,0);
+ assert.equal(a.orderAuthorized,false);assert.equal(a.fillAssumed,false);
+});
+test('stored partial profit preview is revision bound, read-only and blocked by pending exit',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'snap',snapshot(r.simulatedScope,10)));r=ok(append(db,r,'h1',quote(11,170)));r=ok(append(db,r,'h2',quote(12,170)));
+  const partialProfit={armCumulativePercent:50,targetCumulativePercent:75};
+  const evaluate=(t:number)=>reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(t),policy:explicitPremiumPolicy,partialProfit},now);
+  const raw=evaluate(12);assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('review unavailable');
+  assert.equal(raw.partialProfit?.reviewUnits,65);assert.equal(raw.partialProfit?.indicativeGrossProfitINR,4550);
+  assert.ok(parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(12),explicitPremiumPolicy,partialProfit));
+  assert.equal(parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(12),explicitPremiumPolicy,{...partialProfit,armCumulativePercent:40}),null);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(12),now)).revision,r.revision);
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(13),requestId:'partial-review',quantity:65,reason:'TARGET_REVIEW'}));
+  const blocked=evaluate(13);assert.equal(blocked.status,'OK');if(blocked.status!=='OK')throw Error('review unavailable');
+  assert.equal(blocked.partialProfit?.reviewUnits,0);assert.equal(blocked.partialProfit?.status,'RECONCILIATION_OR_PENDING_REVIEW');
+ }finally{db.close();}
+});
