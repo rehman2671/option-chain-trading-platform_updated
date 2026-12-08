@@ -1204,3 +1204,38 @@ describe('confirmed peak and bounded response diagnostics',()=>{
   assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,timing:{...timing,minimumConfirmSeconds:30}}).status,'INVALID_EVIDENCE');
  });
 });
+
+
+describe('pinned one-lot quote cost sensitivity',()=>{
+ it('accounts for displayed spread once, adverse slippage and explicit round-trip fees in exact paise',async()=>{
+  const {emptyQuoteCost,recordQuoteCost,summarizeQuoteCost}=await import('../../server/engine/ema15m/phase79QuoteCostSensitivity.js');
+  const a=emptyQuoteCost(),scenario={id:'stress',entrySlippageBps:100,responseSlippageBps:200,roundTripFeesPaisePerLot:5000};
+  recordQuoteCost(a,scenario,100,120,50);
+  const r=summarizeQuoteCost(a);assert.equal(r.grossPaise,'100000');assert.equal(r.modeledCostPaise,'22000');assert.equal(r.netPaise,'78000');
+  assert.equal(r.meanNetINR,780);assert.equal(r.positiveModeledPairs,1);assert.equal(r.actualFillVerified,false);
+ });
+ it('never converts missing or illiquid response to a fill or zero outcome; reports negative modeled amounts',async()=>{
+  const {emptyQuoteCost,recordQuoteCost,summarizeQuoteCost}=await import('../../server/engine/ema15m/phase79QuoteCostSensitivity.js');
+  const a=emptyQuoteCost(),scenario={id:'fees',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:5000};
+  recordQuoteCost(a,scenario,null,null,50);recordQuoteCost(a,scenario,100,null,50);
+  assert.equal(summarizeQuoteCost(a).netPaise,null);
+  recordQuoteCost(a,scenario,100,100,50);
+  const r=summarizeQuoteCost(a);assert.equal(r.originalPairs,3);assert.equal(r.missingAsk,1);assert.equal(r.noMatchedResponse,1);
+  assert.equal(r.negativeModeledPairs,1);assert.equal(r.worstNetPaise,'-5000');
+ });
+ it('keeps the original split denominator, pins the cost grid and requires confirmed timing',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',outcomeThroughDate:'2027-01-15',embargoCalendarDays:0,minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+  const candidates=[{id:'late',armPoints:50,givebackPoints:20,targetPoints:100},{id:'early',armPoints:30,givebackPoints:20,targetPoints:60}];
+  const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+  const costScenarios=[{id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0},{id:'stress',entrySlippageBps:100,responseSlippageBps:200,roundTripFeesPaisePerLot:5000}];
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);const x=r.fixedAlertComparison?.quoteCostComparison;assert.ok(x);assert.equal(x.rows.length,4);
+  for(const row of x.rows){assert.equal(row.test.originalPairs,8);assert.equal(row.test.matchedPairs,0);assert.equal(row.test.netPaise,null);}
+  assert.equal(x.winner,null);assert.equal(x.actualProfitabilityProven,false);
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,costScenarios:[{...costScenarios[0],entrySlippageBps:1}]}).status,'INVALID_EVIDENCE');
+  const {timing:ignored,expectedTimingSha256:ignoredPin,...noTiming}=grid;
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,noTiming).status,'INVALID_EVIDENCE');
+ });
+});

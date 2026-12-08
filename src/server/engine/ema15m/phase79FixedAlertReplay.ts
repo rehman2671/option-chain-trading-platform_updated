@@ -40,13 +40,13 @@ export function summarizeFixedAlert(a:AlertCounts){
 
 /** Explicit diagnostic timing bounds, independently pinned by caller. */
 export type ConfirmedAlertTiming={minimumConfirmSeconds:number;maximumConfirmSeconds:number;minimumResponseSeconds:number;maximumResponseSeconds:number};
-export type ConfirmedAlertResult={outcome:FixedAlertOutcome;alertGainPoints:number|null;responseStatus:'NOT_APPLICABLE'|'NO_BOUNDED_BOOK'|'FIRST_BOOK_ILLIQUID'|'FIRST_BOOK_ELIGIBLE';responseGainPoints:number|null;responseDelaySeconds:number|null};
+export type ConfirmedAlertResult={outcome:FixedAlertOutcome;alertGainPoints:number|null;responseStatus:'NOT_APPLICABLE'|'NO_BOUNDED_BOOK'|'FIRST_BOOK_ILLIQUID'|'FIRST_BOOK_ELIGIBLE';responseGainPoints:number|null;responseBidPoints:number|null;responseDelaySeconds:number|null};
 const sessionDay=(t:number)=>new Date(t+19800000).toISOString().slice(0,10);
 export function replayConfirmedAlert(candidate:FixedAlertCandidate,entryAsk:number,quotes:readonly FixedAlertQuote[],minDepth:number,timing:ConfirmedAlertTiming):ConfirmedAlertResult{
  const book:FixedAlertQuote[]=[];
  for(const q of quotes){if(book.at(-1)?.available===q.available)book[book.length-1]=q;else book.push(q);}
  let pending:FixedAlertQuote|null=null,peak=entryAsk,seen=false;
- const blank=(outcome:FixedAlertOutcome):ConfirmedAlertResult=>({outcome,alertGainPoints:null,responseStatus:'NOT_APPLICABLE',responseGainPoints:null,responseDelaySeconds:null});
+ const blank=(outcome:FixedAlertOutcome):ConfirmedAlertResult=>({outcome,alertGainPoints:null,responseStatus:'NOT_APPLICABLE',responseGainPoints:null,responseBidPoints:null,responseDelaySeconds:null});
  for(let i=0;i<book.length;i++){
   const q=book[i];
   if(q.bid<=0||q.bidQty<minDepth){pending=null;continue;}
@@ -61,7 +61,7 @@ export function replayConfirmedAlert(candidate:FixedAlertCandidate,entryAsk:numb
     const r=book[j],delay=(r.available-q.available)/1000;
     if(sessionDay(r.event)!==sessionDay(q.event)||delay>timing.maximumResponseSeconds)break;
     if(r.event<=q.event||r.event<q.available+timing.minimumResponseSeconds*1000||delay<timing.minimumResponseSeconds)continue;
-    return {...base,responseStatus:r.bid>0&&r.bidQty>=minDepth?'FIRST_BOOK_ELIGIBLE':'FIRST_BOOK_ILLIQUID',responseGainPoints:r.bid>0&&r.bidQty>=minDepth?r.bid-entryAsk:null,responseDelaySeconds:delay};
+    return {...base,responseStatus:r.bid>0&&r.bidQty>=minDepth?'FIRST_BOOK_ELIGIBLE':'FIRST_BOOK_ILLIQUID',responseGainPoints:r.bid>0&&r.bidQty>=minDepth?r.bid-entryAsk:null,responseBidPoints:r.bid>0&&r.bidQty>=minDepth?r.bid:null,responseDelaySeconds:delay};
    }
    return base;
   }
