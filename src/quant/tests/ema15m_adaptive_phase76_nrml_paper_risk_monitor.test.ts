@@ -220,3 +220,48 @@ it('a repeated higher peak across different days does not ratchet until confirme
  f.quotes.push(quote(240,601,'2026-11-21'));
  assert.equal(review(f).hypotheticalTrailAlertPremiumPoints,220);
 });
+
+
+it('arming uses the lowest eligible intermediate bid rather than only the two endpoints',()=>{
+ const f=setup();f.policy.minimumConfirmGapSeconds=120;
+ f.quotes=[quote(190,898),quote(151,899),quote(210,900)];
+ const r=review(f);safe(r);
+ assert.equal(r.confirmedPeakPremiumGainPoints,51);
+ assert.equal(r.hypotheticalTrailAlertPremiumPoints,131);
+ assert.equal(r.paperConfirmationCount,2);
+ assert.ok(!r.alerts.includes('TARGET_MARK_REVIEW_NOT_EXIT'));
+});
+it('ratchet uses the lowest intermediate higher bid and does not imply a target exit',()=>{
+ const f=setup();f.policy.minimumConfirmGapSeconds=120;
+ f.quotes=[quote(160,892),quote(160,894),quote(250,898),quote(165,899),quote(250,900)];
+ const r=review(f);safe(r);
+ assert.equal(r.confirmedPeakPremiumGainPoints,65);
+ assert.equal(r.hypotheticalTrailAlertPremiumPoints,145);
+ assert.equal(r.paperConfirmationCount,4);
+ assert.ok(!r.alerts.includes('TARGET_MARK_REVIEW_NOT_EXIT'));
+});
+it('below-threshold or thin intermediate evidence cancels an unfinished confirmation',()=>{
+ for(const middle of [quote(149,899),quote(190,899,'2026-11-20',0)]){
+  const f=setup();f.policy.minimumConfirmGapSeconds=120;
+  f.quotes=[quote(190,898),middle,quote(210,900)];
+  const r=review(f);safe(r);assert.equal(r.paperConfirmationCount,0);
+  assert.equal(r.hypotheticalTrailAlertPremiumPoints,null);
+ }
+});
+it('co-received distinct observations are valid but do not independently confirm a trail',()=>{
+ const f=setup();
+ f.quotes=[{...quote(190,898),receivedAt:stamp(899)},quote(151,899)];
+ const a=review(f);safe(a);
+ assert.notEqual(a.status,'INVALID_INPUT');
+ assert.equal(a.paperConfirmationCount,0);
+ assert.equal(a.latestIndicativeBidMarkINR,7550);
+ f.quotes.push(quote(200,900));
+ const b=review(f);safe(b);assert.equal(b.confirmedPeakPremiumGainPoints,51);
+ assert.equal(b.hypotheticalTrailAlertPremiumPoints,131);
+});
+it('duplicate observation or decreasing receipt still rejects a batch',()=>{
+ const f=setup();f.quotes=[quote(190,899),{...quote(190,899),receivedAt:stamp(900)}];
+ invalid(f,'NONCAUSAL_OR_NONMONOTONIC_PAPER_QUOTE');
+ f.quotes=[{...quote(190,897),receivedAt:stamp(900)},quote(190,899)];
+ invalid(f,'NONCAUSAL_OR_NONMONOTONIC_PAPER_QUOTE');
+});

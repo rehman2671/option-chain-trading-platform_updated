@@ -766,3 +766,25 @@ test('structured reconciliation supports explicit post-fill zero position cleara
   assert.equal(r.report.status,'PAPER_CLOSED_RECONCILED');assert.equal(r.simulatedCashFlow.actualRealizedPnlPaise,null);
  }finally{db.close();}
 });
+
+
+test('stored premium review handles co-received quote observations and confirms the conservative intermediate bid',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'broker',snapshot(r.simulatedScope,10)));
+  const first=quote(11,190);first.at=at(12);
+  r=ok(append(db,r,'high-1',first));
+  r=ok(append(db,r,'dip',quote(12,151)));
+  const policy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,
+   minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+  const evaluate=(t:number)=>reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(t),policy},now);
+  const before=evaluate(12);assert.equal(before.status,'OK');if(before.status!=='OK')throw Error('review unavailable');
+  assert.equal(before.review.paperConfirmationCount,0);
+  r=ok(append(db,r,'high-2',quote(13,210)));
+  const after=evaluate(13);assert.equal(after.status,'OK');if(after.status!=='OK')throw Error('review unavailable');
+  assert.equal(after.review.confirmedPeakPremiumGainPoints,51);
+  assert.equal(after.review.hypotheticalTrailAlertPremiumPoints,131);
+  assert.equal(after.review.realizedPnLINR,null);assert.equal(after.orderAuthorized,false);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(13),now)).report.paperRemainingQuantity,130);
+ }finally{db.close();}
+});
