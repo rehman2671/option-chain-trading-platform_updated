@@ -597,3 +597,65 @@ test('structured exit review parser binds lot size and event clock to journal re
   assert.equal(parsePositionalPaperReport({...r,report:{...r.report,journalTailHash:'0'.repeat(64)}},id),null);
  }finally{db.close();}
 });
+
+
+test('structured hypothetical observation and recovery use guarded event batch and preserve pending review',async()=>{
+ const {parsePositionalPaperReport,buildPaperQuoteObservation,buildPaperRecovery}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'snapshot',snapshot(r.simulatedScope,10)));
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:65,reason:'MANUAL_REVIEW'}));
+  const input={eventId:'q1',at:at(13),observedAt:at(13),bid:'105.25',ask:'106',bidQty:'65',askQty:'130'};
+  let v=parsePositionalPaperReport(r,id);assert.ok(v);assert.equal(v.instrumentKey,key);
+  const payload=buildPaperQuoteObservation(v,input);assert.ok(payload);
+  r=ok(appendPositionalPaperBatch(db,principal,id,payload,now));
+  assert.equal(r.report.paperRemainingQuantity,130);assert.equal(r.report.openExitRequestQuantity,65);
+  assert.ok(r.report.reasons.includes('EXIT_REVIEW_FIRST_QUOTE_DEPTH_INSUFFICIENT'));
+  v=parsePositionalPaperReport(r,id);assert.ok(v);assert.equal(v.latestQuoteAt,at(13));
+  const recovery=buildPaperRecovery(v,'restart',at(14));assert.ok(recovery);
+  assert.equal(appendPositionalPaperBatch(db,other,id,recovery,now).status,'DENIED');
+  r=ok(appendPositionalPaperBatch(db,principal,id,recovery,now));
+  v=parsePositionalPaperReport(r,id);assert.ok(v);assert.equal(v.latestQuoteAt,null);assert.equal(v.observationBoundaryAt,at(14));
+  assert.equal(v.pendingExitReviewId,'exit-a');assert.equal(v.paperRemainingQuantity,130);
+  assert.equal(buildPaperQuoteObservation(v,{...input,eventId:'old',at:at(15),observedAt:at(14)}),null);
+  assert.equal(appendPositionalPaperBatch(db,principal,id,payload,now).status,'CONFLICT');
+  const next=buildPaperQuoteObservation(v,{...input,eventId:'q2',at:at(16),observedAt:at(15),bidQty:'130'});assert.ok(next);
+  r=ok(appendPositionalPaperBatch(db,principal,id,next,now));
+  assert.equal(r.report.status,'WAITING_FOR_RECONCILIATION');
+  assert.equal(r.simulatedCashFlow.simulatedExitedQuantity,0);
+ }finally{db.close();}
+});
+
+test('structured hypothetical observation rejects crossed books, bad depth, invalid clocks and repeat observations',async()=>{
+ const {parsePositionalPaperReport,buildPaperQuoteObservation,buildPaperRecovery}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'initial',quote(11)));
+  const v=parsePositionalPaperReport(r,id);assert.ok(v);
+  const input={eventId:'q2',at:at(13),observedAt:at(12),bid:'105',ask:'106',bidQty:'130',askQty:'130'};
+  assert.ok(buildPaperQuoteObservation(v,input));
+  for(const patch of [{eventId:'bad id'},{at:at(10)},{observedAt:at(11)},{observedAt:at(14)},{at:'2026-11-31T04:00:00Z'},{bid:'0'},{bid:'1e2'},{bid:'106'},{ask:'104'},{ask:'100001'},{bidQty:'0'},{askQty:'1.5'},{bidQty:'10000001'}])
+   assert.equal(buildPaperQuoteObservation(v,{...input,...patch}),null);
+  assert.equal(buildPaperRecovery(v,'restart',at(10)),null);
+  assert.equal(buildPaperRecovery(v,'bad id',at(12)),null);
+  const outOfSession='2026-11-25T10:00:00Z';
+  const out=buildPaperQuoteObservation(v,{...input,at:outOfSession,observedAt:outOfSession});assert.ok(out);
+  assert.equal(appendPositionalPaperBatch(db,principal,id,out,Date.parse(outOfSession)).status,'INVALID');
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(13),now)).revision,r.revision);
+ }finally{db.close();}
+});
+
+test('structured observation parser rejects contradictory contract, sequence and quote clocks',async()=>{
+ const {parsePositionalPaperReport}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'q1',quote(11)));r=ok(append(db,r,'q2',quote(12)));
+  assert.ok(parsePositionalPaperReport(r,id));
+  for(const patch of [{instrumentKey:'NSE_FO|999'},{observedAt:at(11)},{observedAt:at(13)}]){
+   const entries=r.journal.entries.map((row:any,i:number)=>i===2?{...row,event:{...row.event,quote:{...row.event.quote,...patch}}}:row);
+   assert.equal(parsePositionalPaperReport({...r,journal:{...r.journal,entries}},id),null);
+  }
+  const entries=r.journal.entries.map((row:any,i:number)=>i===1?{...row,sequence:99}:row);
+  assert.equal(parsePositionalPaperReport({...r,journal:{...r.journal,entries}},id),null);
+ }finally{db.close();}
+});
