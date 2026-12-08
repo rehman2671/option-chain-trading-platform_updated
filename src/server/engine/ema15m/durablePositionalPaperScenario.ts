@@ -1,3 +1,4 @@
+import {validPaperPremiumPolicy} from '../../../lib/paperPremiumPolicy.js';
 import {reviewPhase76NrmlPaperRisk,type Phase76PaperQuote,type Phase76PaperPolicy} from './adaptivePhase76NrmlPaperRiskMonitor.js';
 import type Database from 'better-sqlite3';
 import {createHash} from 'node:crypto';
@@ -354,8 +355,7 @@ export function simulatePendingPositionalExit(db:Database.Database,p:VerifiedPri
 export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:VerifiedPrincipal,scenarioId:string,input:unknown,now=Date.now()){
  if(!id(scenarioId)||!Number.isSafeInteger(now)||now<=0||!exact(input,['asOf','policy'])||
   !Number.isFinite(iso(input.asOf))||iso(input.asOf)>now||
-  !exact(input.policy,['source','armGainPremiumPoints','givebackAlertPremiumPoints','targetAlertPremiumPoints',
-   'minimumConfirmGapSeconds','minimumBidDepthLotsForIndicativeMark','maximumQuoteAgeSeconds','maximumPaidDebitPlusFeesINR','maximumIndicativeLossINR','expiryReviewCalendarDays']))
+  !validPaperPremiumPolicy(input.policy))
   return fail('INVALID','INVALID_PREMIUM_REVIEW_INPUT');
  try{return db.transaction(()=>{
   if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
@@ -395,6 +395,8 @@ export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:Verifie
   if(!markInDeclaredSession){
    risk.latestIndicativeBidMarkINR=null;
    risk.latestIndicativePnLAfterFeesINR=null;
+   risk.volatilitySampleCount=0;risk.meanAbsoluteBidChangePoints=null;
+   if(risk.trailingDistanceMode==='VOLATILITY_AWARE'&&!risk.alerts.includes('VOLATILITY_EVIDENCE_INSUFFICIENT_REVIEW'))risk.alerts.push('VOLATILITY_EVIDENCE_INSUFFICIENT_REVIEW');
    risk.status='PAPER_REVIEW_REQUIRED';
    if(!risk.alerts.includes('STALE_OR_MISSING_QUOTE_REVIEW'))risk.alerts.push('STALE_OR_MISSING_QUOTE_REVIEW');
    risk.alerts=risk.alerts.filter(a=>!['INDICATIVE_LOSS_BUDGET_REVIEW','TRAIL_BREACH_REVIEW','PRE_TARGET_GIVEBACK_REVIEW','OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW'].includes(a));

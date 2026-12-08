@@ -817,3 +817,26 @@ test('stored premium review retains historical trail breach outside declared ses
   assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(362),lateNow)).report.paperRemainingQuantity,130);
  }finally{db.close();}
 });
+
+
+test('stored volatility-aware review binds explicit policy and clears current sample outside session',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const lateNow=Date.parse(at(361));
+  for(const [name,event] of [['v1',quote(355,160)],['v2',quote(356,170)],['v3',quote(357,180)],['v4',quote(358,190)]] as const)
+   r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId:name,event},lateNow));
+  const policy={...explicitPremiumPolicy,volatility:{sampleChanges:2,multiplier:3,maximumGivebackPoints:40}};
+  const evaluate=(t:number)=>reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(t),policy},lateNow);
+  const raw=evaluate(358);assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('review unavailable');
+  assert.equal(raw.review.hypotheticalTrailAlertPremiumPoints,150);
+  assert.equal(raw.review.lastConfirmedGivebackPoints,30);
+  const v=parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(358),policy);assert.ok(v);assert.equal(v.meanChange,10);
+  assert.equal(parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(358),{...policy,volatility:{...policy.volatility,multiplier:2}}),null);
+  const closed=evaluate(361);assert.equal(closed.status,'OK');if(closed.status!=='OK')throw Error('review unavailable');
+  assert.equal(closed.review.meanAbsoluteBidChangePoints,null);assert.equal(closed.review.volatilitySampleCount,0);
+  assert.equal(closed.review.hypotheticalTrailAlertPremiumPoints,150);
+  assert.ok(parseStoredPremiumReview(closed,id,r.revision,r.tailHash,at(361),policy));
+  assert.equal(closed.orderAuthorized,false);
+ }finally{db.close();}
+});

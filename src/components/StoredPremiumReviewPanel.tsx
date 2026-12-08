@@ -1,20 +1,28 @@
-import {validPaperPremiumPolicy,parsePaperPremiumPolicyFields,premiumPolicyFields,type PremiumPolicyKey} from '../lib/paperPremiumPolicy.js';
+import {validPaperPremiumPolicy,parsePaperPremiumPolicyFields,premiumPolicyFields,volatilityPolicyFields,type VolatilityPolicyKey,type PremiumPolicyKey} from '../lib/paperPremiumPolicy.js';
 import React,{useEffect,useRef,useState} from 'react';
 import {apiFetch} from '../lib/api.js';
 
 const object=(x:unknown):x is Record<string,any>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const amount=(x:unknown):x is number=>typeof x==='number'&&Number.isFinite(x)&&Math.abs(x)<=1e11;
-const alerts=['PAID_DEBIT_EXCEEDS_BUDGET','FULL_DEBIT_AT_RISK_EXCEEDS_BUDGET','STALE_OR_MISSING_QUOTE_REVIEW','BID_DEPTH_UNAVAILABLE_REVIEW','UNCONFIRMED_PREMIUM_SPIKE_IGNORED','PRE_TARGET_GIVEBACK_REVIEW','OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW','TRAIL_BREACH_REVIEW','OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW','OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW','TARGET_MARK_REVIEW_NOT_EXIT','INDICATIVE_LOSS_BUDGET_REVIEW','EXPIRY_APPROACHING_REVIEW','EXPIRY_DAY_REVIEW','EXPIRY_PASSED_REVIEW'];
+const alerts=['PAID_DEBIT_EXCEEDS_BUDGET','FULL_DEBIT_AT_RISK_EXCEEDS_BUDGET','STALE_OR_MISSING_QUOTE_REVIEW','BID_DEPTH_UNAVAILABLE_REVIEW','UNCONFIRMED_PREMIUM_SPIKE_IGNORED','PRE_TARGET_GIVEBACK_REVIEW','OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW','TRAIL_BREACH_REVIEW','OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW','OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW','TARGET_MARK_REVIEW_NOT_EXIT','INDICATIVE_LOSS_BUDGET_REVIEW','EXPIRY_APPROACHING_REVIEW','EXPIRY_DAY_REVIEW','EXPIRY_PASSED_REVIEW','VOLATILITY_EVIDENCE_INSUFFICIENT_REVIEW'];
 const reasonCodes=['PAPER_MARKS_NOT_ACTUAL_HISTORICAL_QUOTES_OR_BROKER_FILLS','FULL_LONG_PREMIUM_DEBIT_REMAINS_AT_RISK','ALL_ALERTS_REQUIRE_OPERATOR_REVIEW_NO_ORDER_WRITES','CURRENT_MARK_OUTSIDE_DECLARED_SESSION_OR_UNAVAILABLE'];
 const lifecycleStatuses=['WAITING_FOR_RECONCILIATION','BLOCKED_PROTECTION','EXIT_REVIEW','RECONCILED_PAPER_HOLD','PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'];
 export function matchesStoredPremiumPolicy(actual:unknown,expected:unknown){
- return validPaperPremiumPolicy(actual)&&validPaperPremiumPolicy(expected)&&premiumPolicyFields.every(f=>actual[f.key]===expected[f.key]);
+ return validPaperPremiumPolicy(actual)&&validPaperPremiumPolicy(expected)&&premiumPolicyFields.every(f=>actual[f.key]===expected[f.key])&&
+  (!!actual.volatility===!!expected.volatility)&&(!actual.volatility||volatilityPolicyFields.every(f=>actual.volatility![f.key]===expected.volatility![f.key]));
 }
 export function parseStoredPremiumReview(raw:unknown,scenarioId:string,revision:number,tailHash:string,asOf:string,expectedPolicy:unknown){
  if(!object(raw)||raw.status!=='OK'||raw.mode!=='OFFLINE_PAPER_ONLY'||raw.orderAuthorized!==false||raw.liveExecutionAuthorized!==false||raw.brokerAuthenticated!==false||
  raw.scenarioId!==scenarioId||raw.revision!==revision||raw.tailHash!==tailHash||raw.asOf!==asOf||!matchesStoredPremiumPolicy(raw.evaluatedPolicy,expectedPolicy)||raw.feesExcluded!==true||raw.calendarAuthenticated!==false||
  raw.confirmationWindowResetAfterPartialOrRecovery!==true||typeof raw.markInDeclaredSession!=='boolean'||!lifecycleStatuses.includes(raw.lifecycleStatus)||!object(raw.review))return null;
  const r=raw.review;
+ const v=raw.evaluatedPolicy.volatility;
+ if(r.trailingDistanceMode!==(v?'VOLATILITY_AWARE':'FIXED')||!Number.isSafeInteger(r.volatilitySampleCount)||r.volatilitySampleCount<0||r.volatilitySampleCount>(v?.sampleChanges??0)||
+  (r.meanAbsoluteBidChangePoints!==null&&(!amount(r.meanAbsoluteBidChangePoints)||r.meanAbsoluteBidChangePoints<0||r.meanAbsoluteBidChangePoints>100000))||
+  (r.meanAbsoluteBidChangePoints!==null)!==!!(v&&r.volatilitySampleCount===v.sampleChanges)||
+  (r.lastConfirmedGivebackPoints!==null&&(!amount(r.lastConfirmedGivebackPoints)||r.lastConfirmedGivebackPoints<0||r.lastConfirmedGivebackPoints>100000))||
+  (r.lastConfirmedGivebackPoints===null)!==(r.hypotheticalTrailAlertPremiumPoints===null)||
+  (!raw.markInDeclaredSession&&r.volatilitySampleCount!==0))return null;
  if(r.mode!=='OFFLINE_NRML_PAPER_RISK_REVIEW_V1'||!['PAPER_REVIEW_REQUIRED','PAPER_MONITOR_ONLY'].includes(r.status)||
  r.marketSourceAuthenticated!==false||r.genuineBrokerPositionOrFillVerified!==false||r.realBrokerStopOrGttAcknowledged!==false||r.trailingAlertIsNotGuaranteedExit!==true||
  r.existingMisIntradaySquareOffUnchanged!==true||r.forced1515NrmlExit!==false||r.automaticExpiryRoll!==false||r.recommendedHorizonOrContract!==null||r.realizedPnLINR!==null||r.brokerOrderInstruction!==null||r.liveExecutionAuthorized!==false||r.productionSafe!==false||
@@ -33,18 +41,19 @@ export function parseStoredPremiumReview(raw:unknown,scenarioId:string,revision:
  (r.confirmedPeakPremiumGainPoints===null)!==(r.hypotheticalTrailAlertPremiumPoints===null)||
  (r.paperConfirmationCount===0)!==(r.confirmedPeakPremiumGainPoints===null)||
  (!raw.markInDeclaredSession&&(r.latestIndicativeBidMarkINR!==null||!r.alerts.includes('STALE_OR_MISSING_QUOTE_REVIEW'))))return null;
- return {status:r.status as string,reasonCodes:[...r.reasonCodes] as string[],markInDeclaredSession:raw.markInDeclaredSession as boolean,lifecycleStatus:raw.lifecycleStatus as string,confirmationCount:r.paperConfirmationCount as number,daysUntilExpiry:r.daysUntilClaimedExpiryIST as number,alerts:[...r.alerts] as string[],cashAtRisk:r.maximumLongOptionCashAtRiskINR as number,mark:r.latestIndicativeBidMarkINR as number|null,pnl:r.latestIndicativePnLAfterFeesINR as number|null,peak:r.confirmedPeakPremiumGainPoints as number|null,trail:r.hypotheticalTrailAlertPremiumPoints as number|null};
+ return {distanceMode:r.trailingDistanceMode as string,sampleCount:r.volatilitySampleCount as number,meanChange:r.meanAbsoluteBidChangePoints as number|null,confirmedDistance:r.lastConfirmedGivebackPoints as number|null,status:r.status as string,reasonCodes:[...r.reasonCodes] as string[],markInDeclaredSession:raw.markInDeclaredSession as boolean,lifecycleStatus:raw.lifecycleStatus as string,confirmationCount:r.paperConfirmationCount as number,daysUntilExpiry:r.daysUntilClaimedExpiryIST as number,alerts:[...r.alerts] as string[],cashAtRisk:r.maximumLongOptionCashAtRiskINR as number,mark:r.latestIndicativeBidMarkINR as number|null,pnl:r.latestIndicativePnLAfterFeesINR as number|null,peak:r.confirmedPeakPremiumGainPoints as number|null,trail:r.hypotheticalTrailAlertPremiumPoints as number|null};
 }
 type Props={scenarioId:string;revision:number;tailHash:string};
 export const StoredPremiumReviewPanel:React.FC<Props>=(props)=>{
  const [asOf,setAsOf]=useState(''),[policy,setPolicy]=useState<Partial<Record<PremiumPolicyKey,string>>>({}),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const [result,setResult]=useState<ReturnType<typeof parseStoredPremiumReview>>(null);
+ const [adaptive,setAdaptive]=useState(false),[volatility,setVolatility]=useState<Partial<Record<VolatilityPolicyKey,string>>>({});
  const request=useRef<AbortController|null>(null);
  useEffect(()=>()=>{request.current?.abort();request.current=null;},[]);
  const run=async()=>{
   if(request.current)return;
   setError('');setResult(null);
-  const parsed=parsePaperPremiumPolicyFields(policy);
+  const parsed=parsePaperPremiumPolicyFields(policy,adaptive?volatility:undefined);
   if(!parsed||!asOf.trim()){setError('Supply every policy field within its bounds, with giveback < arm gain < target, and an evaluation timestamp.');return;}
   const c=new AbortController();request.current=c;setBusy(true);
   try{
@@ -66,9 +75,11 @@ export const StoredPremiumReviewPanel:React.FC<Props>=(props)=>{
  <input type="text" inputMode={f.integer?'numeric':'decimal'} className="w-full bg-slate-950 border rounded p-2" value={policy[f.key]??''} disabled={busy} maxLength={24} onChange={e=>{setPolicy(old=>({...old,[f.key]:e.target.value}));setResult(null);}}/>
  <span className="text-slate-500">Allowed {f.min}–{f.max}{f.integer?' (whole number)':''}</span></label>)}
  </div>
+ <label className="block"><input type="checkbox" checked={adaptive} disabled={busy} onChange={e=>{setAdaptive(e.target.checked);setResult(null);}}/> Enable experimental volatility-aware paper trail</label>
+ {adaptive&&<div className="space-y-2"><p>Uses contiguous eligible same-session bid changes. The fixed giveback is the floor; maximum adaptive giveback must be below arm gain. No new trail confirmation until the full sample is available. Existing trail never loosens.</p>{volatilityPolicyFields.map(f=><label key={f.key} className="block">{f.label}<input className="w-full bg-slate-950 border rounded p-2" disabled={busy} maxLength={24} value={volatility[f.key]??''} onChange={e=>{setVolatility(old=>({...old,[f.key]:e.target.value}));setResult(null);}}/><span>Allowed {f.min}–{f.max}</span></label>)}</div>}
  <p>All fields required. Giveback must be below arm gain, and arm gain below target. Confirmation uses the lowest eligible bid across the observed window, with distinct observation and receipt-time separation; a thin or below-threshold observation resets an unfinished confirmation. No suggested values or automatic calibration.</p>
- <button type="button" disabled={busy||!asOf.trim()||!parsePaperPremiumPolicyFields(policy)} onClick={()=>void run()} className="border rounded p-2 disabled:opacity-50">Evaluate stored paper risk</button>
+ <button type="button" disabled={busy||!asOf.trim()||!parsePaperPremiumPolicyFields(policy,adaptive?volatility:undefined)} onClick={()=>void run()} className="border rounded p-2 disabled:opacity-50">Evaluate stored paper risk</button>
  {error&&<p role="status" className="text-amber-300">{error}</p>}
- {result&&<div className="space-y-1"><p>{result.status} · revision {props.revision} · {asOf}</p><p>Lifecycle: {result.lifecycleStatus.replaceAll('_',' ')} · claimed expiry in {result.daysUntilExpiry} calendar days · confirmed observations: {result.confirmationCount}</p><p>{result.markInDeclaredSession?'Latest observation belongs to the declared session; freshness and depth still required.':'No current-session mark; previous peak and trail are historical only.'}</p><p>Residual cash at risk (INR): {display(result.cashAtRisk)}</p><p>Indicative bid mark (INR): {display(result.mark)} · indicative P&amp;L (INR): {display(result.pnl)}</p><p>Confirmed peak gain (points): {display(result.peak)} · hypothetical trailing alert (points): {display(result.trail)}</p>{result.reasonCodes.map(reason=><p key={reason} className="text-slate-400">{reason.replaceAll('_',' ')}</p>)}{result.alerts.map(a=><p key={a} className="text-amber-300">{a==='OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'?'Historical eligible trail breach in the current replay window; may have recovered. Not a fill.':a==='OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW'?'Historical overnight crossing of the hypothetical trail in this replay window; not necessarily a current breach.':a}</p>)}</div>}
+ {result&&<div className="space-y-1"><p>{result.status} · revision {props.revision} · {asOf}</p><p>Lifecycle: {result.lifecycleStatus.replaceAll('_',' ')} · claimed expiry in {result.daysUntilExpiry} calendar days · confirmed observations: {result.confirmationCount}</p><p>{result.markInDeclaredSession?'Latest observation belongs to the declared session; freshness and depth still required.':'No current-session mark; previous peak and trail are historical only.'}</p><p>Residual cash at risk (INR): {display(result.cashAtRisk)}</p><p>Indicative bid mark (INR): {display(result.mark)} · indicative P&amp;L (INR): {display(result.pnl)}</p><p>Confirmed peak gain (points): {display(result.peak)} · hypothetical trailing alert (points): {display(result.trail)}</p><p>Trail mode: {result.distanceMode} · current eligible change count: {result.sampleCount} · mean absolute bid change: {display(result.meanChange)} · last confirmation giveback: {display(result.confirmedDistance)} points (not necessarily actual trail distance due to monotonic floor).</p>{result.reasonCodes.map(reason=><p key={reason} className="text-slate-400">{reason.replaceAll('_',' ')}</p>)}{result.alerts.map(a=><p key={a} className="text-amber-300">{a==='OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'?'Historical eligible trail breach in the current replay window; may have recovered. Not a fill.':a==='OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW'?'Historical overnight crossing of the hypothetical trail in this replay window; not necessarily a current breach.':a}</p>)}</div>}
  </details>;
 }

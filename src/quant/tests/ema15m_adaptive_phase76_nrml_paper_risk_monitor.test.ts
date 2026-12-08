@@ -307,3 +307,36 @@ it('thin and late-delivered observations cannot create a historical trail or ove
  assert.ok(!r.alerts.includes('OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW'));
  assert.equal(r.latestIndicativePnLAfterFeesINR,null);
 });
+
+
+it('volatility mode waits for complete causal sample and widens bounded giveback at confirmation',()=>{
+ const f=setup();f.policy.volatility={sampleChanges:2,multiplier:2,maximumGivebackPoints:40};
+ f.quotes=[quote(170,897),quote(190,898)];
+ f.evaluationAt=stamp(898);
+ const a=review(f);safe(a);assert.equal(a.hypotheticalTrailAlertPremiumPoints,null);
+ assert.ok(a.alerts.includes('VOLATILITY_EVIDENCE_INSUFFICIENT_REVIEW'));
+ f.quotes.push(quote(180,899),quote(200,900));f.evaluationAt=stamp(900);
+ const b=review(f);safe(b);assert.equal(b.hypotheticalTrailAlertPremiumPoints,150);
+ assert.equal(b.lastConfirmedGivebackPoints,30);
+ assert.equal(b.meanAbsoluteBidChangePoints,15);
+ assert.equal(b.volatilitySampleCount,2);
+});
+it('adaptive giveback is capped and never loosens an established trail',()=>{
+ const f=setup();f.policy.volatility={sampleChanges:2,multiplier:10,maximumGivebackPoints:40};
+ f.quotes=[quote(160,891),quote(160,892),quote(160,893),quote(160,894),quote(195,895),quote(170,896),quote(170,897)];
+ f.evaluationAt=stamp(897);
+ const r=review(f);safe(r);assert.equal(r.hypotheticalTrailAlertPremiumPoints,140);
+ assert.equal(r.lastConfirmedGivebackPoints,40);assert.equal(r.confirmedPeakPremiumGainPoints,70);
+});
+it('thin quotes and overnight boundaries reset the contiguous variability sample',()=>{
+ const f=setup();f.policy.volatility={sampleChanges:2,multiplier:2,maximumGivebackPoints:40};
+ f.quotes=[quote(160,895),quote(170,896),quote(180,897,'2026-11-20',0),quote(190,898),quote(200,899)];
+ f.evaluationAt=stamp(899);assert.equal(review(f).volatilitySampleCount,1);
+ f.quotes.push(quote(200,600,'2026-11-21'));f.evaluationAt=stamp(600,'2026-11-21');
+ const r=review(f);safe(r);assert.equal(r.volatilitySampleCount,0);assert.equal(r.meanAbsoluteBidChangePoints,null);
+});
+it('adaptive mode rejects unbounded or incomplete policy',()=>{
+ for(const volatility of [{sampleChanges:1,multiplier:2,maximumGivebackPoints:40},{sampleChanges:2,multiplier:0,maximumGivebackPoints:40},{sampleChanges:2,multiplier:2,maximumGivebackPoints:50},{sampleChanges:2,multiplier:2,maximumGivebackPoints:19}]){
+  const f=setup();f.policy.volatility=volatility;invalid(f,'INVALID_PAPER_ALERT_POLICY');
+ }
+});
