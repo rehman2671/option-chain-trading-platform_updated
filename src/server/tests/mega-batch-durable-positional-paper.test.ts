@@ -545,3 +545,55 @@ test('durable close clearance uses post-fill and post-restart capture clocks, wi
   assert.equal(r.simulatedCashFlow.actualRealizedPnlPaise,null);
  }finally{db.close();}
 });
+
+
+test('structured exit review supports one lot, explicit withdrawal and all remaining without fill authority',async()=>{
+ const {parsePositionalPaperReport,buildPaperExitReview,buildPaperWithdrawal}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const view=parsePositionalPaperReport(r,id);assert.ok(view);assert.equal(view.lotSize,65);assert.equal(view.latestEventAt,at(0));
+  const first=buildPaperExitReview(view,'request-event','review-1',at(12),'65','GIVEBACK_REVIEW');assert.ok(first);
+  assert.deepEqual(first,{expectedRevision:r.revision,expectedTailHash:r.tailHash,events:[{eventId:'request-event',event:{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'review-1',quantity:65,reason:'GIVEBACK_REVIEW'}}]});
+  r=ok(appendPositionalPaperBatch(db,principal,id,first,now));assert.equal(r.report.paperRemainingQuantity,130);assert.equal(r.report.openExitRequestQuantity,65);
+  const pending=parsePositionalPaperReport(r,id);assert.ok(pending);
+  assert.equal(buildPaperExitReview(pending,'duplicate','review-2',at(13),'130','MANUAL_REVIEW'),null);
+  assert.equal(appendPositionalPaperBatch(db,principal,id,first,now).status,'CONFLICT');
+  const withdrawal=buildPaperWithdrawal(pending,'withdraw',at(13),'OPERATOR_WITHDRAWN');assert.ok(withdrawal);
+  r=ok(appendPositionalPaperBatch(db,principal,id,withdrawal,now));
+  const all=buildPaperExitReview(parsePositionalPaperReport(r,id)!,'request-all','review-2',at(14),'130','EXPIRY_REVIEW');assert.ok(all);
+  r=ok(appendPositionalPaperBatch(db,principal,id,all,now));assert.equal(r.report.openExitRequestQuantity,130);assert.equal(r.report.paperRemainingQuantity,130);
+  assert.equal(r.simulatedCashFlow.simulatedExitedQuantity,0);assert.equal(r.simulatedCashFlow.actualRealizedPnlPaise,null);
+ }finally{db.close();}
+});
+
+test('structured exit review rejects fractional, excess or malformed lots, clocks and reason codes',async()=>{
+ const {parsePositionalPaperReport,buildPaperExitReview}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'snapshot',snapshot(r.simulatedScope,10)));
+  const view=parsePositionalPaperReport(r,id);assert.ok(view);
+  for(const q of ['0','1','64','66','131','195','65.0','6.5e1','-65','Infinity',''])assert.equal(buildPaperExitReview(view,'ev','req',at(11),q,'MANUAL_REVIEW'),null);
+  for(const t of [at(9),'2026-11-31T09:30:00+05:30','2026-11-25T09:30:00','2026-11-25T24:00:00Z','2026-11-25T09:30:00+15:00'])assert.equal(buildPaperExitReview(view,'ev','req',t,'65','MANUAL_REVIEW'),null);
+  assert.equal(buildPaperExitReview(view,'bad id','req',at(11),'65','MANUAL_REVIEW'),null);
+  assert.equal(buildPaperExitReview(view,'ev','bad id',at(11),'65','MANUAL_REVIEW'),null);
+  assert.equal(buildPaperExitReview(view,'ev','req',at(11),'65','BROKER_SELL'),null);
+  assert.ok(buildPaperExitReview(view,'ev','req',at(11),'65','MANUAL_REVIEW'));
+ }finally{db.close();}
+});
+
+test('structured exit review parser binds lot size and event clock to journal revision and residual',async()=>{
+ const {parsePositionalPaperReport}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  const r=ok(create(db));assert.ok(parsePositionalPaperReport(r,id));
+  for(const patch of [{lotSize:0},{lotSize:64},{quantity:65},{positionId:'other'},{at:'2026-11-31T04:00:00Z'}]){
+   const entries=r.journal.entries.map((row:any,i:number)=>i===0?{...row,event:{...row.event,...patch}}:row);
+   assert.equal(parsePositionalPaperReport({...r,journal:{...r.journal,entries}},id),null);
+  }
+  assert.equal(parsePositionalPaperReport({...r,journal:{...r.journal,entries:[]}},id),null);
+  assert.equal(parsePositionalPaperReport({...r,report:{...r.report,paperRemainingQuantity:66}},id),null);
+  assert.equal(parsePositionalPaperReport({...r,report:{...r.report,status:'PAPER_CLOSED_RECONCILED'}},id),null);
+  assert.equal(parsePositionalPaperReport({...r,report:{...r.report,status:'PAPER_EXIT_REVIEW_PENDING'}},id),null);
+  assert.equal(parsePositionalPaperReport({...r,report:{...r.report,journalTailHash:'0'.repeat(64)}},id),null);
+ }finally{db.close();}
+});
