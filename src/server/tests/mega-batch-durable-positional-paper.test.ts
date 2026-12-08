@@ -940,3 +940,66 @@ test('overnight stress refuses prior-session quote after next session opens, and
   assert.equal(v.overnightStress.referenceBid,null);
  }finally{db.close();}
 });
+
+
+test('expiry review counts declared trading minutes and keeps residual after exact expiry cutoff',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  const r=ok(create(db));const final='2026-12-02T15:30:00+05:30',later=Date.parse(final);
+  const evaluate=(asOf:string)=>reviewStoredPositionalPremiumRisk(db,principal,id,{asOf,policy:explicitPremiumPolicy},later);
+  const before=evaluate('2026-12-02T15:20:00+05:30');assert.equal(before.status,'OK');if(before.status!=='OK')throw Error('review unavailable');
+  assert.equal(before.expiryReview.status,'EXPIRY_SESSION_REVIEW');assert.equal(before.expiryReview.remainingDeclaredMinutes,10);assert.equal(before.expiryReview.remainingDeclaredSessions,1);
+  assert.equal(before.expiryReview.activeSession,true);
+  const atClose=evaluate(final);assert.equal(atClose.status,'OK');if(atClose.status!=='OK')throw Error('review unavailable');
+  assert.equal(atClose.expiryReview.status,'RESIDUAL_SETTLEMENT_REVIEW');assert.equal(atClose.expiryReview.remainingDeclaredMinutes,0);
+  assert.equal(atClose.expiryReview.remainingUnits,130);assert.equal(atClose.expiryReview.residualDebitINR,13000);
+  assert.equal(atClose.expiryReview.requiresSettlementEvidence,true);assert.equal(atClose.expiryReview.realizedPnLINR,null);
+  assert.equal(atClose.expiryReview.automaticExit,false);assert.equal(atClose.expiryReview.automaticRoll,false);
+  assert.ok(parseStoredPremiumReview(atClose,id,r.revision,r.tailHash,final,explicitPremiumPolicy));
+  assert.equal(parseStoredPremiumReview({...atClose,expiryReview:{...atClose.expiryReview,settlementVerified:true}},id,r.revision,r.tailHash,final,explicitPremiumPolicy),null);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,final,later)).revision,r.revision);
+ }finally{db.close();}
+});
+test('expiry review excludes closed-session gaps from remaining trading time',async()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  ok(create(db));const asOf='2026-11-27T15:30:00+05:30';
+  const raw=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf,policy:explicitPremiumPolicy},Date.parse(asOf));
+  assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('review unavailable');
+  assert.equal(raw.expiryReview.status,'EXPIRY_NEAR_REVIEW');
+  assert.equal(raw.expiryReview.remainingDeclaredSessions,1);assert.equal(raw.expiryReview.remainingDeclaredMinutes,375);
+  assert.equal(raw.expiryReview.nextAvailableSessionAt,'2026-12-02T09:15:00+05:30');assert.equal(raw.expiryReview.activeSession,false);
+  assert.equal(raw.expiryReview.calendarAuthenticated,false);
+ }finally{db.close();}
+});
+
+
+test('four-horizon risk comparison preserves unknown stress and owner isolation',async()=>{
+ const {parsePositionalHorizonRisk}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  for(const [h,expiry] of [['1W','2026-12-02'],['2W','2026-12-09'],['4W','2026-12-23'],['8W','2027-01-20']]){
+   ok(createPositionalPaperScenario(db,principal,'risk-'+h,input(expiry,h),now));
+  }
+  ok(createPositionalPaperScenario(db,other,'other-risk',input(),now));
+  const raw=listPositionalPaperScenarios(db,principal,now);assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('list unavailable');
+  const rows=parsePositionalHorizonRisk(raw);assert.ok(rows);assert.equal(rows.length,4);
+  for(const r of rows){assert.equal(r.openScenarios,1);assert.equal(r.residualDebitShareBps,2500);assert.equal(r.unknownStressCount,1);assert.equal(r.completeStressedLossPaise,null);assert.equal(r.reviewRequiredCount,1);}
+  assert.equal(parsePositionalHorizonRisk({...raw,horizonRisk:{...raw.horizonRisk,optimalHorizon:'1W'}}),null);
+  const changed=rows.map((r,i)=>i===0?{...r,unknownStressCount:0,completeStressedLossPaise:0}:r);
+  assert.equal(parsePositionalHorizonRisk({...raw,horizonRisk:{...raw.horizonRisk,rows:changed}}),null);
+  const empty=listPositionalPaperScenarios(db,{userId:'missing',sessionVersion:2},now);assert.equal(empty.status,'DENIED');
+ }finally{db.close();}
+});
+test('horizon risk aggregates only known stress, withholds complete totals and counts expired residuals',async()=>{
+ const {summarizeHorizonRisk}=await import('../../lib/positionalHorizonRisk.js');
+ const a={horizon:'1W',remainingQuantity:65,remainingPremiumCostPaise:650000,priority:'EXPIRED_RESIDUAL',declaredSessionsRemaining:0,remainingDeclaredMinutes:0,stressedLossPaise:null};
+ const b={...a,priority:'HOLD',declaredSessionsRemaining:3,remainingDeclaredMinutes:750,stressedLossPaise:130000};
+ const r=summarizeHorizonRisk([a,b]);assert.ok(r);
+ assert.equal(r[0].remainingPremiumCostPaise,1300000);assert.equal(r[0].residualDebitShareBps,10000);
+ assert.equal(r[0].expiredResidualCount,1);assert.equal(r[0].knownStressedLossPaise,130000);assert.equal(r[0].completeStressedLossPaise,null);
+ assert.equal(r[0].minimumDeclaredMinutes,0);assert.equal(r[1].openScenarios,0);
+ assert.equal(summarizeHorizonRisk([{...a,stressedLossPaise:650001}]),null);
+ assert.equal(summarizeHorizonRisk([])?.[0].residualDebitShareBps,null);
+});
