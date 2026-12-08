@@ -905,3 +905,38 @@ test('stored regime context is read-only and response rejects invented authority
   assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(12),now)).revision,r.revision);
  }finally{db.close();}
 });
+
+
+test('overnight stress compounds explicit gap across declared calendar break and retains historical reference after close',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const lateNow=Date.parse(at(361));
+  const add=(eventId:string,event:unknown)=>{r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId,event},lateNow));};
+  add('snap',snapshot(r.simulatedScope,358));add('mark',quote(359,120));
+  const raw=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(361),policy:explicitPremiumPolicy},lateNow);
+  assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('review unavailable');
+  assert.equal(raw.review.latestIndicativeBidMarkINR,null);
+  assert.equal(raw.overnightStress.referenceBid,120);assert.equal(raw.overnightStress.calendarGapDays,1);
+  assert.equal(raw.overnightStress.compoundedGapPercent,25);assert.equal(raw.overnightStress.stressedBid,90);
+  assert.equal(raw.overnightStress.stressedLossINR,1300);assert.equal(raw.overnightStress.fullResidualDebitINR,13000);
+  assert.equal(raw.overnightStress.referenceIsExecutable,false);
+  assert.ok(parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(361),explicitPremiumPolicy));
+  assert.equal(parseStoredPremiumReview({...raw,overnightStress:{...raw.overnightStress,automaticExit:true}},id,r.revision,r.tailHash,at(361),explicitPremiumPolicy),null);
+ }finally{db.close();}
+});
+test('overnight stress refuses prior-session quote after next session opens, and thin or pre-recovery reference',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const next='2026-11-26T09:16:00+05:30',later=Date.parse(next);
+  const add=(eventId:string,event:unknown)=>{r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId,event},later));};
+  add('mark',quote(359,120));
+  const evaluate=(asOf:string)=>reviewStoredPositionalPremiumRisk(db,principal,id,{asOf,policy:explicitPremiumPolicy},later);
+  let v=evaluate(next);assert.equal(v.status,'OK');if(v.status!=='OK')throw Error('unavailable');
+  assert.equal(v.overnightStress.referenceBid,null);
+  assert.equal(v.overnightStress.status,'REFERENCE_UNAVAILABLE');
+  add('thin',{...quote(0,120,65),at:next,quote:{...quote(0,120,65).quote,observedAt:next}});
+  v=evaluate(next);assert.equal(v.status,'OK');if(v.status!=='OK')throw Error('unavailable');
+  assert.equal(v.overnightStress.referenceBid,null);
+ }finally{db.close();}
+});
