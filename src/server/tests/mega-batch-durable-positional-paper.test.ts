@@ -659,3 +659,161 @@ test('structured observation parser rejects contradictory contract, sequence and
   assert.equal(parsePositionalPaperReport({...r,journal:{...r.journal,entries}},id),null);
  }finally{db.close();}
 });
+
+
+test('structured manual opening builds exact durable payload across all four horizons and both option types',async()=>{
+ const {buildStructuredOpening,blankOpening}=await import('../../components/StructuredPositionalOpening.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  for(const [h,expiry] of [['1W','2026-12-02'],['2W','2026-12-09'],['4W','2026-12-23'],['8W','2027-01-20']]){
+   for(const optionType of ['CE','PE']){
+    const i=input(expiry,h);
+    const d={...blankOpening(),...i.opening,optionType,horizon:h,lotSize:'65',lots:'2',entryAsk:'100',initialStop:'80',maxPaidDebitPaise:'1400000',policy:Object.fromEntries(Object.entries(i.policy).map(([k,v])=>[k,String(v)])) as ReturnType<typeof blankOpening>['policy'],sessions:i.sessions};
+    const v=buildStructuredOpening(d);assert.ok(v.ok);if(!v.ok)continue;
+    assert.deepEqual(v.payload,{...i,optionType});assert.equal(v.debitPaise,1300000);
+    const r=ok(createPositionalPaperScenario(db,principal,h+'-'+optionType,v.payload,now));
+    assert.equal(r.report.paperRemainingQuantity,130);assert.equal(r.report.status,'WAITING_FOR_RECONCILIATION');
+    assert.equal(r.calendarAuthenticated,false);
+   }
+  }
+  assert.equal((listPositionalPaperScenarios(db,principal,now) as any).items.length,8);
+  assert.equal((listPositionalPaperScenarios(db,other,now) as any).items.length,0);
+ }finally{db.close();}
+});
+
+test('structured opening refuses invalid horizon, lot, premiums, debit, clocks and missing fixture calendar',async()=>{
+ const {buildStructuredOpening,blankOpening}=await import('../../components/StructuredPositionalOpening.js');
+ const i=input();
+ const d={...blankOpening(),...i.opening,horizon:i.horizon,lotSize:'65',lots:'2',entryAsk:'100',initialStop:'80',maxPaidDebitPaise:'1400000',policy:Object.fromEntries(Object.entries(i.policy).map(([k,v])=>[k,String(v)])) as ReturnType<typeof blankOpening>['policy'],sessions:i.sessions};
+ assert.ok(buildStructuredOpening(d).ok);
+ for(const patch of [{horizon:'8W'},{optionType:'FUT'},{instrumentKey:'NSE_EQ|123'},{expiry:'2026-11-31'},{at:'2026-11-25T15:30:00+05:30'},{at:'2026-11-25T09:30:00'},{lotSize:'0'},{lots:'1.5'},{lots:'200000'},{entryAsk:'0'},{initialStop:'100'},{maxPaidDebitPaise:'1299999'},{sessions:[]},{sessions:i.sessions.slice(0,-1)},{sessions:[...i.sessions].reverse()},{sessions:[i.sessions[0],...i.sessions]},{policy:{...d.policy,maxQuoteAgeMinutes:'61'}},{policy:{...d.policy,overnightGapStressPercent:'-1'}},{policy:{...d.policy,minDeclaredSessionsBeforeExpiry:'0'}}])assert.equal(buildStructuredOpening({...d,...patch}).ok,false);
+ assert.equal(buildStructuredOpening(blankOpening()).ok,false);
+ const changed=buildStructuredOpening({...d,entryAsk:'100.001',maxPaidDebitPaise:'1300130'});assert.ok(changed.ok);if(changed.ok)assert.equal(changed.debitPaise,1300130);
+ assert.equal(buildStructuredOpening({...d,entryAsk:'100.001',maxPaidDebitPaise:'1300129'}).ok,false);
+});
+
+test('structured opening keeps durable server authority for future event, duplicate scenario and revoked owner',async()=>{
+ const {buildStructuredOpening,blankOpening}=await import('../../components/StructuredPositionalOpening.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  const i=input();const d={...blankOpening(),...i.opening,at:at(56),horizon:i.horizon,lotSize:'65',lots:'2',entryAsk:'100',initialStop:'80',maxPaidDebitPaise:'1400000',policy:Object.fromEntries(Object.entries(i.policy).map(([k,v])=>[k,String(v)])) as ReturnType<typeof blankOpening>['policy'],sessions:i.sessions};
+  const future=buildStructuredOpening(d);assert.ok(future.ok);if(!future.ok)return;
+  assert.equal(createPositionalPaperScenario(db,principal,id,future.payload,now).status,'INVALID');
+  const valid=buildStructuredOpening({...d,at:at(0)});assert.ok(valid.ok);if(!valid.ok)return;
+  ok(createPositionalPaperScenario(db,principal,id,valid.payload,now));
+  assert.equal(createPositionalPaperScenario(db,principal,id,valid.payload,now).status,'CONFLICT');
+  db.prepare("UPDATE users SET session_version=3 WHERE id='owner-a'").run();
+  assert.equal(createPositionalPaperScenario(db,principal,'new-id',valid.payload,now).status,'DENIED');
+ }finally{db.close();}
+});
+
+
+function reconciliationDraft(min:number,patch:Record<string,string>={}){
+ return {eventId:'snap-'+min,at:at(min),checkedAt:at(min),netLongQuantity:'130',netShortQuantity:'0',protectedQuantity:'130',unresolvedOtherSellOrders:'0',protectionStatus:'ACTIVE_NATIVE_SELL',protectionOrderId:'SIMULATED_STOP',stopTrigger:'85',...patch};
+}
+test('structured reconciliation records negative fixture states and only reconciles on fresh matching evidence',async()=>{
+ const {parsePositionalPaperReport,buildPaperReconciliation}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'q',quote(10)));
+  const record=(min:number,patch:Record<string,string>={})=>{
+   const v=parsePositionalPaperReport(r,id);assert.ok(v);
+   const p=buildPaperReconciliation(v,reconciliationDraft(min,patch));assert.ok(p);
+   r=ok(appendPositionalPaperBatch(db,principal,id,p,now));
+  };
+  record(11,{netLongQuantity:'65'});
+  assert.equal(r.report.status,'WAITING_FOR_RECONCILIATION');
+  assert.ok(r.report.reasons.includes('MOCK_BROKER_POSITION_QUANTITY_MISMATCH'));
+  record(12,{protectionStatus:'ABSENT',protectedQuantity:'0',protectionOrderId:'',stopTrigger:''});
+  assert.equal(r.report.status,'BLOCKED_PROTECTION');
+  record(13,{unresolvedOtherSellOrders:'1'});assert.equal(r.report.status,'BLOCKED_PROTECTION');
+  record(14);assert.equal(r.report.status,'RECONCILED_PAPER_HOLD');
+  const v=parsePositionalPaperReport(r,id);assert.ok(v);assert.equal(v.latestSnapshotAt,at(14));
+  assert.equal(r.report.paperRemainingQuantity,130);assert.equal(r.simulatedCashFlow.simulatedExitedQuantity,0);
+ }finally{db.close();}
+});
+test('structured reconciliation rejects repeat or future capture clocks and invalid counts without changing journal',async()=>{
+ const {parsePositionalPaperReport,buildPaperReconciliation,buildPaperRecovery}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'initial-snapshot',snapshot(r.simulatedScope,10)));
+  let v=parsePositionalPaperReport(r,id);assert.ok(v);
+  for(const patch of [{checkedAt:at(10)},{checkedAt:at(12)},{at:at(9)},{netLongQuantity:''},{netShortQuantity:'-1'},{protectedQuantity:'1.5'},{unresolvedOtherSellOrders:'1000001'},{protectionStatus:'BROKER_AUTHENTICATED'},{protectionOrderId:'bad id'},{stopTrigger:'0'}])assert.equal(buildPaperReconciliation(v,reconciliationDraft(11,patch)),null);
+  const recovery=buildPaperRecovery(v,'restart',at(12));assert.ok(recovery);
+  r=ok(appendPositionalPaperBatch(db,principal,id,recovery,now));
+  v=parsePositionalPaperReport(r,id);assert.ok(v);assert.equal(v.latestSnapshotAt,null);
+  assert.equal(buildPaperReconciliation(v,reconciliationDraft(13,{checkedAt:at(12)})),null);
+  const valid=buildPaperReconciliation(v,reconciliationDraft(13));assert.ok(valid);
+  assert.equal(appendPositionalPaperBatch(db,other,id,valid,now).status,'DENIED');
+  r=ok(appendPositionalPaperBatch(db,principal,id,valid,now));
+  assert.equal(appendPositionalPaperBatch(db,principal,id,valid,now).status,'CONFLICT');
+ }finally{db.close();}
+});
+test('structured reconciliation supports explicit post-fill zero position clearance with no capital authority',async()=>{
+ const {parsePositionalPaperReport,buildPaperReconciliation}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'snap',snapshot(r.simulatedScope,10)));r=ok(append(db,r,'q',quote(11)));
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:130,reason:'MANUAL_REVIEW'}));
+  r=ok(append(db,r,'post',quote(13)));
+  r=ok(append(db,r,'fill',{kind:'SIMULATED_EXIT_FILL',at:at(13),requestId:'exit-a',quantity:130,quoteObservedAt:at(13),bid:105}));
+  assert.equal(r.report.status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+  const v=parsePositionalPaperReport(r,id);assert.ok(v);
+  const zero={netLongQuantity:'0',netShortQuantity:'0',protectedQuantity:'0',protectionStatus:'ABSENT',protectionOrderId:'',stopTrigger:''};
+  assert.equal(buildPaperReconciliation(v,reconciliationDraft(14,{...zero,checkedAt:at(13)})),null);
+  const p=buildPaperReconciliation(v,reconciliationDraft(14,zero));assert.ok(p);
+  r=ok(appendPositionalPaperBatch(db,principal,id,p,now));
+  assert.equal(r.report.status,'PAPER_CLOSED_RECONCILED');assert.equal(r.simulatedCashFlow.actualRealizedPnlPaise,null);
+ }finally{db.close();}
+});
+
+
+test('stored premium review handles co-received quote observations and confirms the conservative intermediate bid',()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'broker',snapshot(r.simulatedScope,10)));
+  const first=quote(11,190);first.at=at(12);
+  r=ok(append(db,r,'high-1',first));
+  r=ok(append(db,r,'dip',quote(12,151)));
+  const policy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,
+   minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+  const evaluate=(t:number)=>reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(t),policy},now);
+  const before=evaluate(12);assert.equal(before.status,'OK');if(before.status!=='OK')throw Error('review unavailable');
+  assert.equal(before.review.paperConfirmationCount,0);
+  r=ok(append(db,r,'high-2',quote(13,210)));
+  const after=evaluate(13);assert.equal(after.status,'OK');if(after.status!=='OK')throw Error('review unavailable');
+  assert.equal(after.review.confirmedPeakPremiumGainPoints,51);
+  assert.equal(after.review.hypotheticalTrailAlertPremiumPoints,131);
+  assert.equal(after.review.realizedPnLINR,null);assert.equal(after.orderAuthorized,false);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(13),now)).report.paperRemainingQuantity,130);
+ }finally{db.close();}
+});
+
+
+test('stored premium review retains historical trail breach outside declared session and resets after explicit recovery',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const lateNow=Date.parse(at(362));
+  const add=(eventId:string,event:unknown)=>{r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId,event},lateNow));};
+  add('h1',quote(355,170));add('h2',quote(356,170));add('breach',quote(357,140));add('rebound',quote(359,165));
+  const policy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,
+   minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+  const evaluate=(t:number)=>reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(t),policy},lateNow);
+  const during=evaluate(359);assert.equal(during.status,'OK');if(during.status!=='OK')throw Error('review unavailable');
+  assert.ok(during.review.alerts.includes('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'));
+  assert.ok(!during.review.alerts.includes('TRAIL_BREACH_REVIEW'));
+  assert.ok(parseStoredPremiumReview(during,id,r.revision,r.tailHash,at(359),policy));
+  const closed=evaluate(361);assert.equal(closed.status,'OK');if(closed.status!=='OK')throw Error('review unavailable');
+  assert.equal(closed.markInDeclaredSession,false);assert.equal(closed.review.latestIndicativePnLAfterFeesINR,null);
+  assert.ok(closed.review.alerts.includes('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'));
+  assert.ok(!closed.review.alerts.includes('TRAIL_BREACH_REVIEW'));
+  assert.ok(parseStoredPremiumReview(closed,id,r.revision,r.tailHash,at(361),policy));
+  add('recovery',{kind:'RECOVERY_STARTED',at:at(362)});
+  const reset=evaluate(362);assert.equal(reset.status,'OK');if(reset.status!=='OK')throw Error('review unavailable');
+  assert.ok(!reset.review.alerts.includes('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'));
+  assert.equal(reset.review.hypotheticalTrailAlertPremiumPoints,null);
+  assert.equal(reset.review.realizedPnLINR,null);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(362),lateNow)).report.paperRemainingQuantity,130);
+ }finally{db.close();}
+});

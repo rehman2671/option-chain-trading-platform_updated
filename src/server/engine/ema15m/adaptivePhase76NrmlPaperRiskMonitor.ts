@@ -11,6 +11,7 @@ export type Phase76Alert =
   |'STALE_OR_MISSING_QUOTE_REVIEW'|'BID_DEPTH_UNAVAILABLE_REVIEW'
   |'UNCONFIRMED_PREMIUM_SPIKE_IGNORED'|'PRE_TARGET_GIVEBACK_REVIEW'
   |'OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW'|'TRAIL_BREACH_REVIEW'
+  |'OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'|'OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW'
   |'TARGET_MARK_REVIEW_NOT_EXIT'|'INDICATIVE_LOSS_BUDGET_REVIEW'
   |'EXPIRY_APPROACHING_REVIEW'|'EXPIRY_DAY_REVIEW'
   |'EXPIRY_PASSED_REVIEW';
@@ -162,8 +163,10 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
       return empty('INVALID_PAPER_QUOTE');
     const obs=Date.parse(q.observedAt),recv=Date.parse(q.receivedAt);
     if(obs<entered||obs>recv||recv>now||
-      obs<=prevObserved||recv<=prevReceived)
+      obs<=prevObserved||recv<prevReceived)
       return empty('NONCAUSAL_OR_NONMONOTONIC_PAPER_QUOTE');
+    // Distinct observations can arrive in a single batch at the same receipt clock.
+    // That is causal evidence, but cannot alone satisfy the receipt-time confirmation gap.
     prevObserved=obs;prevReceived=recv;
   }
   const alerts=new Set<Phase76Alert>();
@@ -179,7 +182,7 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
   let pending:{at:number;observed:number;bid:number;day:string}|null=null;
   let armed=false,peak:number|null=null,trail:number|null=null,confirmed=0;
   let previousUsable:{bid:number;day:string}|null=null;
-  let lastGap=false;
+  let lastGap=false,observedTrailBreach=false,observedOvernightGap=false;
   for(const q of input.quotes){
     const bid=q.bestBidPremiumPoints;
     const at=Date.parse(q.receivedAt),observed=Date.parse(q.observedAt);
@@ -197,8 +200,11 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
         pending=null;continue;
       }
       if(!pending){pending={at,observed,bid:bid!,day:quoteDay};continue;}
+      // Keep the lowest eligible bid across the entire confirmation window,
+      // not just its endpoints. An intervening dip limits the confirmed gain.
+      pending.bid=Math.min(pending.bid,bid!);
       if(at-pending.at>=k.minimumConfirmGapSeconds*1000&&observed-pending.observed>=k.minimumConfirmGapSeconds*1000){
-        armed=true;confirmed+=2;peak=Math.min(pending.bid,bid!);pending=null;
+        armed=true;confirmed+=2;peak=pending.bid;pending=null;
         trail=Math.max(p.assumedEntryAskPremiumPoints,
           peak-k.givebackAlertPremiumPoints);
         // Neither isolated high can become the confirmed peak.
@@ -208,18 +214,26 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
       // Never move a paper trail upward from a single thin or transient spike.
       if(bid!<=peak!){pending=null;}
       else if(!pending){pending={at,observed,bid:bid!,day:quoteDay};}
-      else if(at-pending.at>=k.minimumConfirmGapSeconds*1000&&observed-pending.observed>=k.minimumConfirmGapSeconds*1000){
-        const confirmedHigh=Math.min(pending.bid,bid!);
-        if(confirmedHigh>peak!){
-          confirmed+=2;peak=confirmedHigh;
-          trail=Math.max(trail!,peak-k.givebackAlertPremiumPoints);
+      else{
+        pending.bid=Math.min(pending.bid,bid!);
+        if(at-pending.at>=k.minimumConfirmGapSeconds*1000&&observed-pending.observed>=k.minimumConfirmGapSeconds*1000){
+          const confirmedHigh=pending.bid;
+          if(confirmedHigh>peak!){
+            confirmed+=2;peak=confirmedHigh;
+            trail=Math.max(trail!,peak-k.givebackAlertPremiumPoints);
+          }
+          pending=null;
         }
-        pending=null;
       }
     }
-    if(armed&&trail!==null&&bid!<=trail&&
-      previous&&previous.day!==quoteDay&&previous.bid>trail)
-      lastGap=true;
+    // Latch historical *eligible* evidence for this replay window. A rebound
+    // or missing current mark does not erase an observed breach. No fill is inferred.
+    if(armed&&trail!==null&&bid!<=trail){
+      observedTrailBreach=true;
+      if(previous&&previous.day!==quoteDay&&previous.bid>trail){
+        lastGap=true;observedOvernightGap=true;
+      }
+    }
   }
   const last=input.quotes.at(-1);
   const quoteFresh=!!last&&istDay(Date.parse(last.observedAt))===istDay(now)&&now-Date.parse(last.observedAt)<=
@@ -230,6 +244,8 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
   if(!quoteFresh)alerts.add('STALE_OR_MISSING_QUOTE_REVIEW');
   else if(!sufficientDepth)alerts.add('BID_DEPTH_UNAVAILABLE_REVIEW');
   if(pending&&istDay(now)===pending.day&&now-pending.observed<=k.maximumQuoteAgeSeconds*1000)alerts.add('UNCONFIRMED_PREMIUM_SPIKE_IGNORED');
+  if(observedTrailBreach)alerts.add('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW');
+  if(observedOvernightGap)alerts.add('OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW');
   let mark:null|number=null,pnl:null|number=null;
   if(validCurrent&&days>=0){
     const bid=last!.bestBidPremiumPoints!;

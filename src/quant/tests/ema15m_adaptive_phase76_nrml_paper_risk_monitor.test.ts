@@ -220,3 +220,90 @@ it('a repeated higher peak across different days does not ratchet until confirme
  f.quotes.push(quote(240,601,'2026-11-21'));
  assert.equal(review(f).hypotheticalTrailAlertPremiumPoints,220);
 });
+
+
+it('arming uses the lowest eligible intermediate bid rather than only the two endpoints',()=>{
+ const f=setup();f.policy.minimumConfirmGapSeconds=120;
+ f.quotes=[quote(190,898),quote(151,899),quote(210,900)];
+ const r=review(f);safe(r);
+ assert.equal(r.confirmedPeakPremiumGainPoints,51);
+ assert.equal(r.hypotheticalTrailAlertPremiumPoints,131);
+ assert.equal(r.paperConfirmationCount,2);
+ assert.ok(!r.alerts.includes('TARGET_MARK_REVIEW_NOT_EXIT'));
+});
+it('ratchet uses the lowest intermediate higher bid and does not imply a target exit',()=>{
+ const f=setup();f.policy.minimumConfirmGapSeconds=120;
+ f.quotes=[quote(160,892),quote(160,894),quote(250,898),quote(165,899),quote(250,900)];
+ const r=review(f);safe(r);
+ assert.equal(r.confirmedPeakPremiumGainPoints,65);
+ assert.equal(r.hypotheticalTrailAlertPremiumPoints,145);
+ assert.equal(r.paperConfirmationCount,4);
+ assert.ok(!r.alerts.includes('TARGET_MARK_REVIEW_NOT_EXIT'));
+});
+it('below-threshold or thin intermediate evidence cancels an unfinished confirmation',()=>{
+ for(const middle of [quote(149,899),quote(190,899,'2026-11-20',0)]){
+  const f=setup();f.policy.minimumConfirmGapSeconds=120;
+  f.quotes=[quote(190,898),middle,quote(210,900)];
+  const r=review(f);safe(r);assert.equal(r.paperConfirmationCount,0);
+  assert.equal(r.hypotheticalTrailAlertPremiumPoints,null);
+ }
+});
+it('co-received distinct observations are valid but do not independently confirm a trail',()=>{
+ const f=setup();
+ f.quotes=[{...quote(190,898),receivedAt:stamp(899)},quote(151,899)];
+ const a=review(f);safe(a);
+ assert.notEqual(a.status,'INVALID_INPUT');
+ assert.equal(a.paperConfirmationCount,0);
+ assert.equal(a.latestIndicativeBidMarkINR,7550);
+ f.quotes.push(quote(200,900));
+ const b=review(f);safe(b);assert.equal(b.confirmedPeakPremiumGainPoints,51);
+ assert.equal(b.hypotheticalTrailAlertPremiumPoints,131);
+});
+it('duplicate observation or decreasing receipt still rejects a batch',()=>{
+ const f=setup();f.quotes=[quote(190,899),{...quote(190,899),receivedAt:stamp(900)}];
+ invalid(f,'NONCAUSAL_OR_NONMONOTONIC_PAPER_QUOTE');
+ f.quotes=[{...quote(190,897),receivedAt:stamp(900)},quote(190,899)];
+ invalid(f,'NONCAUSAL_OR_NONMONOTONIC_PAPER_QUOTE');
+});
+
+
+it('an eligible intraday breach remains reviewable after the premium recovers above the trail',()=>{
+ const f=setup();f.quotes=[quote(170,895),quote(170,896),quote(140,898),quote(165,900)];
+ const r=review(f);safe(r);
+ assert.equal(r.hypotheticalTrailAlertPremiumPoints,150);
+ assert.equal(r.latestIndicativeBidMarkINR,8250);
+ assert.ok(r.alerts.includes('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'));
+ assert.ok(!r.alerts.includes('TRAIL_BREACH_REVIEW'));
+ assert.ok(!r.alerts.includes('OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW'));
+ assert.equal(r.status,'PAPER_REVIEW_REQUIRED');
+});
+it('an eligible overnight gap remains reviewable after recovery without implying a current breach',()=>{
+ const f=setup();f.evaluationAt=stamp(602,'2026-11-21');
+ f.quotes=[quote(170,898),quote(170,899),quote(120,600,'2026-11-21'),quote(165,602,'2026-11-21')];
+ const r=review(f);safe(r);
+ assert.ok(r.alerts.includes('OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW'));
+ assert.ok(r.alerts.includes('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'));
+ assert.ok(!r.alerts.includes('OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW'));
+ assert.ok(!r.alerts.includes('TRAIL_BREACH_REVIEW'));
+ assert.equal(r.status,'PAPER_REVIEW_REQUIRED');
+});
+it('historical breach survives unavailable and stale current marks without manufacturing PnL',()=>{
+ for(const last of [quote(null,900),quote(165,899)]){
+  const f=setup();f.evaluationAt=stamp(910);
+  f.quotes=[quote(170,895),quote(170,896),quote(140,898),last];
+  const r=review(f);safe(r);
+  assert.ok(r.alerts.includes('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'));
+  assert.ok(r.alerts.includes('STALE_OR_MISSING_QUOTE_REVIEW'));
+  assert.ok(!r.alerts.includes('TRAIL_BREACH_REVIEW'));
+  assert.equal(r.latestIndicativePnLAfterFeesINR,null);
+ }
+});
+it('thin and late-delivered observations cannot create a historical trail or overnight gap breach',()=>{
+ const f=setup();f.evaluationAt=stamp(607,'2026-11-21');
+ f.quotes=[quote(170,898),quote(170,899),quote(100,600,'2026-11-21',0),
+  {...quote(100,601,'2026-11-21'),receivedAt:stamp(607,'2026-11-21')}];
+ const r=review(f);safe(r);
+ assert.ok(!r.alerts.includes('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'));
+ assert.ok(!r.alerts.includes('OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW'));
+ assert.equal(r.latestIndicativePnLAfterFeesINR,null);
+});
