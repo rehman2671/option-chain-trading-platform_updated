@@ -121,6 +121,49 @@ function recordExcursion(a:ExcursionAccumulator,ask:number,after:Quote[],policy:
  if(favorable>=policy.armingGainPremiumPoints)a.arm++;
  if(favorable>=policy.targetAlertPremiumPoints)a.target++;
 }
+/** Separately frozen chronological comparison; no policy fitting or selection. */
+export interface Phase79ChronologicalPolicy{
+ source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON';
+ testStartDate:string;outcomeThroughDate:string;embargoCalendarDays:number;
+ minimumObservedPairs:number;minimumDistinctDecisionDates:number;minimumCoveragePercent:number;
+}
+export interface Phase79ChronologicalRequest{policy:Phase79ChronologicalPolicy;expectedPolicySha256:string}
+export type Phase79ChronologicalCohort='TRAIN'|'TEST'|'PURGED_OVERLAP'|'OUTCOME_AFTER_CUTOFF';
+export function classifyPhase79ChronologicalPair(decisionDate:string,expiry:string,p:Phase79ChronologicalPolicy):Phase79ChronologicalCohort{
+ const cutoff=Date.parse(p.testStartDate+'T00:00:00Z')-p.embargoCalendarDays*86400000;
+ if(decisionDate<p.testStartDate)return Date.parse(expiry+'T00:00:00Z')<cutoff?'TRAIN':'PURGED_OVERLAP';
+ return expiry<=p.outcomeThroughDate?'TEST':'OUTCOME_AFTER_CUTOFF';
+}
+export interface Phase79ChronologicalCell{
+ claimedRegime:string;horizon:Phase79Horizon;side:Phase79Side;
+ train:Phase79ExcursionSummary;test:Phase79ExcursionSummary;
+ purgedOverlapPairs:number;outcomeAfterCutoffPairs:number;
+ status:'INSUFFICIENT_EVIDENCE'|'DESCRIPTIVE_SAMPLE_MINIMA_MET';
+}
+export interface Phase79ChronologicalReport{
+ policy:Phase79ChronologicalPolicy;policySha256:string;
+ train:Phase79ExcursionSummary;test:Phase79ExcursionSummary;
+ purgedOverlapPairs:number;outcomeAfterCutoffPairs:number;
+ status:'INSUFFICIENT_EVIDENCE'|'DESCRIPTIVE_SAMPLE_MINIMA_MET';
+ cells:Phase79ChronologicalCell[];
+ actualUntouchedOosVerified:false;policyOptimizationAuthorized:false;executionAuthorized:false;
+}
+type ChronologicalAccumulator={train:ExcursionAccumulator;test:ExcursionAccumulator;trainCount:number;testCount:number;purgedOverlapPairs:number;outcomeAfterCutoffPairs:number};
+const emptyChronological=():ChronologicalAccumulator=>({train:emptyExcursion(),test:emptyExcursion(),trainCount:0,testCount:0,purgedOverlapPairs:0,outcomeAfterCutoffPairs:0});
+function validChronologicalRequest(r:Phase79ChronologicalRequest):boolean{
+ const p=r?.policy;
+ return !!p&&Object.keys(r).length===2&&Object.keys(p).length===7&&p.source==='PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON'&&
+ day(p.testStartDate)&&day(p.outcomeThroughDate)&&p.testStartDate<=p.outcomeThroughDate&&
+ integer(p.embargoCalendarDays,0,90)&&integer(p.minimumObservedPairs,1,1000000)&&integer(p.minimumDistinctDecisionDates,1,1000)&&
+ finite(p.minimumCoveragePercent,1,100)&&SHA.test(r.expectedPolicySha256)&&hashPhase79Object(p)===r.expectedPolicySha256;
+}
+function finishChronological(a:ChronologicalAccumulator,p:Phase79ChronologicalPolicy){
+ const train=summarizeExcursion(a.train,a.trainCount),test=summarizeExcursion(a.test,a.testCount);
+ const ready=(x:Phase79ExcursionSummary)=>x.observedPostDecisionBidPairs>=p.minimumObservedPairs&&x.distinctObservedDecisionDates>=p.minimumDistinctDecisionDates&&x.originalEntryClaimedPairs>0&&
+  100*x.observedPostDecisionBidPairs>=p.minimumCoveragePercent*x.originalEntryClaimedPairs;
+ return {train,test,purgedOverlapPairs:a.purgedOverlapPairs,outcomeAfterCutoffPairs:a.outcomeAfterCutoffPairs,
+  status:ready(train)&&ready(test)?'DESCRIPTIVE_SAMPLE_MINIMA_MET' as const:'INSUFFICIENT_EVIDENCE' as const};
+}
 export interface Phase79Cell{
   quotedExcursion:Phase79ExcursionSummary;
   claimedRegime:string;
@@ -193,6 +236,7 @@ export interface Phase79Report{
   executionAuthorized:false;
   productionSafe:false;
   quotedExcursion:Phase79ExcursionSummary;
+  chronologicalComparison:Phase79ChronologicalReport|null;
   cells:Phase79Cell[];
   externalEvidenceRequired:string[];
 }
@@ -280,7 +324,7 @@ function blank():Phase79Report{
     bestContractOrHorizonAuthorized:false,
     existingMis1515Unchanged:true,forced1515PositionalExit:false,
     nativeOrderInstruction:null,executionAuthorized:false,productionSafe:false,
-    quotedExcursion:summarizeExcursion(emptyExcursion()),cells:[],externalEvidenceRequired:need
+    quotedExcursion:summarizeExcursion(emptyExcursion()),chronologicalComparison:null,cells:[],externalEvidenceRequired:need
   };
 }
 function fail(reason:string,status:Phase79Report['status']='INVALID_EVIDENCE'):
@@ -330,8 +374,9 @@ const interveningCandidateWeekdays=(from:string,to:string):number=>
     Number(isCalendarWeekday(from))-Number(isCalendarWeekday(to)));
 /** All returned marks are observed operator-claimed quotes, never fills. */
 export function auditPhase79OriginalPremiumPathCoverage(
-  input:Phase79Input,pins:Phase79Pins
+  input:Phase79Input,pins:Phase79Pins,comparison?:Phase79ChronologicalRequest
 ):Phase79Report{
+  if(comparison!==undefined&&!validChronologicalRequest(comparison))return fail('PHASE79_CHRONOLOGICAL_POLICY_OR_PIN_INVALID');
   if(!input||input.schemaVersion!=='PHASE79_OFFLINE_ALL_ORIGINAL_LISTED_PREMIUM_PATH_V1'||
     input.source!=='PRIVATE_OPERATOR_SUPPLIED_NATIVE_OPTION_L1_NOT_AUTHENTICATED'||
     !['SYNTHETIC_FIXTURE','UNVERIFIED_EXTERNAL_SOURCE_CANDIDATE']
@@ -469,6 +514,7 @@ export function auditPhase79OriginalPremiumPathCoverage(
   const groups=new Map<string,Phase79Cell>();
   const excursionByGroup=new Map<string,ExcursionAccumulator>();
   const allExcursions=emptyExcursion();
+  const chronological=emptyChronological(),chronologicalGroups=new Map<string,ChronologicalAccumulator>();
   const originalPairs=new Set<string>(),decisionDates=new Set<string>();
   // A source instrument token is one immutable option contract across ALL
   // original decisions. Otherwise two tenors/sides/strikes could silently
@@ -563,6 +609,7 @@ export function auditPhase79OriginalPremiumPathCoverage(
           historicalMarketOriginAuthenticated:false,
           selectedBestContractOrHorizon:false};
         groups.set(g,cell);excursionByGroup.set(g,emptyExcursion());
+        if(comparison)chronologicalGroups.set(g,emptyChronological());
       }
       total++;cell.originalListedPairs++;
       const noEntry=d.originalEntryDisposition==='NO_ENTRY';
@@ -581,6 +628,12 @@ export function auditPhase79OriginalPremiumPathCoverage(
         latestDecisionQuote.ask>0&&
         latestDecisionQuote.askQty>=p.minBestBidAndAskDepthLots*c.lotSize?
         latestDecisionQuote:undefined;
+      const cohort=comparison&&!noEntry?classifyPhase79ChronologicalPair(d.sessionDate,c.expiry,comparison.policy):null;
+      const cohortAccumulators=cohort?[chronological,chronologicalGroups.get(g)!]:[];
+      for(const a of cohortAccumulators){
+        if(cohort==='TRAIN')a.trainCount++;else if(cohort==='TEST')a.testCount++;
+        else if(cohort==='PURGED_OVERLAP')a.purgedOverlapPairs++;else a.outcomeAfterCutoffPairs++;
+      }
       // An original NO_ENTRY is never a purchased option, even with good quotes.
       if(!noEntry){
         if(!entry){missingAsk++;cell.entryClaimedPairsMissingCausalQuotedAsk++;}
@@ -645,6 +698,9 @@ export function auditPhase79OriginalPremiumPathCoverage(
           // missing marks never become zero-return observations.
           recordExcursion(allExcursions,entry.ask,after,p,d.sessionDate);
           recordExcursion(excursionByGroup.get(g)!,entry.ask,after,p,d.sessionDate);
+          for(const a of cohortAccumulators){
+            if(cohort==='TRAIN'||cohort==='TEST')recordExcursion(cohort==='TRAIN'?a.train:a.test,entry.ask,after,p,d.sessionDate);
+          }
           if(sawIlliquidBid){
             illiquidBidPairs++;
             cell.entryClaimedPairsWithObservedIlliquidBidUpdate++;
@@ -824,6 +880,9 @@ export function auditPhase79OriginalPremiumPathCoverage(
     originalPairsWithPotentialUndeclaredWeekdays:weekdayGapPairs,
     potentialUndeclaredWeekdayObservations:weekdayGapObservations,
     quotedExcursion:summarizeExcursion(allExcursions,entries),
+    chronologicalComparison:comparison?{policy:{...comparison.policy},policySha256:comparison.expectedPolicySha256,...finishChronological(chronological,comparison.policy),
+      cells:[...groups.entries()].map(([key,cell])=>({claimedRegime:cell.claimedRegime,horizon:cell.horizon,side:cell.side,...finishChronological(chronologicalGroups.get(key)!,comparison.policy)})).sort((a,b)=>JSON.stringify([a.claimedRegime,a.horizon,a.side]).localeCompare(JSON.stringify([b.claimedRegime,b.horizon,b.side]))),
+      actualUntouchedOosVerified:false,policyOptimizationAuthorized:false,executionAuthorized:false}:null,
     cells:[...groups.values()].sort((a,b)=>
       JSON.stringify([a.claimedRegime,a.horizon,a.side])
         .localeCompare(JSON.stringify([b.claimedRegime,b.horizon,b.side])))
