@@ -1113,3 +1113,33 @@ describe('observed excursion distributions and missing-evidence sensitivity',()=
   }
  });
 });
+
+
+describe('separately pinned chronological excursion comparison',()=>{
+ const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',outcomeThroughDate:'2027-01-15',embargoCalendarDays:0,minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+ it('preserves original cohort, excludes no-entry, withholds readiness without training evidence',()=>{
+  const f=fixture();const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,{policy,expectedPolicySha256:hashPhase79Object(policy)});
+  neverTrades(r);const x=r.chronologicalComparison;assert.ok(x);assert.equal(x.status,'INSUFFICIENT_EVIDENCE');
+  assert.equal(x.train.originalEntryClaimedPairs,0);assert.equal(x.test.originalEntryClaimedPairs,8);
+  assert.equal(x.test.observedPostDecisionBidPairs,8);assert.equal(x.purgedOverlapPairs,0);
+  assert.equal(x.actualUntouchedOosVerified,false);assert.equal(x.policyOptimizationAuthorized,false);
+  assert.equal(x.cells.reduce((n,c)=>n+c.test.originalEntryClaimedPairs,0),8);
+ });
+ it('purges overlapping expiry outcomes and excludes test outcomes extending beyond cutoff',()=>{
+  const f=fixture();const p={...policy,testStartDate:'2026-11-21'};
+  const x=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,{policy:p,expectedPolicySha256:hashPhase79Object(p)}).chronologicalComparison;
+  assert.ok(x);assert.equal(x.purgedOverlapPairs,8);assert.equal(x.train.originalEntryClaimedPairs,0);assert.equal(x.test.originalEntryClaimedPairs,0);
+  const short={...policy,outcomeThroughDate:'2026-11-27'};
+  const y=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,{policy:short,expectedPolicySha256:hashPhase79Object(short)}).chronologicalComparison;
+  assert.ok(y);assert.equal(y.test.originalEntryClaimedPairs,2);assert.equal(y.outcomeAfterCutoffPairs,6);
+ });
+ it('rejects changed split pins and applies conservative expiry-date embargo',async()=>{
+  const {classifyPhase79ChronologicalPair}=await import('../../server/engine/ema15m/adaptivePhase79OriginalPremiumPathCoverage.js');
+  const f=fixture();const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,{policy:{...policy,embargoCalendarDays:2},expectedPolicySha256:hashPhase79Object(policy)});
+  assert.equal(r.status,'INVALID_EVIDENCE');assert.equal(r.chronologicalComparison,null);
+  const p={...policy,testStartDate:'2026-12-01',embargoCalendarDays:2};
+  assert.equal(classifyPhase79ChronologicalPair('2026-11-20','2026-11-28',p),'TRAIN');
+  assert.equal(classifyPhase79ChronologicalPair('2026-11-20','2026-11-29',p),'PURGED_OVERLAP');
+  assert.equal(classifyPhase79ChronologicalPair('2026-12-01','2026-12-08',p),'TEST');
+ });
+});
