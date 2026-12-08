@@ -437,3 +437,39 @@ test('stored premium browser parser refuses execution authority and contradictor
   for(const bad of [{...raw,orderAuthorized:true},{...raw,markInDeclaredSession:false},{...raw,review:{...raw.review,liveExecutionAuthorized:true}},{...raw,review:{...raw.review,realizedPnLINR:10}},{...raw,review:{...raw.review,alerts:['UNKNOWN_ALERT']}}])assert.equal(parse(bad),null);
  }finally{db.close();}
 });
+
+const explicitPremiumPolicy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+test('structured positional premium policy requires every explicit input and rejects invalid bounds',async()=>{
+ const {parsePaperPremiumPolicyFields,validPaperPremiumPolicy,premiumPolicyFields}=await import('../../lib/paperPremiumPolicy.js');
+ const fields=Object.fromEntries(premiumPolicyFields.map(f=>[f.key,String(explicitPremiumPolicy[f.key])]));
+ assert.deepEqual(parsePaperPremiumPolicyFields(fields),explicitPremiumPolicy);
+ for(const patch of [{armGainPremiumPoints:''},{givebackAlertPremiumPoints:'50'},{targetAlertPremiumPoints:'49'},{minimumConfirmGapSeconds:'0'},{maximumQuoteAgeSeconds:'1.5'},{maximumPaidDebitPlusFeesINR:'Infinity'},{expiryReviewCalendarDays:'31'},{maximumIndicativeLossINR:'1e3'}])
+  assert.equal(parsePaperPremiumPolicyFields({...fields,...patch}),null);
+ assert.equal(validPaperPremiumPolicy({...explicitPremiumPolicy,extra:true}),false);
+});
+test('stored premium review exposes closed-session reason and historical trail without current mark',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'high1',quote(11,160)));r=ok(append(db,r,'high2',quote(12,160)));
+  const close='2026-11-25T15:30:00+05:30';
+  const raw=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:close,policy:explicitPremiumPolicy},Date.parse(close));
+  const view=parseStoredPremiumReview(raw,id,r.revision,r.tailHash,close,explicitPremiumPolicy);
+  assert.ok(view);assert.equal(view.mark,null);assert.equal(view.pnl,null);assert.equal(view.trail,140);assert.equal(view.confirmationCount,2);
+  assert.equal(view.markInDeclaredSession,false);assert.ok(view.reasonCodes.includes('CURRENT_MARK_OUTSIDE_DECLARED_SESSION_OR_UNAVAILABLE'));
+ }finally{db.close();}
+});
+test('stored premium review parser rejects missing provenance, inconsistent confirmation counts and status',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'high1',quote(11,160)));r=ok(append(db,r,'high2',quote(12,160)));
+  const raw=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(12),policy:explicitPremiumPolicy},now);
+  assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('unavailable');
+  const parse=(v:unknown)=>parseStoredPremiumReview(v,id,r.revision,r.tailHash,at(12),explicitPremiumPolicy);
+  assert.ok(parse(raw));
+  for(const patch of [{reasonCodes:[]},{paperConfirmationCount:1},{paperConfirmationCount:0},{hypotheticalTrailAlertPremiumPoints:null},{existingMisIntradaySquareOffUnchanged:false},{daysUntilClaimedExpiryIST:1.5},{latestIndicativeBidMarkINR:-1},{assumedPaidDebitPlusFeesINR:1},{reasonCodes:[...raw.review.reasonCodes,'CURRENT_MARK_OUTSIDE_DECLARED_SESSION_OR_UNAVAILABLE']}])
+   assert.equal(parse({...raw,review:{...raw.review,...patch}}),null);
+  assert.equal(parse({...raw,lifecycleStatus:'INVALID_JOURNAL'}),null);
+ }finally{db.close();}
+});

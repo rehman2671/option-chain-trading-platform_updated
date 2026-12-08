@@ -1,3 +1,4 @@
+import {validPaperPremiumPolicy} from '../../../lib/paperPremiumPolicy.js';
 /**
  * Phase76: deterministic OFFLINE, PAPER-ONLY NRML positional risk review.
  * Does not place/modify/cancel orders, infer fills, select contracts or roll
@@ -136,19 +137,7 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
     !finite(p.assumedEntryAskPremiumPoints,0.01,100000)||
     !finite(p.assumedNonRecoverableFeesINR,0,100000))
     return empty('INVALID_HYPOTHETICAL_POSITION');
-  if(k.source!=='PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP'||
-    !finite(k.armGainPremiumPoints,0.01,100000)||
-    !finite(k.givebackAlertPremiumPoints,0.01,100000)||
-    !finite(k.targetAlertPremiumPoints,0.01,100000)||
-    !(k.givebackAlertPremiumPoints<k.armGainPremiumPoints&&
-      k.armGainPremiumPoints<k.targetAlertPremiumPoints)||
-    !integer(k.minimumConfirmGapSeconds,1,86400)||
-    !integer(k.minimumBidDepthLotsForIndicativeMark,1,1000)||
-    !integer(k.maximumQuoteAgeSeconds,1,86400)||
-    !finite(k.maximumPaidDebitPlusFeesINR,1,1e10)||
-    !finite(k.maximumIndicativeLossINR,1,1e10)||
-    !integer(k.expiryReviewCalendarDays,1,30))
-    return empty('INVALID_PAPER_ALERT_POLICY');
+  if(!validPaperPremiumPolicy(k))return empty('INVALID_PAPER_ALERT_POLICY');
   const qty=p.lotSize*p.lots;
   const paid=qty*p.assumedEntryAskPremiumPoints+p.assumedNonRecoverableFeesINR;
   if(!Number.isSafeInteger(qty)||!Number.isFinite(paid)||paid>1e11)
