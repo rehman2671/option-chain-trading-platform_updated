@@ -292,7 +292,7 @@ export function replayAdaptivePositionalPaperJournal(
         break;
       }
       case 'RECOVERY_STARTED':
-        lastRestart=t;snapshot=null;quote=null;break;
+        lastRestart=t;snapshot=null;quote=null;firstUnconsumedPostRequestQuoteTime=null;break;
       case 'MOCK_BROKER_SNAPSHOT':{
         if(!position){errors.push('SNAPSHOT_WITHOUT_PAPER_POSITION');break;}
         const s=event.snapshot,st=ts(s?.checkedAt);
@@ -335,7 +335,7 @@ export function replayAdaptivePositionalPaperJournal(
             errors.push('OPTION_L1_OUTSIDE_DECLARED_SESSION');break;
           }
         }
-        if(request&&qt>request.at&&qt>filledQuoteTime&&
+        if(request&&qt>request.at&&qt>filledQuoteTime&&qt>lastFillAt&&qt>lastRestart&&
            firstUnconsumedPostRequestQuoteTime===null)
           firstUnconsumedPostRequestQuoteTime=qt;
         quote=q;break;
@@ -380,6 +380,7 @@ export function replayAdaptivePositionalPaperJournal(
            !positive(event.bid)||Math.abs(event.bid-quote.bid)>1e-8||
            ts(quote.observedAt)<=request.at||
            ts(quote.observedAt)<=filledQuoteTime||
+           ts(quote.observedAt)<=lastFillAt||ts(quote.observedAt)<=lastRestart||
            t<ts(quote.observedAt)||
            t-ts(quote.observedAt)>policy.maxSimulatedFillDelaySeconds*1000||
            event.quantity>quote.bidQty){
@@ -423,14 +424,15 @@ export function replayAdaptivePositionalPaperJournal(
   const reasons:string[]=[];
   const calendar=sessionAudit(declaredSessions,evalAt,p.expiry);
   if(!calendar.valid)reasons.push(calendar.reason!);
-  const brokerFresh=!!s&&ts(s.checkedAt)>lastFillAt&&evalAt-ts(s.checkedAt)<=
+  const brokerFresh=!!s&&ts(s.checkedAt)>lastFillAt&&ts(s.checkedAt)>lastRestart&&evalAt-ts(s.checkedAt)<=
     policy.maxSnapshotAgeMinutes*MS_MIN;
   const currentWindow=calendar.valid?activeDeclaredWindow(declaredSessions,evalAt,p.expiry):null;
   const expiryWindow=calendar.valid?declaredSessions.find(x=>x.sessionDate===p.expiry):undefined;
   const expiryEnded=!!expiryWindow&&evalAt>=ts(expiryWindow.closeAt);
-  const quoteFresh=!!q&&!!currentWindow&&ts(q.observedAt)>=ts(currentWindow.openAt)&&
+  const quoteAfterBoundary=!!q&&ts(q.observedAt)>lastFillAt&&ts(q.observedAt)>lastRestart;
+  const quoteFresh=!!q&&quoteAfterBoundary&&!!currentWindow&&ts(q.observedAt)>=ts(currentWindow.openAt)&&
     evalAt-ts(q.observedAt)<=policy.maxQuoteAgeMinutes*MS_MIN;
-  const fullBidDepth=!!q&&q.bidQty>=p.remaining;
+  const fullBidDepth=!!q&&quoteAfterBoundary&&q.bidQty>=p.remaining;
   const recovered=!!s&&ts(s.checkedAt)>lastRestart&&brokerFresh;
   if(!brokerFresh)reasons.push('MOCK_BROKER_RECONCILIATION_MISSING_OR_STALE');
   if(!quoteFresh&&p.remaining>0)reasons.push('OPTION_BID_MISSING_OR_STALE');
@@ -453,6 +455,20 @@ export function replayAdaptivePositionalPaperJournal(
     reasons.push('SIMULATED_OVERNIGHT_STRESSED_LOSS_LIMIT_EXCEEDED');
   if(calendar.valid&&calendar.remaining<=policy.minDeclaredSessionsBeforeExpiry)
     reasons.push('EXPIRY_TRADING_SESSIONS_NEAR_OR_PASSED');
+  // A pending operator review is not a fill-ready request. Do not choose a
+  // more favorable later quote when the first eligible observation was missed.
+  if(request){
+    const first=firstUnconsumedPostRequestQuoteTime;
+    if(first===null)reasons.push('EXIT_REVIEW_AWAITING_FIRST_ELIGIBLE_QUOTE');
+    else if(evalAt-first>policy.maxSimulatedFillDelaySeconds*1000||
+      evalAt-first>policy.maxQuoteAgeMinutes*MS_MIN||
+      !currentWindow||first<ts(currentWindow.openAt))
+      reasons.push('EXIT_REVIEW_FIRST_QUOTE_EXPIRED');
+    else if(!q||ts(q.observedAt)!==first)
+      reasons.push('EXIT_REVIEW_FIRST_QUOTE_SUPERSEDED');
+    else if(!fullBidDepth)
+      reasons.push('EXIT_REVIEW_FIRST_QUOTE_DEPTH_INSUFFICIENT');
+  }
   const result:PaperReconciliationReport={
     ...base,errors:[],reasons,
     paperRemainingQuantity:p.remaining,openExitRequestQuantity:request?.remaining??0,
@@ -466,11 +482,13 @@ export function replayAdaptivePositionalPaperJournal(
   // After a paper close we still need another fresh mock broker snapshot
   // confirming 0 quantity and no active/pending SELL before calling CLOSED.
   if(p.remaining===0){
-    const clean=brokerFresh&&s?.netLongQuantity===0&&s?.netShortQuantity===0&&
+    // Clearance is based on the capture clock relative to the last fill and
+    // recovery, not the receipt clock of the latest unrelated journal event.
+    // A delayed but fresh zero-position snapshot is valid fixture evidence.
+    const clean=calendar.valid&&brokerFresh&&s?.netLongQuantity===0&&s?.netShortQuantity===0&&
       s?.unresolvedOtherSellOrders===0&&
       ['ABSENT','CANCELLED','FILLED','REJECTED'].includes(s?.protectionStatus??'')&&
-      s?.protectedQuantity===0&&
-      ts(s.checkedAt)>=priorTime;
+      s?.protectedQuantity===0;
     return{...result,status:clean?'PAPER_CLOSED_RECONCILED':
       'PAPER_CLOSED_PENDING_RECONCILIATION',
       reasons:clean?[]:[...reasons,'POST_EXIT_SIMULATED_BROKER_CLEARANCE_REQUIRED']};

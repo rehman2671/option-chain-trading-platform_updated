@@ -3,11 +3,21 @@ import {apiFetch} from '../lib/api.js';
 import {NativePaperObservationPanel} from './NativePaperObservationPanel.js';
 import {StoredPremiumReviewPanel} from './StoredPremiumReviewPanel.js';
 type Item={scenarioId:string;revision?:number;horizon?:string;optionType?:string;status:string};
-type Report={pendingExitReviewId:string|null;horizon:string;optionType:string;revision:number;tailHash:string;simulatedScope:string;cashFlow:{gross:number;proceeds:number;remainingCost:number}|null;status:string;paperRemainingQuantity:number;openExitRequestQuantity:number;simulatedStressedLossINR:number|null;reasons:string[]};
+type Report={lotSize:number;latestEventAt:string;pendingExitReviewId:string|null;horizon:string;optionType:string;revision:number;tailHash:string;simulatedScope:string;cashFlow:{gross:number;proceeds:number;remainingCost:number}|null;status:string;paperRemainingQuantity:number;openExitRequestQuantity:number;simulatedStressedLossINR:number|null;reasons:string[]};
 const object=(x:unknown):x is Record<string,any>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const safe=(x:unknown)=>object(x)&&x.mode==='OFFLINE_PAPER_ONLY'&&x.orderAuthorized===false&&x.liveExecutionAuthorized===false&&x.brokerAuthenticated===false&&x.status==='OK';
 const identifier=(x:unknown):x is string=>typeof x==='string'&&/^[A-Za-z0-9:_-]{1,128}$/.test(x);
 const qty=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x)&&x>=0;
+// Match the durable adapter's explicit, round-tripped civil timestamp checks.
+function eventClock(v:unknown):number{
+ if(typeof v!=='string'||v.length>40)return NaN;
+ const m=/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,3}))?(Z|([+-])(\d\d):(\d\d))$/.exec(v);
+ if(!m)return NaN;
+ const t=Date.parse(v),h=Number(m[5]??0),min=Number(m[6]??0);
+ if(!Number.isFinite(t)||t<946684800000||t>=4102444800000||h>14||min>59||(h===14&&min!==0))return NaN;
+ const offset=m[3]==='Z'?0:(m[4]==='+'?1:-1)*(h*60+min);
+ return new Date(t+offset*60000).toISOString().slice(0,23)===m[1]+'.'+(m[2]??'').padEnd(3,'0')?t:NaN;
+}
 export function parsePositionalPaperList(raw:unknown):Item[]|null{
  if(!safe(raw)||!object(raw)||!Array.isArray(raw.items)||raw.items.length>100)return null;
  const items:Item[]=[],seen=new Set<string>();
@@ -85,11 +95,39 @@ export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
   !qty(r.paperRemainingQuantity)||!qty(r.openExitRequestQuantity)||
   !(r.simulatedStressedLossINR===null||typeof r.simulatedStressedLossINR==='number'&&Number.isFinite(r.simulatedStressedLossINR)&&r.simulatedStressedLossINR>=0)||
   !Array.isArray(r.reasons)||r.reasons.length>30||r.reasons.some((v:unknown)=>!identifier(v)))return null;
- if(r.openExitRequestQuantity>r.paperRemainingQuantity)return null;
+ // Bind actionable lot quantities and timestamps to the displayed journal revision.
+ const journal=raw.journal;
+ if(!object(journal)||journal.schemaVersion!=='ADAPTIVE_POSITIONAL_PAPER_JOURNAL_V1'||journal.mode!=='OFFLINE_PAPER_ONLY'||
+  !Array.isArray(journal.entries)||journal.entries.length!==raw.revision)return null;
+ const first=journal.entries[0],last=journal.entries[journal.entries.length-1];
+ if(!object(first)||!object(first.event)||first.sequence!==1||first.event.kind!=='OPEN_PAPER_NRML'||
+  first.event.positionId!==id||first.event.accountScopeId!==raw.simulatedScope||!qty(first.event.lotSize)||first.event.lotSize<1||first.event.lotSize>10000||
+  !qty(first.event.quantity)||first.event.quantity<1||first.event.quantity>1000000||first.event.quantity%first.event.lotSize!==0||
+  !object(last)||!object(last.event)||last.sequence!==raw.revision||last.hash!==raw.tailHash||r.journalTailHash!==raw.tailHash||
+  !Number.isFinite(eventClock(first.event.at))||!Number.isFinite(eventClock(last.event.at))||eventClock(last.event.at)<eventClock(first.event.at))return null;
+ const lotSize=first.event.lotSize,latestEventAt=last.event.at;
+ if(r.openExitRequestQuantity>r.paperRemainingQuantity||r.paperRemainingQuantity>first.event.quantity||
+  r.paperRemainingQuantity%lotSize!==0||r.openExitRequestQuantity%lotSize!==0||
+  r.status.startsWith('PAPER_CLOSED_')!==(r.paperRemainingQuantity===0)||
+  (['PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'].includes(r.status)&&r.openExitRequestQuantity===0))return null;
  const pendingExitReviewId=raw.pendingExitReviewId===undefined?null:raw.pendingExitReviewId;
  if(pendingExitReviewId!==null&&(!identifier(pendingExitReviewId)||r.openExitRequestQuantity===0))return null;
  if(raw.pendingExitReviewId===null&&r.openExitRequestQuantity>0)return null;
- return {pendingExitReviewId,horizon:raw.horizon,optionType:raw.optionType,revision:raw.revision,tailHash:raw.tailHash,simulatedScope:raw.simulatedScope,cashFlow:cash?{gross:cash.simulatedGrossClosedPnlPaise,proceeds:cash.simulatedExitProceedsPaise,remainingCost:cash.remainingPremiumCostPaise}:null,status:r.status,paperRemainingQuantity:r.paperRemainingQuantity,openExitRequestQuantity:r.openExitRequestQuantity,simulatedStressedLossINR:r.simulatedStressedLossINR,reasons:r.reasons};
+ return {lotSize,latestEventAt,pendingExitReviewId,horizon:raw.horizon,optionType:raw.optionType,revision:raw.revision,tailHash:raw.tailHash,simulatedScope:raw.simulatedScope,cashFlow:cash?{gross:cash.simulatedGrossClosedPnlPaise,proceeds:cash.simulatedExitProceedsPaise,remainingCost:cash.remainingPremiumCostPaise}:null,status:r.status,paperRemainingQuantity:r.paperRemainingQuantity,openExitRequestQuantity:r.openExitRequestQuantity,simulatedStressedLossINR:r.simulatedStressedLossINR,reasons:r.reasons};
+}
+export function paperExitQuoteBlocked(report:Report){
+ return report.reasons.some(reason=>reason.startsWith('EXIT_REVIEW_FIRST_QUOTE_')||reason==='EXIT_REVIEW_AWAITING_FIRST_ELIGIBLE_QUOTE');
+}
+const paperReviewReasons=['MANUAL_REVIEW','STOP_REVIEW','TARGET_REVIEW','GIVEBACK_REVIEW','EXPIRY_REVIEW','OVERNIGHT_GAP_REVIEW'] as const;
+/** Creates only an operator intent; no price, fill or broker instruction. */
+export function buildPaperExitReview(report:Report,eventId:string,requestId:string,at:string,quantityText:string,reason:string){
+ if(report.pendingExitReviewId!==null||report.openExitRequestQuantity!==0||!qty(report.paperRemainingQuantity)||report.paperRemainingQuantity===0||
+  !qty(report.lotSize)||report.lotSize<1||!identifier(eventId)||!identifier(requestId)||
+  !paperReviewReasons.some(r=>r===reason)||!/^\d{1,7}$/.test(quantityText)||
+  !Number.isFinite(eventClock(at))||!Number.isFinite(eventClock(report.latestEventAt))||eventClock(at)<eventClock(report.latestEventAt))return null;
+ const quantity=Number(quantityText);
+ if(!qty(quantity)||quantity===0||quantity>report.paperRemainingQuantity||quantity%report.lotSize!==0)return null;
+ return {expectedRevision:report.revision,expectedTailHash:report.tailHash,events:[{eventId,event:{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at,requestId,quantity,reason}}]};
 }
 /** Build one explicit paper withdrawal against the displayed revision, never a broker cancellation. */
 export function buildPaperWithdrawal(report:Report,eventId:string,at:string,reason:'OPERATOR_WITHDRAWN'|'STALE_REVIEW'){
@@ -107,11 +145,13 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
  const mutation=useRef<AbortController|null>(null);
  const [busy,setBusy]=useState(false),[newId,setNewId]=useState(''),[createJson,setCreateJson]=useState(''),[eventJson,setEventJson]=useState(''),[fillAt,setFillAt]=useState(''),[fillId,setFillId]=useState('');
  const [withdrawId,setWithdrawId]=useState(''),[withdrawAt,setWithdrawAt]=useState(''),[withdrawReason,setWithdrawReason]=useState<'OPERATOR_WITHDRAWN'|'STALE_REVIEW'>('OPERATOR_WITHDRAWN');
+ const [reviewEventId,setReviewEventId]=useState(''),[reviewId,setReviewId]=useState(''),[reviewAt,setReviewAt]=useState(''),[reviewQty,setReviewQty]=useState(''),[reviewReason,setReviewReason]=useState('MANUAL_REVIEW');
+ const resetReview=()=>{setReviewEventId('');setReviewId('');setReviewAt('');setReviewQty('');setReviewReason('MANUAL_REVIEW');};
  const [notice,setNotice]=useState('');
  const [entryMode,setEntryMode]=useState<'manual'|'adaptive'>('manual');
  const request=async(id?:string)=>{
   if(mutation.current)return;
-  setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
+  resetReview();setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
   pending.current?.abort();const controller=new AbortController();pending.current=controller;setError('');setDetail(null);
   if(!id){setItems(null);setSelected('');setExposure(null);setReviewQueue(null);}else setSelected(id);
   try{
@@ -123,7 +163,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
    else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));setReviewQueue(parsePositionalReviewQueue(raw));}
   }catch{if(!controller.signal.aborted)setError('Hypothetical scenario evidence unavailable. No execution authority.');}
  };
- const mutate=async(action:'create'|'batch'|'simulate'|'withdraw')=>{
+ const mutate=async(action:'create'|'batch'|'simulate'|'withdraw'|'review')=>{
   if(mutation.current)return;
   const id=action==='create'?newId.trim():selected;
   if(!identifier(id)||action!=='create'&&!detail){setError('Choose a valid scenario and refresh its revision.');return;}
@@ -138,6 +178,9 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
     const events=JSON.parse(eventJson);
     if(!Array.isArray(events)||events.length<1||events.length>16)throw Error('invalid events');
     payload={expectedRevision:detail!.revision,expectedTailHash:detail!.tailHash,events};
+   }else if(action==='review'){
+    payload=buildPaperExitReview(detail!,reviewEventId.trim(),reviewId.trim(),reviewAt.trim(),reviewQty.trim(),reviewReason);
+    if(!payload)throw Error('invalid review');
    }else if(action==='withdraw'){
     payload=buildPaperWithdrawal(detail!,withdrawId.trim(),withdrawAt.trim(),withdrawReason);
     if(!payload)throw Error('invalid withdrawal');
@@ -149,7 +192,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
   pending.current?.abort();setExposure(null);setReviewQueue(null);
   const controller=new AbortController();mutation.current=controller;setBusy(true);setError('');setNotice('');
   try{
-   const suffix=action==='batch'||action==='withdraw'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
+   const suffix=action==='batch'||action==='withdraw'||action==='review'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
    const res=await apiFetch('/api/auth/positional-paper/'+encodeURIComponent(id)+suffix,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:controller.signal});
    if(!res.ok)throw Error(res.status===409?'Conflict':'Unconfirmed');
    const parsed=parsePositionalPaperReport(await res.json(),id);
@@ -157,7 +200,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
    if(!controller.signal.aborted){
     setSelected(id);setDetail(parsed);setNotice('Simulated journal updated. No broker order or actual fill.');
     setItems(old=>{const item={scenarioId:id,revision:parsed.revision,horizon:parsed.horizon,optionType:parsed.optionType,status:'STORED_SIMULATION'};return [...(old??[]).filter(x=>x.scenarioId!==id),item].sort((a,b)=>a.scenarioId.localeCompare(b.scenarioId));});
-    setCreateJson('');setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
+    resetReview();setCreateJson('');setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
    }
   }catch{if(!controller.signal.aborted){setDetail(null);setError('Update rejected or outcome unconfirmed. Refresh before retrying; never assume a fill.');}}
   finally{if(mutation.current===controller){mutation.current=null;setBusy(false);}}
@@ -201,6 +244,20 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
    <p>Revision {detail.revision} · simulated scope <span className="break-all">{detail.simulatedScope}</span></p>
    {detail.cashFlow&&<p>Simulated gross closed P&amp;L: ₹{(detail.cashFlow.gross/100).toLocaleString('en-IN')} · remaining premium cost ₹{(detail.cashFlow.remainingCost/100).toLocaleString('en-IN')} (fees excluded)</p>}
    <details className="space-y-2"><summary>Append explicit simulated events (up to 16)</summary><p>JSON array of eventId/event objects. All accepted or all rolled back.</p><textarea aria-label="Paper events JSON" disabled={busy} rows={4} maxLength={131072} value={eventJson} onChange={e=>setEventJson(e.target.value)} className="w-full bg-slate-950 border rounded p-2 font-mono"/><button type="button" disabled={busy||!eventJson} onClick={()=>void mutate('batch')} className="border rounded p-2 disabled:opacity-50">Append simulated event batch</button></details>
+   {detail.paperRemainingQuantity>0&&detail.openExitRequestQuantity===0&&<div className="border border-slate-700 rounded p-2 space-y-2">
+    <h3 className="font-semibold">Request simulated exit review</h3>
+    <p>Choose whole lots of the hypothetical remaining position ({detail.lotSize} units per lot). This only records a review intent; no fill or broker order.</p>
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+     <label>Event ID<input aria-label="Exit review event ID" disabled={busy} value={reviewEventId} onChange={e=>setReviewEventId(e.target.value)} maxLength={128} className="w-full bg-slate-950 border rounded p-2"/></label>
+     <label>Request ID<input aria-label="Exit review request ID" disabled={busy} value={reviewId} onChange={e=>setReviewId(e.target.value)} maxLength={128} className="w-full bg-slate-950 border rounded p-2"/></label>
+     <label>Event timestamp<input aria-label="Exit review timestamp" disabled={busy} value={reviewAt} onChange={e=>setReviewAt(e.target.value)} maxLength={40} placeholder="ISO timestamp with timezone" className="w-full bg-slate-950 border rounded p-2"/></label>
+     <label>Units to review<input aria-label="Exit review quantity" inputMode="numeric" disabled={busy} value={reviewQty} onChange={e=>setReviewQty(e.target.value)} maxLength={7} className="w-full bg-slate-950 border rounded p-2"/></label>
+    </div>
+    <div className="flex flex-wrap gap-2"><button type="button" disabled={busy} onClick={()=>setReviewQty(String(detail.lotSize))} className="border rounded px-2 py-1">One lot</button><button type="button" disabled={busy} onClick={()=>setReviewQty(String(detail.paperRemainingQuantity))} className="border rounded px-2 py-1">All remaining</button></div>
+    <label>Review reason <select disabled={busy} value={reviewReason} onChange={e=>setReviewReason(e.target.value)} className="bg-slate-950 border rounded p-1">{paperReviewReasons.map(reason=><option key={reason} value={reason}>{reason.replaceAll('_',' ')}</option>)}</select></label>
+    <p className="text-slate-400">Last journal event: {detail.latestEventAt}. A subsequent fresh eligible observation and reconciliation are required before a simulated fill.</p>
+    <button type="button" disabled={busy||!buildPaperExitReview(detail,reviewEventId.trim(),reviewId.trim(),reviewAt.trim(),reviewQty.trim(),reviewReason)} onClick={()=>void mutate('review')} className="block border rounded p-2 disabled:opacity-50">Request paper exit review</button>
+   </div>}
    {detail.pendingExitReviewId&&detail.openExitRequestQuantity>0&&<div className="border border-slate-700 rounded p-2 space-y-2">
     <p>Pending paper review: <span className="font-mono">{detail.pendingExitReviewId}</span>. Withdraw only its unfilled review; prior simulated fills and remaining units stay unchanged. No broker cancellation.</p>
     <input aria-label="Withdrawal event ID" disabled={busy} value={withdrawId} onChange={e=>setWithdrawId(e.target.value)} maxLength={128} placeholder="Unique event ID" className="w-full bg-slate-950 border rounded p-2"/>
@@ -208,7 +265,8 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
     <label>Reason <select disabled={busy} value={withdrawReason} onChange={e=>setWithdrawReason(e.target.value==='STALE_REVIEW'?'STALE_REVIEW':'OPERATOR_WITHDRAWN')} className="bg-slate-950 border rounded p-1"><option value="OPERATOR_WITHDRAWN">Operator withdrawn</option><option value="STALE_REVIEW">Stale review</option></select></label>
     <button type="button" disabled={busy||!buildPaperWithdrawal(detail,withdrawId.trim(),withdrawAt.trim(),withdrawReason)} onClick={()=>void mutate('withdraw')} className="block border rounded p-2 disabled:opacity-50">Withdraw pending paper review</button>
    </div>}
-   {['PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'].includes(detail.status)&&<div className="space-y-2"><p>Derive simulated exit from the stored post-request bid (never live).</p><input aria-label="Simulated fill event ID" disabled={busy} value={fillId} onChange={e=>setFillId(e.target.value)} maxLength={128} placeholder="Unique event ID" className="w-full bg-slate-950 border rounded p-2"/><input aria-label="Simulated evaluation timestamp" disabled={busy} value={fillAt} onChange={e=>setFillAt(e.target.value)} maxLength={40} placeholder="ISO timestamp with timezone" className="w-full bg-slate-950 border rounded p-2"/><button type="button" disabled={busy||!fillId||!fillAt} onClick={()=>void mutate('simulate')} className="border rounded p-2 disabled:opacity-50">Derive simulated exit</button></div>}
+   {detail.openExitRequestQuantity>0&&paperExitQuoteBlocked(detail)&&<p className="text-amber-300">{detail.reasons.includes('EXIT_REVIEW_AWAITING_FIRST_ELIGIBLE_QUOTE')?'Await a fresh eligible post-request paper observation.':'First eligible quote is unavailable, expired, superseded or insufficient. Review or explicitly withdraw the pending paper request before creating a replacement; no automatic repricing.'}</p>}
+   {['PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'].includes(detail.status)&&!paperExitQuoteBlocked(detail)&&<div className="space-y-2"><p>Derive simulated exit from the stored post-request bid (never live).</p><input aria-label="Simulated fill event ID" disabled={busy} value={fillId} onChange={e=>setFillId(e.target.value)} maxLength={128} placeholder="Unique event ID" className="w-full bg-slate-950 border rounded p-2"/><input aria-label="Simulated evaluation timestamp" disabled={busy} value={fillAt} onChange={e=>setFillAt(e.target.value)} maxLength={40} placeholder="ISO timestamp with timezone" className="w-full bg-slate-950 border rounded p-2"/><button type="button" disabled={busy||!fillId||!fillAt} onClick={()=>void mutate('simulate')} className="border rounded p-2 disabled:opacity-50">Derive simulated exit</button></div>}
   </div>}
  </section>;
 }

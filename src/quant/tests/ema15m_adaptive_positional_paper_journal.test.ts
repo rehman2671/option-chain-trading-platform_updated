@@ -444,3 +444,107 @@ it('rejects quotes observed or received outside the same declared active session
   assert.ok(audit(j,receivedAt).errors.includes('OPTION_L1_OUTSIDE_DECLARED_SESSION'));
  }
 });
+
+describe('Post-fill and recovery quote causal boundaries',()=>{
+ it('residual cannot reuse consumed quote after a fresh simulated snapshot',()=>{
+  let j=evidence();
+  j=add(j,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,12),requestId:'X',quantity:130,reason:'TEST'});
+  j=add(j,'post',{kind:'OPTION_L1_OBSERVED',at:iso(16,13),quote:bid(iso(16,13))});
+  j=add(j,'fill',{kind:'SIMULATED_EXIT_FILL',at:iso(16,14),requestId:'X',quantity:65,quoteObservedAt:iso(16,13),bid:105});
+  j=add(j,'snapshot2',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,15),snapshot:snap(iso(16,15),65)});
+  const blocked=audit(j,iso(16,15));
+  assert.equal(blocked.status,'WAITING_FOR_RECONCILIATION');assert.equal(blocked.simulatedStressedLossINR,null);
+  assert.equal(blocked.paperRemainingQuantity,65);assert.ok(blocked.reasons.includes('OPTION_BID_MISSING_OR_STALE'));
+  j=add(j,'delayed',{kind:'OPTION_L1_OBSERVED',at:iso(16,16),quote:bid(iso(16,14),106,65)});
+  assert.equal(audit(j,iso(16,16)).status,'WAITING_FOR_RECONCILIATION');
+  j=add(j,'fresh',{kind:'OPTION_L1_OBSERVED',at:iso(16,17),quote:bid(iso(16,17),106,65)});
+  assert.equal(audit(j,iso(16,17)).status,'PAPER_PARTIAL_EXIT');
+  const finished=add(j,'fill2',{kind:'SIMULATED_EXIT_FILL',at:iso(16,17),requestId:'X',quantity:65,quoteObservedAt:iso(16,17),bid:106});
+  assert.equal(audit(finished,iso(16,17)).status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+ });
+ it('restart with pending request discards old first-quote watermark without cancelling request',()=>{
+  let j=evidence();
+  j=add(j,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,12),requestId:'X',quantity:130,reason:'TEST'});
+  j=add(j,'before',{kind:'OPTION_L1_OBSERVED',at:iso(16,13),quote:bid(iso(16,13))});
+  j=add(j,'restart',{kind:'RECOVERY_STARTED',at:iso(16,14)});
+  j=add(j,'snapshot2',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,15),snapshot:snap(iso(16,15),130)});
+  j=add(j,'sameBoundary',{kind:'OPTION_L1_OBSERVED',at:iso(16,15),quote:bid(iso(16,14))});
+  const stale=audit(j,iso(16,15));assert.equal(stale.status,'WAITING_FOR_RECONCILIATION');assert.equal(stale.openExitRequestQuantity,130);
+  j=add(j,'fresh',{kind:'OPTION_L1_OBSERVED',at:iso(16,16),quote:bid(iso(16,16))});
+  assert.equal(audit(j,iso(16,16)).status,'PAPER_EXIT_REVIEW_PENDING');
+  j=add(j,'fill',{kind:'SIMULATED_EXIT_FILL',at:iso(16,16),requestId:'X',quantity:130,quoteObservedAt:iso(16,16),bid:105});
+  assert.equal(audit(j,iso(16,16)).status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+ });
+});
+
+describe('Pending paper exit first-quote readiness',()=>{
+ it('distinguishes pending request from first eligible quote readiness',()=>{
+  let j=evidence();
+  j=add(j,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,12),requestId:'X',quantity:130,reason:'TEST'});
+  assert.ok(audit(j,iso(16,12)).reasons.includes('EXIT_REVIEW_AWAITING_FIRST_ELIGIBLE_QUOTE'));
+  j=add(j,'first',{kind:'OPTION_L1_OBSERVED',at:iso(16,13),quote:bid(iso(16,13))});
+  assert.equal(audit(j,iso(16,13)).reasons.some(r=>r.startsWith('EXIT_REVIEW_')),false);
+  assert.equal(audit(j,iso(16,14)).reasons.some(r=>r.startsWith('EXIT_REVIEW_')),false);
+  const expired=audit(j,iso(16,15));
+  assert.ok(expired.reasons.includes('EXIT_REVIEW_FIRST_QUOTE_EXPIRED'));
+  assert.equal(expired.openExitRequestQuantity,130);
+  assert.equal(expired.executionAuthorized,false);
+ });
+ it('does not reprice a missed first quote to a newer favorable bid',()=>{
+  let j=evidence();
+  j=add(j,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,12),requestId:'X',quantity:130,reason:'TEST'});
+  const first='2026-11-16T04:13:00Z',later='2026-11-16T04:13:30Z';
+  j=add(j,'first',{kind:'OPTION_L1_OBSERVED',at:first,quote:bid(first,105)});
+  j=add(j,'later',{kind:'OPTION_L1_OBSERVED',at:later,quote:bid(later,120)});
+  const r=audit(j,later);assert.ok(r.reasons.includes('EXIT_REVIEW_FIRST_QUOTE_SUPERSEDED'));
+  assert.equal(r.openExitRequestQuantity,130);
+  const invalid=add(j,'optimistic',{kind:'SIMULATED_EXIT_FILL',at:later,requestId:'X',quantity:130,quoteObservedAt:later,bid:120});
+  assert.equal(audit(invalid,later).status,'INVALID_JOURNAL');
+ });
+ it('insufficient full residual depth is a review blocker, not automatic partial exit',()=>{
+  let j=evidence();
+  j=add(j,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,12),requestId:'X',quantity:65,reason:'TEST'});
+  j=add(j,'thin',{kind:'OPTION_L1_OBSERVED',at:iso(16,13),quote:bid(iso(16,13),105,65)});
+  const r=audit(j,iso(16,13));assert.ok(r.reasons.includes('EXIT_REVIEW_FIRST_QUOTE_DEPTH_INSUFFICIENT'));
+  assert.equal(r.paperRemainingQuantity,130);assert.equal(r.openExitRequestQuantity,65);
+ });
+});
+
+
+describe('Causal simulated close clearance',()=>{
+ function closedJournal(){
+  let j=evidence();
+  j=add(j,'close-review',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:iso(16,12),requestId:'CLOSE',quantity:130,reason:'TEST'});
+  j=add(j,'close-quote',{kind:'OPTION_L1_OBSERVED',at:iso(16,13),quote:bid(iso(16,13))});
+  return add(j,'close-fill',{kind:'SIMULATED_EXIT_FILL',at:iso(16,14),requestId:'CLOSE',quantity:130,quoteObservedAt:iso(16,13),bid:105});
+ }
+ const clear=(captured:string)=>snap(captured,0,{protectionStatus:'CANCELLED',protectedQuantity:0,protectionOrderId:null,stopTrigger:null});
+ it('accepts delayed fresh post-fill capture without treating receipt time as capture time',()=>{
+  let j=closedJournal();
+  j=add(j,'clear',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,17),snapshot:clear(iso(16,15))});
+  assert.equal(audit(j,iso(16,17)).status,'PAPER_CLOSED_RECONCILED');
+  j=add(j,'later-mark',{kind:'OPTION_L1_OBSERVED',at:iso(16,18),quote:bid(iso(16,18))});
+  assert.equal(audit(j,iso(16,18)).status,'PAPER_CLOSED_RECONCILED');
+  assert.equal(audit(j,iso(16,26)).status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+ });
+ it('rejects same-fill and same-restart captures for closed clearance',()=>{
+  let j=closedJournal();
+  j=add(j,'same-fill',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,15),snapshot:clear(iso(16,14))});
+  assert.equal(audit(j,iso(16,15)).status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+  j=add(j,'restart',{kind:'RECOVERY_STARTED',at:iso(16,16)});
+  j=add(j,'same-restart',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,16),snapshot:clear(iso(16,16))});
+  const blocked=audit(j,iso(16,16));
+  assert.equal(blocked.status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+  assert.equal(blocked.recoveredAfterRestart,false);
+  assert.ok(blocked.reasons.includes('MOCK_BROKER_RECONCILIATION_MISSING_OR_STALE'));
+  j=add(j,'fresh',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,18),snapshot:clear(iso(16,17))});
+  const r=audit(j,iso(16,18));assert.equal(r.status,'PAPER_CLOSED_RECONCILED');
+  assert.equal(r.recoveredAfterRestart,true);assert.equal(r.executionAuthorized,false);
+ });
+ it('does not clear a contradictory or competing-sell snapshot after close',()=>{
+  for(const patch of [{netLongQuantity:65},{netShortQuantity:65},{unresolvedOtherSellOrders:1},{protectedQuantity:65},{protectionStatus:'ACTIVE_NATIVE_SELL' as const}]){
+   const j=add(closedJournal(),'contradiction',{kind:'MOCK_BROKER_SNAPSHOT',at:iso(16,16),snapshot:{...clear(iso(16,15)),...patch}});
+   assert.equal(audit(j,iso(16,16)).status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+  }
+ });
+});
