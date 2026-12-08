@@ -1071,3 +1071,45 @@ describe('descriptive premium excursion evidence for future calibration',()=>{
   assert.equal(r.quotedExcursion.executionOrCalibrationAuthorized,false);
  });
 });
+
+
+describe('observed excursion distributions and missing-evidence sensitivity',()=>{
+ it('reports nearest-rank quantiles, decision-day concentration and threshold denominators',()=>{
+  const f=fixture();
+  const highs=[160,170,180,190,200,210,220,230];
+  const rows=f.rows.filter(r=>r[2].includes('20261120')&&r[3].includes('T10:00'));
+  assert.equal(rows.length,8);
+  rows.forEach((row,i)=>{row[5]=String(highs[i]);row[6]=String(highs[i]+1);});
+  f.rebuild();f.repin();const r=audit(f);neverTrades(r);const x=r.quotedExcursion;
+  assert.deepEqual(x.favorablePointsQuantiles,{p10:60,p25:70,p50:90,p75:110,p90:130});
+  assert.deepEqual(x.favorablePercentOfAskQuantiles,x.favorablePointsQuantiles);
+  assert.deepEqual(x.adversePointsQuantiles,{p10:0,p25:0,p50:0,p75:0,p90:0});
+  assert.equal(x.originalEntryClaimedPairs,8);assert.equal(x.distinctObservedDecisionDates,1);
+  assert.equal(x.observedPairCoveragePercent,100);assert.equal(x.armGainObservedPairRatePercent,100);assert.equal(x.targetGainObservedPairRatePercent,50);
+  assert.deepEqual(x.targetGainMissingEvidenceRateRangePercent,{lower:50,upper:50});
+  assert.equal(x.pairSamplesAreNotIndependentTrades,true);
+ });
+ it('retains missing entry and missing post-decision bid in full denominator without imputation',()=>{
+  const f=fixture();
+  for(const row of f.rows){
+   if(row[2]==='OPT_20261120_1W_CE'&&row[3].includes('T09:28'))row[8]='0';
+   if(row[2]==='OPT_20261120_1W_PE'&&row[3]>ist('2026-11-20',9,30))row[7]='0';
+  }
+  f.rebuild();f.repin();const r=audit(f);neverTrades(r);const x=r.quotedExcursion;
+  assert.equal(x.originalEntryClaimedPairs,8);assert.equal(x.missingEntryAskPairs,1);
+  assert.equal(x.missingPostDecisionBidPairs,1);assert.equal(x.observedPostDecisionBidPairs,6);
+  assert.equal(x.observedPairCoveragePercent,75);assert.equal(x.armGainObservedPairRatePercent,100);
+  assert.deepEqual(x.armGainMissingEvidenceRateRangePercent,{lower:75,upper:100});
+  assert.deepEqual(x.targetGainMissingEvidenceRateRangePercent,{lower:0,upper:25});
+  assert.equal(x.missingEvidenceRangeIsNotTrueHitRateBounds,true);
+ });
+ it('empty observed cohort has null distribution, no zero hit rate or execution permission',()=>{
+  const r=audit(fixture());neverTrades(r);
+  for(const c of r.cells.filter(c=>c.originalEntryClaimedPairs===0)){
+   const x=c.quotedExcursion;assert.equal(x.originalEntryClaimedPairs,0);assert.equal(x.distinctObservedDecisionDates,0);
+   assert.equal(x.favorablePointsQuantiles,null);assert.equal(x.observedPairCoveragePercent,null);
+   assert.equal(x.targetGainObservedPairRatePercent,null);assert.equal(x.targetGainMissingEvidenceRateRangePercent,null);
+   assert.equal(x.executionOrCalibrationAuthorized,false);
+  }
+ });
+});

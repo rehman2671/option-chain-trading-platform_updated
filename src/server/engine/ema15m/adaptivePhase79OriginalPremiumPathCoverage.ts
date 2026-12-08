@@ -51,7 +51,31 @@ export interface Phase79Pins{
   expectedOriginallyListedPairs:number;
   expectedOriginallyNoEntryPairs:number;
 }
+export interface Phase79ObservedQuantiles{
+  p10:number;p25:number;p50:number;p75:number;p90:number;
+}
+function observedQuantiles(values:readonly number[]):Phase79ObservedQuantiles|null{
+ if(!values.length)return null;
+ const sorted=[...values].sort((a,b)=>a-b);
+ const at=(p:number)=>Number(sorted[Math.ceil(p*sorted.length)-1].toFixed(4));
+ return {p10:at(.1),p25:at(.25),p50:at(.5),p75:at(.75),p90:at(.9)};
+}
 export interface Phase79ExcursionSummary{
+  originalEntryClaimedPairs:number;
+  missingEntryAskPairs:number;
+  distinctObservedDecisionDates:number;
+  observedPairCoveragePercent:number|null;
+  favorablePointsQuantiles:Phase79ObservedQuantiles|null;
+  adversePointsQuantiles:Phase79ObservedQuantiles|null;
+  favorablePercentOfAskQuantiles:Phase79ObservedQuantiles|null;
+  adversePercentOfAskQuantiles:Phase79ObservedQuantiles|null;
+  quantileMethod:'NEAREST_RANK_OBSERVED_PAIRS_ONLY';
+  armGainObservedPairRatePercent:number|null;
+  targetGainObservedPairRatePercent:number|null;
+  armGainMissingEvidenceRateRangePercent:{lower:number;upper:number}|null;
+  targetGainMissingEvidenceRateRangePercent:{lower:number;upper:number}|null;
+  missingEvidenceRangeIsNotTrueHitRateBounds:true;
+  pairSamplesAreNotIndependentTrades:true;
   entryAskPairs:number;
   observedPostDecisionBidPairs:number;
   missingPostDecisionBidPairs:number;
@@ -65,17 +89,25 @@ export interface Phase79ExcursionSummary{
   quotedExtremaAreNotContinuousPathBounds:true;
   executionOrCalibrationAuthorized:false;
 }
-type ExcursionAccumulator={entryAskPairs:number;observed:number;arm:number;target:number;favorable:number;adverse:number;favorablePct:number;adversePct:number;maxAdverse:number};
-const emptyExcursion=():ExcursionAccumulator=>({entryAskPairs:0,observed:0,arm:0,target:0,favorable:0,adverse:0,favorablePct:0,adversePct:0,maxAdverse:0});
-function summarizeExcursion(a:ExcursionAccumulator):Phase79ExcursionSummary{
+type ExcursionAccumulator={entryAskPairs:number;observed:number;arm:number;target:number;favorable:number;adverse:number;favorablePct:number;adversePct:number;maxAdverse:number;dates:Set<string>;favorableValues:number[];adverseValues:number[];favorablePctValues:number[];adversePctValues:number[]};
+const emptyExcursion=():ExcursionAccumulator=>({entryAskPairs:0,observed:0,arm:0,target:0,favorable:0,adverse:0,favorablePct:0,adversePct:0,maxAdverse:0,dates:new Set(),favorableValues:[],adverseValues:[],favorablePctValues:[],adversePctValues:[]});
+function summarizeExcursion(a:ExcursionAccumulator,originalEntryClaimedPairs=0):Phase79ExcursionSummary{
  const mean=(n:number)=>a.observed?Number((n/a.observed).toFixed(4)):null;
- return {entryAskPairs:a.entryAskPairs,observedPostDecisionBidPairs:a.observed,missingPostDecisionBidPairs:a.entryAskPairs-a.observed,
+ const rate=(n:number,d:number)=>d?Number((100*n/d).toFixed(4)):null;
+ const range=(hits:number)=>originalEntryClaimedPairs?{lower:Number((100*hits/originalEntryClaimedPairs).toFixed(4)),upper:Number((100*(hits+originalEntryClaimedPairs-a.observed)/originalEntryClaimedPairs).toFixed(4))}:null;
+ return {originalEntryClaimedPairs,missingEntryAskPairs:originalEntryClaimedPairs-a.entryAskPairs,distinctObservedDecisionDates:a.dates.size,
+  observedPairCoveragePercent:rate(a.observed,originalEntryClaimedPairs),
+  favorablePointsQuantiles:observedQuantiles(a.favorableValues),adversePointsQuantiles:observedQuantiles(a.adverseValues),
+  favorablePercentOfAskQuantiles:observedQuantiles(a.favorablePctValues),adversePercentOfAskQuantiles:observedQuantiles(a.adversePctValues),
+  quantileMethod:'NEAREST_RANK_OBSERVED_PAIRS_ONLY',armGainObservedPairRatePercent:rate(a.arm,a.observed),targetGainObservedPairRatePercent:rate(a.target,a.observed),
+  armGainMissingEvidenceRateRangePercent:range(a.arm),targetGainMissingEvidenceRateRangePercent:range(a.target),missingEvidenceRangeIsNotTrueHitRateBounds:true,pairSamplesAreNotIndependentTrades:true,
+  entryAskPairs:a.entryAskPairs,observedPostDecisionBidPairs:a.observed,missingPostDecisionBidPairs:a.entryAskPairs-a.observed,
   observedArmGainPairs:a.arm,observedTargetGainPairs:a.target,meanObservedFavorableExcursionPoints:mean(a.favorable),
   meanObservedAdverseExcursionPoints:mean(a.adverse),meanObservedFavorableExcursionPercentOfAsk:mean(a.favorablePct),
   meanObservedAdverseExcursionPercentOfAsk:mean(a.adversePct),maximumObservedAdverseExcursionPoints:a.observed?a.maxAdverse:null,
   quotedExtremaAreNotContinuousPathBounds:true,executionOrCalibrationAuthorized:false};
 }
-function recordExcursion(a:ExcursionAccumulator,ask:number,after:Quote[],policy:Phase79Policy){
+function recordExcursion(a:ExcursionAccumulator,ask:number,after:Quote[],policy:Phase79Policy,decisionDate:string){
  a.entryAskPairs++;
  if(!after.length)return;
  let high=ask,low=ask;
@@ -84,6 +116,8 @@ function recordExcursion(a:ExcursionAccumulator,ask:number,after:Quote[],policy:
  a.observed++;a.favorable+=favorable;a.adverse+=adverse;
  a.favorablePct+=favorable/ask*100;a.adversePct+=adverse/ask*100;
  a.maxAdverse=Math.max(a.maxAdverse,adverse);
+ a.dates.add(decisionDate);a.favorableValues.push(favorable);a.adverseValues.push(adverse);
+ a.favorablePctValues.push(favorable/ask*100);a.adversePctValues.push(adverse/ask*100);
  if(favorable>=policy.armingGainPremiumPoints)a.arm++;
  if(favorable>=policy.targetAlertPremiumPoints)a.target++;
 }
@@ -609,8 +643,8 @@ export function auditPhase79OriginalPremiumPathCoverage(
           // Only actual eligible receipt-ordered post-decision marks contribute.
           // Equal weighting by original decision/contract pair; no-entry and
           // missing marks never become zero-return observations.
-          recordExcursion(allExcursions,entry.ask,after,p);
-          recordExcursion(excursionByGroup.get(g)!,entry.ask,after,p);
+          recordExcursion(allExcursions,entry.ask,after,p,d.sessionDate);
+          recordExcursion(excursionByGroup.get(g)!,entry.ask,after,p,d.sessionDate);
           if(sawIlliquidBid){
             illiquidBidPairs++;
             cell.entryClaimedPairsWithObservedIlliquidBidUpdate++;
@@ -764,7 +798,7 @@ export function auditPhase79OriginalPremiumPathCoverage(
     reasons.push('FIRST_CAUSALLY_OBSERVED_NEXT_OPEN_BID_ZERO_OR_SUBLOT_DEPTH');
   if(input.datasetKind==='SYNTHETIC_FIXTURE')reasons.push('SYNTHETIC_FIXTURE_NOT_REAL_MARKET_TAPE');
   if(allExcursions.observed<allExcursions.entryAskPairs)reasons.push('ENTRY_ASK_WITHOUT_ELIGIBLE_POST_DECISION_BID_EXCURSION_UNAVAILABLE');
-  for(const [key,cell] of groups)cell.quotedExcursion=summarizeExcursion(excursionByGroup.get(key)!);
+  for(const [key,cell] of groups)cell.quotedExcursion=summarizeExcursion(excursionByGroup.get(key)!,cell.originalEntryClaimedPairs);
   return {...blank(),status:missingAsk||censored||missingNextOpen||
       weekdayGapPairs||unresolvedOvernightTransitions||firstOpenIlliquidPairs||
       unmarketableEntryBids||wideDecisionSpreads||
@@ -789,7 +823,7 @@ export function auditPhase79OriginalPremiumPathCoverage(
     missingDeclaredSessionCloseBidObservations:missingCloses,
     originalPairsWithPotentialUndeclaredWeekdays:weekdayGapPairs,
     potentialUndeclaredWeekdayObservations:weekdayGapObservations,
-    quotedExcursion:summarizeExcursion(allExcursions),
+    quotedExcursion:summarizeExcursion(allExcursions,entries),
     cells:[...groups.values()].sort((a,b)=>
       JSON.stringify([a.claimedRegime,a.horizon,a.side])
         .localeCompare(JSON.stringify([b.claimedRegime,b.horizon,b.side])))
