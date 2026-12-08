@@ -1,3 +1,4 @@
+import {reviewOvernightStress} from './positionalOvernightStress.js';
 import {validRegimeContext,reviewPositionRegime} from './positionalRegimeReview.js';
 import {validPartialProfitPolicy,previewPartialProfit} from '../../../lib/partialProfitPolicy.js';
 import {validPaperPremiumPolicy} from '../../../lib/paperPremiumPolicy.js';
@@ -406,6 +407,7 @@ export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:Verifie
    risk.alerts=risk.alerts.filter(a=>!['INDICATIVE_LOSS_BUDGET_REVIEW','TRAIL_BREACH_REVIEW','PRE_TARGET_GIVEBACK_REVIEW','OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW'].includes(a));
    risk.reasonCodes.push('CURRENT_MARK_OUTSIDE_DECLARED_SESSION_OR_UNAVAILABLE');
   }
+  const overnightStress=reviewOvernightStress({asOf:input.asOf,expiry:opening.expiry,sessions:s.sessions,quote:lastQuote,lotSize:opening.lotSize,entryAsk:opening.entryAsk,policy:s.policy,report:lifecycle});
   const regimeContext=validRegimeContext(input.regimeContext)?reviewPositionRegime(input.regimeContext,input.asOf,s.sessions,s.optionType):null;
   const partialProfit=validPartialProfitPolicy(input.partialProfit)?previewPartialProfit({
    policy:input.partialProfit,lotSize:opening.lotSize,openingQuantity:opening.quantity,remainingQuantity:lifecycle.paperRemainingQuantity,
@@ -413,7 +415,7 @@ export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:Verifie
    currentBid:risk.latestIndicativeBidMarkINR===null?null:lastQuote?.bestBidPremiumPoints??null,entryAsk:opening.entryAsk,
    confirmedGain:risk.confirmedPeakPremiumGainPoints===null?null:risk.confirmedPeakPremiumGainPoints-0.005,trail:risk.hypotheticalTrailAlertPremiumPoints,
    armGain:input.policy.armGainPremiumPoints,targetGain:input.policy.targetAlertPremiumPoints,alerts:risk.alerts}):null;
-  return {...AUTH,status:'OK' as const,scenarioId,revision:row.revision,tailHash:row.tail_hash,asOf:input.asOf,evaluatedPolicy:{...input.policy},evaluatedPartialProfitPolicy:input.partialProfit??null,partialProfit,regimeContext,lifecycleStatus:lifecycle.status,
+  return {...AUTH,status:'OK' as const,scenarioId,revision:row.revision,tailHash:row.tail_hash,asOf:input.asOf,evaluatedPolicy:{...input.policy},evaluatedPartialProfitPolicy:input.partialProfit??null,partialProfit,regimeContext,overnightStress,lifecycleStatus:lifecycle.status,
    feesExcluded:true,calendarAuthenticated:false,confirmationWindowResetAfterPartialOrRecovery:true,markInDeclaredSession,review:risk};
  })();}catch{return fail('UNAVAILABLE','PREMIUM_REVIEW_UNAVAILABLE');}
 }
