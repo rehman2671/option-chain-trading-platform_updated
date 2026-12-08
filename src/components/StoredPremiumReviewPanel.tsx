@@ -1,3 +1,4 @@
+import {parsePartialProfitPolicy,validPartialProfitPolicy,partialProfitStatuses,type PartialProfitPolicy} from '../lib/partialProfitPolicy.js';
 import {validPaperPremiumPolicy,parsePaperPremiumPolicyFields,premiumPolicyFields,volatilityPolicyFields,type VolatilityPolicyKey,type PremiumPolicyKey} from '../lib/paperPremiumPolicy.js';
 import React,{useEffect,useRef,useState} from 'react';
 import {apiFetch} from '../lib/api.js';
@@ -11,11 +12,22 @@ export function matchesStoredPremiumPolicy(actual:unknown,expected:unknown){
  return validPaperPremiumPolicy(actual)&&validPaperPremiumPolicy(expected)&&premiumPolicyFields.every(f=>actual[f.key]===expected[f.key])&&
   (!!actual.volatility===!!expected.volatility)&&(!actual.volatility||volatilityPolicyFields.every(f=>actual.volatility![f.key]===expected.volatility![f.key]));
 }
-export function parseStoredPremiumReview(raw:unknown,scenarioId:string,revision:number,tailHash:string,asOf:string,expectedPolicy:unknown){
+export function parseStoredPremiumReview(raw:unknown,scenarioId:string,revision:number,tailHash:string,asOf:string,expectedPolicy:unknown,expectedPartial:PartialProfitPolicy|null=null){
  if(!object(raw)||raw.status!=='OK'||raw.mode!=='OFFLINE_PAPER_ONLY'||raw.orderAuthorized!==false||raw.liveExecutionAuthorized!==false||raw.brokerAuthenticated!==false||
  raw.scenarioId!==scenarioId||raw.revision!==revision||raw.tailHash!==tailHash||raw.asOf!==asOf||!matchesStoredPremiumPolicy(raw.evaluatedPolicy,expectedPolicy)||raw.feesExcluded!==true||raw.calendarAuthenticated!==false||
  raw.confirmationWindowResetAfterPartialOrRecovery!==true||typeof raw.markInDeclaredSession!=='boolean'||!lifecycleStatuses.includes(raw.lifecycleStatus)||!object(raw.review))return null;
  const r=raw.review;
+ const partial=raw.partialProfit;
+ if(expectedPartial===null){if(partial!==null||raw.evaluatedPartialProfitPolicy!==null)return null;}
+ else{
+  const ep=raw.evaluatedPartialProfitPolicy;
+  if(!validPartialProfitPolicy(ep)||ep.armCumulativePercent!==expectedPartial.armCumulativePercent||ep.targetCumulativePercent!==expectedPartial.targetCumulativePercent||!object(partial)||!partialProfitStatuses.some(s=>s===partial.status)||partial.orderAuthorized!==false||partial.fillAssumed!==false||
+   ![partial.openingLots,partial.remainingLots,partial.alreadyExitedLots,partial.lotSize,partial.reviewLots,partial.reviewUnits,partial.residualLotsAfterReview].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=1000000)||
+   partial.lotSize<1||partial.remainingLots<1||partial.openingLots!==partial.remainingLots+partial.alreadyExitedLots||partial.reviewUnits!==partial.reviewLots*partial.lotSize||partial.residualLotsAfterReview!==partial.remainingLots-partial.reviewLots||partial.residualLotsAfterReview<1||
+   (partial.status==='READY_FOR_OPERATOR_REVIEW')!==(partial.reviewLots>0)||![null,'ARM','TARGET'].includes(partial.tier)||
+   (partial.reviewLots>0&&(partial.tier===null||raw.lifecycleStatus!=='RECONCILED_PAPER_HOLD'||raw.markInDeclaredSession!==true||!amount(partial.indicativeGrossProfitINR)||partial.indicativeGrossProfitINR<=0||partial.reviewLots+partial.alreadyExitedLots>Math.floor(partial.openingLots*(partial.tier==='TARGET'?ep.targetCumulativePercent:ep.armCumulativePercent)/100)))||
+   (partial.reviewLots===0&&partial.indicativeGrossProfitINR!==null))return null;
+ }
  const v=raw.evaluatedPolicy.volatility;
  if(r.trailingDistanceMode!==(v?'VOLATILITY_AWARE':'FIXED')||!Number.isSafeInteger(r.volatilitySampleCount)||r.volatilitySampleCount<0||r.volatilitySampleCount>(v?.sampleChanges??0)||
   (r.meanAbsoluteBidChangePoints!==null&&(!amount(r.meanAbsoluteBidChangePoints)||r.meanAbsoluteBidChangePoints<0||r.meanAbsoluteBidChangePoints>100000))||
@@ -41,26 +53,28 @@ export function parseStoredPremiumReview(raw:unknown,scenarioId:string,revision:
  (r.confirmedPeakPremiumGainPoints===null)!==(r.hypotheticalTrailAlertPremiumPoints===null)||
  (r.paperConfirmationCount===0)!==(r.confirmedPeakPremiumGainPoints===null)||
  (!raw.markInDeclaredSession&&(r.latestIndicativeBidMarkINR!==null||!r.alerts.includes('STALE_OR_MISSING_QUOTE_REVIEW'))))return null;
- return {distanceMode:r.trailingDistanceMode as string,sampleCount:r.volatilitySampleCount as number,meanChange:r.meanAbsoluteBidChangePoints as number|null,confirmedDistance:r.lastConfirmedGivebackPoints as number|null,status:r.status as string,reasonCodes:[...r.reasonCodes] as string[],markInDeclaredSession:raw.markInDeclaredSession as boolean,lifecycleStatus:raw.lifecycleStatus as string,confirmationCount:r.paperConfirmationCount as number,daysUntilExpiry:r.daysUntilClaimedExpiryIST as number,alerts:[...r.alerts] as string[],cashAtRisk:r.maximumLongOptionCashAtRiskINR as number,mark:r.latestIndicativeBidMarkINR as number|null,pnl:r.latestIndicativePnLAfterFeesINR as number|null,peak:r.confirmedPeakPremiumGainPoints as number|null,trail:r.hypotheticalTrailAlertPremiumPoints as number|null};
+ return {partial:partial as null|import('../lib/partialProfitPolicy.js').PartialProfitPreview,distanceMode:r.trailingDistanceMode as string,sampleCount:r.volatilitySampleCount as number,meanChange:r.meanAbsoluteBidChangePoints as number|null,confirmedDistance:r.lastConfirmedGivebackPoints as number|null,status:r.status as string,reasonCodes:[...r.reasonCodes] as string[],markInDeclaredSession:raw.markInDeclaredSession as boolean,lifecycleStatus:raw.lifecycleStatus as string,confirmationCount:r.paperConfirmationCount as number,daysUntilExpiry:r.daysUntilClaimedExpiryIST as number,alerts:[...r.alerts] as string[],cashAtRisk:r.maximumLongOptionCashAtRiskINR as number,mark:r.latestIndicativeBidMarkINR as number|null,pnl:r.latestIndicativePnLAfterFeesINR as number|null,peak:r.confirmedPeakPremiumGainPoints as number|null,trail:r.hypotheticalTrailAlertPremiumPoints as number|null};
 }
-type Props={scenarioId:string;revision:number;tailHash:string};
+type Props={scenarioId:string;revision:number;tailHash:string;onPartialReview?:(units:number)=>void};
 export const StoredPremiumReviewPanel:React.FC<Props>=(props)=>{
  const [asOf,setAsOf]=useState(''),[policy,setPolicy]=useState<Partial<Record<PremiumPolicyKey,string>>>({}),[busy,setBusy]=useState(false),[error,setError]=useState('');
  const [result,setResult]=useState<ReturnType<typeof parseStoredPremiumReview>>(null);
  const [adaptive,setAdaptive]=useState(false),[volatility,setVolatility]=useState<Partial<Record<VolatilityPolicyKey,string>>>({});
+ const [partialEnabled,setPartialEnabled]=useState(false),[armPercent,setArmPercent]=useState(''),[targetPercent,setTargetPercent]=useState('');
+ const partialPolicy=partialEnabled?parsePartialProfitPolicy(armPercent,targetPercent):null;
  const request=useRef<AbortController|null>(null);
  useEffect(()=>()=>{request.current?.abort();request.current=null;},[]);
  const run=async()=>{
   if(request.current)return;
   setError('');setResult(null);
   const parsed=parsePaperPremiumPolicyFields(policy,adaptive?volatility:undefined);
-  if(!parsed||!asOf.trim()){setError('Supply every policy field within its bounds, with giveback < arm gain < target, and an evaluation timestamp.');return;}
+  if(!parsed||!asOf.trim()||(partialEnabled&&!partialPolicy)){setError('Supply every policy field within its bounds, with giveback < arm gain < target, and an evaluation timestamp.');return;}
   const c=new AbortController();request.current=c;setBusy(true);
   try{
    const at=asOf.trim();
-   const res=await apiFetch('/api/auth/positional-paper/'+encodeURIComponent(props.scenarioId)+'/premium-review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asOf:at,policy:parsed}),signal:c.signal});
+   const res=await apiFetch('/api/auth/positional-paper/'+encodeURIComponent(props.scenarioId)+'/premium-review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asOf:at,policy:parsed,...(partialPolicy?{partialProfit:partialPolicy}:{})}),signal:c.signal});
    if(!res.ok)throw Error('unavailable');
-   const value=parseStoredPremiumReview(await res.json(),props.scenarioId,props.revision,props.tailHash,at,parsed);
+   const value=parseStoredPremiumReview(await res.json(),props.scenarioId,props.revision,props.tailHash,at,parsed,partialPolicy);
    if(!value)throw Error('revision or evidence changed');
    if(!c.signal.aborted)setResult(value);
   }catch{if(!c.signal.aborted)setError('Paper risk review unavailable or scenario revision/policy changed. Refresh before evaluating again.');}
@@ -77,9 +91,11 @@ export const StoredPremiumReviewPanel:React.FC<Props>=(props)=>{
  </div>
  <label className="block"><input type="checkbox" checked={adaptive} disabled={busy} onChange={e=>{setAdaptive(e.target.checked);setResult(null);}}/> Enable experimental volatility-aware paper trail</label>
  {adaptive&&<div className="space-y-2"><p>Uses contiguous eligible same-session bid changes. The fixed giveback is the floor; maximum adaptive giveback must be below arm gain. No new trail confirmation until the full sample is available. Existing trail never loosens.</p>{volatilityPolicyFields.map(f=><label key={f.key} className="block">{f.label}<input className="w-full bg-slate-950 border rounded p-2" disabled={busy} maxLength={24} value={volatility[f.key]??''} onChange={e=>{setVolatility(old=>({...old,[f.key]:e.target.value}));setResult(null);}}/><span>Allowed {f.min}–{f.max}</span></label>)}</div>}
+ <label className="block"><input type="checkbox" checked={partialEnabled} disabled={busy} onChange={e=>{setPartialEnabled(e.target.checked);setResult(null);}}/> Enable cumulative partial profit review</label>
+ {partialEnabled&&<div className="space-y-2"><p>Explicit cumulative percentages of original lots; prior exits count toward each tier. Keep at least one lot. No automatic booking.</p><label>Arm tier cumulative %<input aria-label="Arm tier cumulative percent" value={armPercent} disabled={busy} maxLength={2} onChange={e=>{setArmPercent(e.target.value);setResult(null);}} className="w-full bg-slate-950 border rounded p-2"/></label><label>Target tier cumulative %<input aria-label="Target tier cumulative percent" value={targetPercent} disabled={busy} maxLength={2} onChange={e=>{setTargetPercent(e.target.value);setResult(null);}} className="w-full bg-slate-950 border rounded p-2"/></label></div>}
  <p>All fields required. Giveback must be below arm gain, and arm gain below target. Confirmation uses the lowest eligible bid across the observed window, with distinct observation and receipt-time separation; a thin or below-threshold observation resets an unfinished confirmation. No suggested values or automatic calibration.</p>
- <button type="button" disabled={busy||!asOf.trim()||!parsePaperPremiumPolicyFields(policy,adaptive?volatility:undefined)} onClick={()=>void run()} className="border rounded p-2 disabled:opacity-50">Evaluate stored paper risk</button>
+ <button type="button" disabled={busy||!asOf.trim()||(partialEnabled&&!partialPolicy)||!parsePaperPremiumPolicyFields(policy,adaptive?volatility:undefined)} onClick={()=>void run()} className="border rounded p-2 disabled:opacity-50">Evaluate stored paper risk</button>
  {error&&<p role="status" className="text-amber-300">{error}</p>}
- {result&&<div className="space-y-1"><p>{result.status} · revision {props.revision} · {asOf}</p><p>Lifecycle: {result.lifecycleStatus.replaceAll('_',' ')} · claimed expiry in {result.daysUntilExpiry} calendar days · confirmed observations: {result.confirmationCount}</p><p>{result.markInDeclaredSession?'Latest observation belongs to the declared session; freshness and depth still required.':'No current-session mark; previous peak and trail are historical only.'}</p><p>Residual cash at risk (INR): {display(result.cashAtRisk)}</p><p>Indicative bid mark (INR): {display(result.mark)} · indicative P&amp;L (INR): {display(result.pnl)}</p><p>Confirmed peak gain (points): {display(result.peak)} · hypothetical trailing alert (points): {display(result.trail)}</p><p>Trail mode: {result.distanceMode} · current eligible change count: {result.sampleCount} · mean absolute bid change: {display(result.meanChange)} · last confirmation giveback: {display(result.confirmedDistance)} points (not necessarily actual trail distance due to monotonic floor).</p>{result.reasonCodes.map(reason=><p key={reason} className="text-slate-400">{reason.replaceAll('_',' ')}</p>)}{result.alerts.map(a=><p key={a} className="text-amber-300">{a==='OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'?'Historical eligible trail breach in the current replay window; may have recovered. Not a fill.':a==='OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW'?'Historical overnight crossing of the hypothetical trail in this replay window; not necessarily a current breach.':a}</p>)}</div>}
+ {result&&<div className="space-y-1"><p>{result.status} · revision {props.revision} · {asOf}</p><p>Lifecycle: {result.lifecycleStatus.replaceAll('_',' ')} · claimed expiry in {result.daysUntilExpiry} calendar days · confirmed observations: {result.confirmationCount}</p><p>{result.markInDeclaredSession?'Latest observation belongs to the declared session; freshness and depth still required.':'No current-session mark; previous peak and trail are historical only.'}</p><p>Residual cash at risk (INR): {display(result.cashAtRisk)}</p><p>Indicative bid mark (INR): {display(result.mark)} · indicative P&amp;L (INR): {display(result.pnl)}</p><p>Confirmed peak gain (points): {display(result.peak)} · hypothetical trailing alert (points): {display(result.trail)}</p><p>Trail mode: {result.distanceMode} · current eligible change count: {result.sampleCount} · mean absolute bid change: {display(result.meanChange)} · last confirmation giveback: {display(result.confirmedDistance)} points (not necessarily actual trail distance due to monotonic floor).</p>{result.partial&&<div className="border border-slate-700 rounded p-2 space-y-1"><p>Partial profit review: {result.partial.status.replaceAll('_',' ')}</p><p>Original lots {result.partial.openingLots} · already exited {result.partial.alreadyExitedLots} · proposed review {result.partial.reviewLots} · residual after hypothetical review {result.partial.residualLotsAfterReview}</p>{result.partial.reviewUnits>0&&<><p>Indicative gross profit if filled at this bid: ₹{display(result.partial.indicativeGrossProfitINR)} (fees excluded, no fill assumed).</p><button type="button" disabled={busy||!props.onPartialReview} onClick={()=>props.onPartialReview?.(result.partial!.reviewUnits)} className="border rounded p-2">Prefill manual paper exit review</button></>}</div>}{result.reasonCodes.map(reason=><p key={reason} className="text-slate-400">{reason.replaceAll('_',' ')}</p>)}{result.alerts.map(a=><p key={a} className="text-amber-300">{a==='OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'?'Historical eligible trail breach in the current replay window; may have recovered. Not a fill.':a==='OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW'?'Historical overnight crossing of the hypothetical trail in this replay window; not necessarily a current breach.':a}</p>)}</div>}
  </details>;
 }

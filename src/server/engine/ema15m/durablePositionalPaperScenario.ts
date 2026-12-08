@@ -1,3 +1,4 @@
+import {validPartialProfitPolicy,previewPartialProfit} from '../../../lib/partialProfitPolicy.js';
 import {validPaperPremiumPolicy} from '../../../lib/paperPremiumPolicy.js';
 import {reviewPhase76NrmlPaperRisk,type Phase76PaperQuote,type Phase76PaperPolicy} from './adaptivePhase76NrmlPaperRiskMonitor.js';
 import type Database from 'better-sqlite3';
@@ -353,7 +354,8 @@ export function simulatePendingPositionalExit(db:Database.Database,p:VerifiedPri
  * observations. A restart or partial exit clears the prior confirmation
  * window. Caller supplies a paper-only review policy, never marks or fills. */
 export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:VerifiedPrincipal,scenarioId:string,input:unknown,now=Date.now()){
- if(!id(scenarioId)||!Number.isSafeInteger(now)||now<=0||!exact(input,['asOf','policy'])||
+ if(!id(scenarioId)||!Number.isSafeInteger(now)||now<=0||!(exact(input,['asOf','policy'])||exact(input,['asOf','policy','partialProfit']))||
+  (Object.hasOwn(input,'partialProfit')&&!validPartialProfitPolicy(input.partialProfit))||
   !Number.isFinite(iso(input.asOf))||iso(input.asOf)>now||
   !validPaperPremiumPolicy(input.policy))
   return fail('INVALID','INVALID_PREMIUM_REVIEW_INPUT');
@@ -402,7 +404,13 @@ export function reviewStoredPositionalPremiumRisk(db:Database.Database,p:Verifie
    risk.alerts=risk.alerts.filter(a=>!['INDICATIVE_LOSS_BUDGET_REVIEW','TRAIL_BREACH_REVIEW','PRE_TARGET_GIVEBACK_REVIEW','OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW'].includes(a));
    risk.reasonCodes.push('CURRENT_MARK_OUTSIDE_DECLARED_SESSION_OR_UNAVAILABLE');
   }
-  return {...AUTH,status:'OK' as const,scenarioId,revision:row.revision,tailHash:row.tail_hash,asOf:input.asOf,evaluatedPolicy:{...input.policy},lifecycleStatus:lifecycle.status,
+  const partialProfit=validPartialProfitPolicy(input.partialProfit)?previewPartialProfit({
+   policy:input.partialProfit,lotSize:opening.lotSize,openingQuantity:opening.quantity,remainingQuantity:lifecycle.paperRemainingQuantity,
+   lifecycleStatus:lifecycle.status,pendingQuantity:lifecycle.openExitRequestQuantity,markInSession:markInDeclaredSession,
+   currentBid:risk.latestIndicativeBidMarkINR===null?null:lastQuote?.bestBidPremiumPoints??null,entryAsk:opening.entryAsk,
+   confirmedGain:risk.confirmedPeakPremiumGainPoints===null?null:risk.confirmedPeakPremiumGainPoints-0.005,trail:risk.hypotheticalTrailAlertPremiumPoints,
+   armGain:input.policy.armGainPremiumPoints,targetGain:input.policy.targetAlertPremiumPoints,alerts:risk.alerts}):null;
+  return {...AUTH,status:'OK' as const,scenarioId,revision:row.revision,tailHash:row.tail_hash,asOf:input.asOf,evaluatedPolicy:{...input.policy},evaluatedPartialProfitPolicy:input.partialProfit??null,partialProfit,lifecycleStatus:lifecycle.status,
    feesExcluded:true,calendarAuthenticated:false,confirmationWindowResetAfterPartialOrRecovery:true,markInDeclaredSession,review:risk};
  })();}catch{return fail('UNAVAILABLE','PREMIUM_REVIEW_UNAVAILABLE');}
 }
