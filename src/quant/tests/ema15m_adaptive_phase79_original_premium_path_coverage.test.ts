@@ -1034,3 +1034,40 @@ describe('Phase79 all-original 1W 2W 4W 8W CE/PE L1 marks: coverage not fills',(
     assert.equal(r.originalEntryClaimedPairs,8);
   });
 });
+
+
+describe('descriptive premium excursion evidence for future calibration',()=>{
+ it('reports observed favorable and adverse excursions per original entry pair, never no-entry alternatives',()=>{
+  const r=audit(fixture());neverTrades(r);
+  const x=r.quotedExcursion;
+  assert.equal(x.entryAskPairs,8);assert.equal(x.observedPostDecisionBidPairs,8);
+  assert.equal(x.missingPostDecisionBidPairs,0);assert.equal(x.observedArmGainPairs,8);assert.equal(x.observedTargetGainPairs,0);
+  assert.equal(x.meanObservedFavorableExcursionPoints,70);assert.equal(x.meanObservedAdverseExcursionPoints,0);
+  assert.equal(x.meanObservedFavorableExcursionPercentOfAsk,70);assert.equal(x.executionOrCalibrationAuthorized,false);
+  for(const c of r.cells.filter(c=>c.originalEntryClaimedPairs===0)){
+   assert.equal(c.quotedExcursion.observedPostDecisionBidPairs,0);assert.equal(c.quotedExcursion.meanObservedFavorableExcursionPoints,null);
+  }
+ });
+ it('does not substitute missing bid path or illiquid spike for an observed gain',()=>{
+  const f=fixture(),key='OPT_20261120_1W_CE',key2='OPT_20261120_1W_PE';
+  for(const row of f.rows){
+   if(row[2]===key&&row[3]>ist('2026-11-20',9,30))row[7]='0';
+   if(row[2]===key2&&row[3].includes('2026-11-20T10:00')){row[5]='500';row[6]='501';row[7]='0';}
+  }
+  f.rebuild();f.repin();const r=audit(f);neverTrades(r);
+  assert.equal(r.quotedExcursion.entryAskPairs,8);assert.equal(r.quotedExcursion.observedPostDecisionBidPairs,7);
+  assert.equal(r.quotedExcursion.missingPostDecisionBidPairs,1);
+  assert.equal(r.quotedExcursion.meanObservedFavorableExcursionPoints,68.5714);
+  assert.ok(r.reasonCodes.includes('ENTRY_ASK_WITHOUT_ELIGIBLE_POST_DECISION_BID_EXCURSION_UNAVAILABLE'));
+ });
+ it('uses observed loss relative to entry ask, and never authorizes calibration even for external-source label',()=>{
+  const f=fixture();f.input.datasetKind='UNVERIFIED_EXTERNAL_SOURCE_CANDIDATE';
+  for(const row of f.rows)if(row[2]==='OPT_20261120_1W_CE'&&row[3].includes('2026-11-23T09:16')){row[5]='60';row[6]='61';}
+  f.rebuild();f.repin();const r=audit(f);neverTrades(r);
+  assert.equal(r.quotedExcursion.maximumObservedAdverseExcursionPoints,40);
+  assert.equal(r.quotedExcursion.meanObservedAdverseExcursionPoints,5);
+  assert.equal(r.quotedExcursion.meanObservedAdverseExcursionPercentOfAsk,5);
+  assert.equal(r.quotedExcursion.quotedExtremaAreNotContinuousPathBounds,true);
+  assert.equal(r.quotedExcursion.executionOrCalibrationAuthorized,false);
+ });
+});
