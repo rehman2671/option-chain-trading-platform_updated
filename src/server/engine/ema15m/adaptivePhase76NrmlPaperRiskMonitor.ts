@@ -11,6 +11,7 @@ export type Phase76Alert =
   |'STALE_OR_MISSING_QUOTE_REVIEW'|'BID_DEPTH_UNAVAILABLE_REVIEW'
   |'UNCONFIRMED_PREMIUM_SPIKE_IGNORED'|'PRE_TARGET_GIVEBACK_REVIEW'
   |'OVERNIGHT_GAP_THROUGH_TRAIL_REVIEW'|'TRAIL_BREACH_REVIEW'
+  |'OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'|'OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW'
   |'TARGET_MARK_REVIEW_NOT_EXIT'|'INDICATIVE_LOSS_BUDGET_REVIEW'
   |'EXPIRY_APPROACHING_REVIEW'|'EXPIRY_DAY_REVIEW'
   |'EXPIRY_PASSED_REVIEW';
@@ -181,7 +182,7 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
   let pending:{at:number;observed:number;bid:number;day:string}|null=null;
   let armed=false,peak:number|null=null,trail:number|null=null,confirmed=0;
   let previousUsable:{bid:number;day:string}|null=null;
-  let lastGap=false;
+  let lastGap=false,observedTrailBreach=false,observedOvernightGap=false;
   for(const q of input.quotes){
     const bid=q.bestBidPremiumPoints;
     const at=Date.parse(q.receivedAt),observed=Date.parse(q.observedAt);
@@ -225,9 +226,14 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
         }
       }
     }
-    if(armed&&trail!==null&&bid!<=trail&&
-      previous&&previous.day!==quoteDay&&previous.bid>trail)
-      lastGap=true;
+    // Latch historical *eligible* evidence for this replay window. A rebound
+    // or missing current mark does not erase an observed breach. No fill is inferred.
+    if(armed&&trail!==null&&bid!<=trail){
+      observedTrailBreach=true;
+      if(previous&&previous.day!==quoteDay&&previous.bid>trail){
+        lastGap=true;observedOvernightGap=true;
+      }
+    }
   }
   const last=input.quotes.at(-1);
   const quoteFresh=!!last&&istDay(Date.parse(last.observedAt))===istDay(now)&&now-Date.parse(last.observedAt)<=
@@ -238,6 +244,8 @@ export function reviewPhase76NrmlPaperRisk(input:Phase76PaperInput):Phase76Paper
   if(!quoteFresh)alerts.add('STALE_OR_MISSING_QUOTE_REVIEW');
   else if(!sufficientDepth)alerts.add('BID_DEPTH_UNAVAILABLE_REVIEW');
   if(pending&&istDay(now)===pending.day&&now-pending.observed<=k.maximumQuoteAgeSeconds*1000)alerts.add('UNCONFIRMED_PREMIUM_SPIKE_IGNORED');
+  if(observedTrailBreach)alerts.add('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW');
+  if(observedOvernightGap)alerts.add('OBSERVED_OVERNIGHT_GAP_IN_WINDOW_REVIEW');
   let mark:null|number=null,pnl:null|number=null;
   if(validCurrent&&days>=0){
     const bid=last!.bestBidPremiumPoints!;

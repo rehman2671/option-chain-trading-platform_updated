@@ -788,3 +788,32 @@ test('stored premium review handles co-received quote observations and confirms 
   assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(13),now)).report.paperRemainingQuantity,130);
  }finally{db.close();}
 });
+
+
+test('stored premium review retains historical trail breach outside declared session and resets after explicit recovery',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));const lateNow=Date.parse(at(362));
+  const add=(eventId:string,event:unknown)=>{r=ok(appendPositionalPaperScenario(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId,event},lateNow));};
+  add('h1',quote(355,170));add('h2',quote(356,170));add('breach',quote(357,140));add('rebound',quote(359,165));
+  const policy={source:'PREREGISTERED_PAPER_ALERT_POLICY_NOT_EXECUTABLE_STOP',armGainPremiumPoints:50,givebackAlertPremiumPoints:20,targetAlertPremiumPoints:100,
+   minimumConfirmGapSeconds:60,minimumBidDepthLotsForIndicativeMark:1,maximumQuoteAgeSeconds:300,maximumPaidDebitPlusFeesINR:20000,maximumIndicativeLossINR:10000,expiryReviewCalendarDays:2};
+  const evaluate=(t:number)=>reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(t),policy},lateNow);
+  const during=evaluate(359);assert.equal(during.status,'OK');if(during.status!=='OK')throw Error('review unavailable');
+  assert.ok(during.review.alerts.includes('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'));
+  assert.ok(!during.review.alerts.includes('TRAIL_BREACH_REVIEW'));
+  assert.ok(parseStoredPremiumReview(during,id,r.revision,r.tailHash,at(359),policy));
+  const closed=evaluate(361);assert.equal(closed.status,'OK');if(closed.status!=='OK')throw Error('review unavailable');
+  assert.equal(closed.markInDeclaredSession,false);assert.equal(closed.review.latestIndicativePnLAfterFeesINR,null);
+  assert.ok(closed.review.alerts.includes('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'));
+  assert.ok(!closed.review.alerts.includes('TRAIL_BREACH_REVIEW'));
+  assert.ok(parseStoredPremiumReview(closed,id,r.revision,r.tailHash,at(361),policy));
+  add('recovery',{kind:'RECOVERY_STARTED',at:at(362)});
+  const reset=evaluate(362);assert.equal(reset.status,'OK');if(reset.status!=='OK')throw Error('review unavailable');
+  assert.ok(!reset.review.alerts.includes('OBSERVED_TRAIL_BREACH_IN_WINDOW_REVIEW'));
+  assert.equal(reset.review.hypotheticalTrailAlertPremiumPoints,null);
+  assert.equal(reset.review.realizedPnLINR,null);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(362),lateNow)).report.paperRemainingQuantity,130);
+ }finally{db.close();}
+});
