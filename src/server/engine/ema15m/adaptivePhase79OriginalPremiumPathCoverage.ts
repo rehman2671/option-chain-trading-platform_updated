@@ -172,8 +172,28 @@ export interface Phase79FixedAlertRequest{
  timing?:ConfirmedAlertTiming;expectedTimingSha256?:string;
  costScenarios?:QuoteCostScenario[];expectedCostScenariosSha256?:string;
 }
+type FixedCandidateRows=ReturnType<typeof makeFixedRows>;
+function makeFixedRows(request:Phase79FixedAlertRequest|undefined){
+ return (request?.candidates??[]).map(candidate=>({candidate,train:emptyAlertCounts(),test:emptyAlertCounts(),
+  confirmedTrain:emptyConfirmedCounts(),confirmedTest:emptyConfirmedCounts(),
+  costs:(request?.costScenarios??[]).map(scenario=>({scenario,train:emptyQuoteCost(),test:emptyQuoteCost()}))}));
+}
+function describeFixedRows(rows:FixedCandidateRows,request:Phase79FixedAlertRequest){
+ return {
+  rows:rows.map(r=>({candidate:{...r.candidate},train:summarizeFixedAlert(r.train),test:summarizeFixedAlert(r.test)})),
+  confirmedTimingComparison:request.timing?{timing:{...request.timing},timingSha256:request.expectedTimingSha256!,rows:rows.map(r=>({candidateId:r.candidate.id,train:summarizeConfirmed(r.confirmedTrain),test:summarizeConfirmed(r.confirmedTest)}))}:null,
+  quoteCostComparison:request.costScenarios?{scenariosSha256:request.expectedCostScenariosSha256!,rows:rows.flatMap(r=>r.costs.map(cost=>({candidateId:r.candidate.id,scenario:{...cost.scenario},train:summarizeQuoteCost(cost.train),test:summarizeQuoteCost(cost.test)}))),oneLotPerPair:true as const,winner:null,actualProfitabilityProven:false as const}:null
+ };
+}
+type FixedHorizonCell={horizon:Phase79Horizon;side:Phase79Side;originalEntryPairs:number;purgedOverlapPairs:number;outcomeAfterCutoffPairs:number;trainPairs:number;testPairs:number;trainObservedDates:Set<string>;testObservedDates:Set<string>;rows:FixedCandidateRows};
+export type Phase79FixedHorizonReport={
+ horizon:Phase79Horizon;side:Phase79Side;originalEntryPairs:number;purgedOverlapPairs:number;outcomeAfterCutoffPairs:number;trainPairs:number;testPairs:number;
+ trainDistinctObservedDates:number;testDistinctObservedDates:number;
+} & ReturnType<typeof describeFixedRows>;
 export interface Phase79FixedAlertReport{
  candidatesSha256:string;
+ byHorizonSide:Phase79FixedHorizonReport[];
+ cohortComparisonIsNotHorizonRanking:true;
  rows:{candidate:FixedAlertCandidate;train:ReturnType<typeof summarizeFixedAlert>;test:ReturnType<typeof summarizeFixedAlert>}[];
  confirmedTimingComparison:{timing:ConfirmedAlertTiming;timingSha256:string;rows:{candidateId:string;train:ReturnType<typeof summarizeConfirmed>;test:ReturnType<typeof summarizeConfirmed>}[]}|null;
  quoteCostComparison:{scenariosSha256:string;rows:{candidateId:string;scenario:QuoteCostScenario;train:ReturnType<typeof summarizeQuoteCost>;test:ReturnType<typeof summarizeQuoteCost>}[];oneLotPerPair:true;winner:null;actualProfitabilityProven:false}|null;
@@ -561,7 +581,10 @@ export function auditPhase79OriginalPremiumPathCoverage(
   const groups=new Map<string,Phase79Cell>();
   const excursionByGroup=new Map<string,ExcursionAccumulator>();
   const allExcursions=emptyExcursion();
-  const fixedRows=(fixedAlerts?.candidates??[]).map(candidate=>({candidate,train:emptyAlertCounts(),test:emptyAlertCounts(),confirmedTrain:emptyConfirmedCounts(),confirmedTest:emptyConfirmedCounts(),costs:(fixedAlerts?.costScenarios??[]).map(scenario=>({scenario,train:emptyQuoteCost(),test:emptyQuoteCost()}))}));
+  const fixedRows=makeFixedRows(fixedAlerts);
+  const fixedHorizonCells=new Map<string,FixedHorizonCell>();
+  if(fixedAlerts)for(const horizon of HORIZONS)for(const side of ['CE','PE'] as const)
+   fixedHorizonCells.set(horizon+'-'+side,{horizon,side,originalEntryPairs:0,purgedOverlapPairs:0,outcomeAfterCutoffPairs:0,trainPairs:0,testPairs:0,trainObservedDates:new Set(),testObservedDates:new Set(),rows:makeFixedRows(fixedAlerts)});
   const chronological=emptyChronological(),chronologicalGroups=new Map<string,ChronologicalAccumulator>();
   const originalPairs=new Set<string>(),decisionDates=new Set<string>();
   // A source instrument token is one immutable option contract across ALL
@@ -678,6 +701,14 @@ export function auditPhase79OriginalPremiumPathCoverage(
         latestDecisionQuote:undefined;
       const cohort=comparison&&!noEntry?classifyPhase79ChronologicalPair(d.sessionDate,c.expiry,comparison.policy):null;
       const cohortAccumulators=cohort?[chronological,chronologicalGroups.get(g)!]:[];
+      const fixedCell=fixedHorizonCells.get(h+'-'+c.optionType);
+      if(fixedCell&&cohort){
+       fixedCell.originalEntryPairs++;
+       if(cohort==='TRAIN')fixedCell.trainPairs++;
+       else if(cohort==='TEST')fixedCell.testPairs++;
+       else if(cohort==='PURGED_OVERLAP')fixedCell.purgedOverlapPairs++;
+       else fixedCell.outcomeAfterCutoffPairs++;
+      }
       for(const a of cohortAccumulators){
         if(cohort==='TRAIN')a.trainCount++;else if(cohort==='TEST')a.testCount++;
         else if(cohort==='PURGED_OVERLAP')a.purgedOverlapPairs++;else a.outcomeAfterCutoffPairs++;
@@ -685,7 +716,11 @@ export function auditPhase79OriginalPremiumPathCoverage(
       // An original NO_ENTRY is never a purchased option, even with good quotes.
       if(!noEntry){
         if(!entry){missingAsk++;cell.entryClaimedPairsMissingCausalQuotedAsk++;
-          if(cohort==='TRAIN'||cohort==='TEST')for(const row of fixedRows){recordFixedAlert(cohort==='TRAIN'?row.train:row.test,null);if(fixedAlerts?.timing)recordConfirmed(cohort==='TRAIN'?row.confirmedTrain:row.confirmedTest,null);for(const cost of row.costs)recordQuoteCost(cohort==='TRAIN'?cost.train:cost.test,cost.scenario,null,null,c.lotSize);}
+          if(cohort==='TRAIN'||cohort==='TEST')for(const row of [...fixedRows,...(fixedCell?.rows??[])]){
+            recordFixedAlert(cohort==='TRAIN'?row.train:row.test,null);
+            if(fixedAlerts?.timing)recordConfirmed(cohort==='TRAIN'?row.confirmedTrain:row.confirmedTest,null);
+            for(const cost of row.costs)recordQuoteCost(cohort==='TRAIN'?cost.train:cost.test,cost.scenario,null,null,c.lotSize);
+          }
         }
         else {
           asOf++;cell.entryClaimedPairsWithClaimedDecisionAsk++;
@@ -748,7 +783,23 @@ export function auditPhase79OriginalPremiumPathCoverage(
           // Only actual eligible receipt-ordered post-decision marks contribute.
           // Equal weighting by original decision/contract pair; no-entry and
           // missing marks never become zero-return observations.
-          if(cohort==='TRAIN'||cohort==='TEST')for(const row of fixedRows){const depth=p.minBestBidAndAskDepthLots*c.lotSize;recordFixedAlert(cohort==='TRAIN'?row.train:row.test,replayFixedAlert(row.candidate,entry.ask,replayBook,depth));if(fixedAlerts?.timing){const response=replayConfirmedAlert(row.candidate,entry.ask,replayBook,depth,fixedAlerts.timing);recordConfirmed(cohort==='TRAIN'?row.confirmedTrain:row.confirmedTest,response);for(const cost of row.costs)recordQuoteCost(cohort==='TRAIN'?cost.train:cost.test,cost.scenario,entry.ask,response.responseBidPoints,c.lotSize);}}
+          if(cohort==='TRAIN'||cohort==='TEST'){
+            if(fixedCell&&after.length)(cohort==='TRAIN'?fixedCell.trainObservedDates:fixedCell.testObservedDates).add(d.sessionDate);
+            for(const [index,row] of fixedRows.entries()){
+             const depth=p.minBestBidAndAskDepthLots*c.lotSize;
+             const result=replayFixedAlert(row.candidate,entry.ask,replayBook,depth);
+             const response=fixedAlerts?.timing?replayConfirmedAlert(row.candidate,entry.ask,replayBook,depth,fixedAlerts.timing):null;
+             // Reuse identical replay result; cohort summaries never rerun or
+             // alter a candidate based on horizon, side or observed outcome.
+             for(const target of [row,...(fixedCell?[fixedCell.rows[index]]:[])]){
+              recordFixedAlert(cohort==='TRAIN'?target.train:target.test,result);
+              if(response){
+               recordConfirmed(cohort==='TRAIN'?target.confirmedTrain:target.confirmedTest,response);
+               for(const cost of target.costs)recordQuoteCost(cohort==='TRAIN'?cost.train:cost.test,cost.scenario,entry.ask,response.responseBidPoints,c.lotSize);
+              }
+             }
+            }
+          }
           recordExcursion(allExcursions,entry.ask,after,p,d.sessionDate);
           recordExcursion(excursionByGroup.get(g)!,entry.ask,after,p,d.sessionDate);
           for(const a of cohortAccumulators){
@@ -933,7 +984,11 @@ export function auditPhase79OriginalPremiumPathCoverage(
     originalPairsWithPotentialUndeclaredWeekdays:weekdayGapPairs,
     potentialUndeclaredWeekdayObservations:weekdayGapObservations,
     quotedExcursion:summarizeExcursion(allExcursions,entries),
-    fixedAlertComparison:fixedAlerts?{candidatesSha256:fixedAlerts.expectedCandidatesSha256,rows:fixedRows.map(r=>({candidate:{...r.candidate},train:summarizeFixedAlert(r.train),test:summarizeFixedAlert(r.test)})),confirmedTimingComparison:fixedAlerts.timing?{timing:{...fixedAlerts.timing},timingSha256:fixedAlerts.expectedTimingSha256!,rows:fixedRows.map(r=>({candidateId:r.candidate.id,train:summarizeConfirmed(r.confirmedTrain),test:summarizeConfirmed(r.confirmedTest)}))}:null,quoteCostComparison:fixedAlerts.costScenarios?{scenariosSha256:fixedAlerts.expectedCostScenariosSha256!,rows:fixedRows.flatMap(r=>r.costs.map(cost=>({candidateId:r.candidate.id,scenario:{...cost.scenario},train:summarizeQuoteCost(cost.train),test:summarizeQuoteCost(cost.test)}))),oneLotPerPair:true,winner:null,actualProfitabilityProven:false}:null,winner:null,policyOptimizationAuthorized:false,executionAuthorized:false,alertsAreNotFills:true}:null,
+    fixedAlertComparison:fixedAlerts?{candidatesSha256:fixedAlerts.expectedCandidatesSha256,...describeFixedRows(fixedRows,fixedAlerts),
+      byHorizonSide:[...fixedHorizonCells.values()].map(cell=>({horizon:cell.horizon,side:cell.side,originalEntryPairs:cell.originalEntryPairs,
+       purgedOverlapPairs:cell.purgedOverlapPairs,outcomeAfterCutoffPairs:cell.outcomeAfterCutoffPairs,trainPairs:cell.trainPairs,testPairs:cell.testPairs,
+       trainDistinctObservedDates:cell.trainObservedDates.size,testDistinctObservedDates:cell.testObservedDates.size,...describeFixedRows(cell.rows,fixedAlerts)})),
+      cohortComparisonIsNotHorizonRanking:true,winner:null,policyOptimizationAuthorized:false,executionAuthorized:false,alertsAreNotFills:true}:null,
     chronologicalComparison:comparison?{policy:{...comparison.policy},policySha256:comparison.expectedPolicySha256,...finishChronological(chronological,comparison.policy),
       cells:[...groups.entries()].map(([key,cell])=>({claimedRegime:cell.claimedRegime,horizon:cell.horizon,side:cell.side,...finishChronological(chronologicalGroups.get(key)!,comparison.policy)})).sort((a,b)=>JSON.stringify([a.claimedRegime,a.horizon,a.side]).localeCompare(JSON.stringify([b.claimedRegime,b.horizon,b.side]))),
       actualUntouchedOosVerified:false,policyOptimizationAuthorized:false,executionAuthorized:false}:null,

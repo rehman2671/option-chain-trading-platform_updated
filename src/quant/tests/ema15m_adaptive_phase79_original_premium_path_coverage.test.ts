@@ -1239,3 +1239,52 @@ describe('pinned one-lot quote cost sensitivity',()=>{
   assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,noTiming).status,'INVALID_EVIDENCE');
  });
 });
+
+
+describe('fixed policy diagnostics by all four horizons and both sides',()=>{
+ const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',outcomeThroughDate:'2027-01-15',embargoCalendarDays:0,minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+ const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+ const candidates=[{id:'late',armPoints:50,givebackPoints:20,targetPoints:100},{id:'early',armPoints:30,givebackPoints:20,targetPoints:60}];
+ const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+ const costScenarios=[{id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0}];
+ const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios)};
+ it('retains eight horizon-side cells and reconciles candidate, response and cost denominators',()=>{
+  const f=fixture();const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison;assert.ok(x);assert.equal(x.byHorizonSide.length,8);
+  assert.equal(new Set(x.byHorizonSide.map(c=>c.horizon+'-'+c.side)).size,8);
+  for(const c of x.byHorizonSide){
+   assert.equal(c.originalEntryPairs,1);assert.equal(c.trainPairs,0);assert.equal(c.testPairs,1);
+   assert.equal(c.testDistinctObservedDates,1);assert.equal(c.rows[0].test.givebackAlert,1);
+   assert.equal(c.confirmedTimingComparison?.rows[0].test.noAlert,1);
+   assert.equal(c.quoteCostComparison?.rows[0].test.originalPairs,1);
+   assert.equal(c.quoteCostComparison?.rows[0].test.netPaise,null);
+  }
+  for(const [i,row] of x.rows.entries()){
+   assert.equal(x.byHorizonSide.reduce((n,c)=>n+c.rows[i].test.originalPairs,0),row.test.originalPairs);
+   assert.equal(x.byHorizonSide.reduce((n,c)=>n+c.rows[i].test.targetAlert,0),row.test.targetAlert);
+  }
+  assert.equal(x.cohortComparisonIsNotHorizonRanking,true);assert.equal(x.winner,null);
+ });
+ it('retains missing entry in its own cohort without hiding it in other horizons',()=>{
+  const f=fixture();
+  for(const row of f.rows)if(row[2]==='OPT_20261120_1W_CE'&&row[3].includes('T09:28'))row[8]='0';
+  f.rebuild();f.repin();const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison;assert.ok(x);
+  const cell=x.byHorizonSide.find(c=>c.horizon==='1W'&&c.side==='CE');assert.ok(cell);
+  assert.equal(cell.rows[0].test.missingAsk,1);assert.equal(cell.testDistinctObservedDates,0);
+  assert.equal(cell.quoteCostComparison?.rows[0].test.missingAsk,1);
+  assert.equal(x.rows[0].test.missingAsk,1);
+  assert.equal(x.byHorizonSide.filter(c=>c.rows[0].test.missingAsk===1).length,1);
+ });
+ it('preserves outcome cutoff exclusions in every cohort even when no comparison result exists',()=>{
+  const f=fixture();const short={...policy,outcomeThroughDate:'2026-11-27'};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,{policy:short,expectedPolicySha256:hashPhase79Object(short)},grid);neverTrades(r);
+  const x=r.fixedAlertComparison;assert.ok(x);
+  assert.equal(x.byHorizonSide.reduce((n,c)=>n+c.outcomeAfterCutoffPairs,0),6);
+  assert.equal(x.byHorizonSide.reduce((n,c)=>n+c.testPairs,0),2);
+  for(const c of x.byHorizonSide.filter(c=>c.horizon!=='1W')){
+   assert.equal(c.outcomeAfterCutoffPairs,1);assert.equal(c.rows[0].test.originalPairs,0);
+   assert.equal(c.rows[0].test.meanObservedAlertGainPoints,null);
+  }
+ });
+});
