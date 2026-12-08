@@ -500,3 +500,28 @@ test('stored residual premium review excludes delayed pre-fill observation and r
   assert.equal(confirmed.mark,10400);
  }finally{db.close();}
 });
+
+test('derived paper exit reports missed first quote and explicit withdrawal permits fresh request',async()=>{
+ const {parsePositionalPaperReport,paperExitQuoteBlocked,buildPaperWithdrawal}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'snapshot',snapshot(r.simulatedScope,10)));
+  r=ok(append(db,r,'initial',quote(11)));
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:130,reason:'MANUAL_REVIEW'}));
+  const simulate=(min:number)=>simulatePendingPositionalExit(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId:'derived',at:at(min)},now);
+  assert.equal((simulate(12) as any).reason,'EXIT_REVIEW_AWAITING_FIRST_ELIGIBLE_QUOTE');
+  r=ok(append(db,r,'first',quote(13)));
+  const expired=ok(readPositionalPaperScenario(db,principal,id,at(15),now));
+  const v=parsePositionalPaperReport(expired,id);assert.ok(v);assert.equal(paperExitQuoteBlocked(v),true);
+  assert.equal((simulate(15) as any).reason,'EXIT_REVIEW_FIRST_QUOTE_EXPIRED');
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(15),now)).revision,r.revision);
+  const withdrawal=buildPaperWithdrawal(v,'withdraw',at(15),'STALE_REVIEW');assert.ok(withdrawal);
+  r=ok(appendPositionalPaperBatch(db,principal,id,withdrawal,now));
+  assert.equal(r.report.paperRemainingQuantity,130);
+  r=ok(append(db,r,'request2',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(16),requestId:'exit-b',quantity:130,reason:'MANUAL_REVIEW'}));
+  r=ok(append(db,r,'fresh',quote(17)));
+  const ready=parsePositionalPaperReport(r,id);assert.ok(ready);assert.equal(paperExitQuoteBlocked(ready),false);
+  const filled=ok(simulate(17));assert.equal(filled.report.paperRemainingQuantity,0);
+  assert.equal(filled.report.status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+ }finally{db.close();}
+});
