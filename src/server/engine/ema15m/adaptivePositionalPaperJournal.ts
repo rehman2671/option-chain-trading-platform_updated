@@ -455,6 +455,20 @@ export function replayAdaptivePositionalPaperJournal(
     reasons.push('SIMULATED_OVERNIGHT_STRESSED_LOSS_LIMIT_EXCEEDED');
   if(calendar.valid&&calendar.remaining<=policy.minDeclaredSessionsBeforeExpiry)
     reasons.push('EXPIRY_TRADING_SESSIONS_NEAR_OR_PASSED');
+  // A pending operator review is not a fill-ready request. Do not choose a
+  // more favorable later quote when the first eligible observation was missed.
+  if(request){
+    const first=firstUnconsumedPostRequestQuoteTime;
+    if(first===null)reasons.push('EXIT_REVIEW_AWAITING_FIRST_ELIGIBLE_QUOTE');
+    else if(evalAt-first>policy.maxSimulatedFillDelaySeconds*1000||
+      evalAt-first>policy.maxQuoteAgeMinutes*MS_MIN||
+      !currentWindow||first<ts(currentWindow.openAt))
+      reasons.push('EXIT_REVIEW_FIRST_QUOTE_EXPIRED');
+    else if(!q||ts(q.observedAt)!==first)
+      reasons.push('EXIT_REVIEW_FIRST_QUOTE_SUPERSEDED');
+    else if(!fullBidDepth)
+      reasons.push('EXIT_REVIEW_FIRST_QUOTE_DEPTH_INSUFFICIENT');
+  }
   const result:PaperReconciliationReport={
     ...base,errors:[],reasons,
     paperRemainingQuantity:p.remaining,openExitRequestQuantity:request?.remaining??0,
