@@ -940,3 +940,36 @@ test('overnight stress refuses prior-session quote after next session opens, and
   assert.equal(v.overnightStress.referenceBid,null);
  }finally{db.close();}
 });
+
+
+test('expiry review counts declared trading minutes and keeps residual after exact expiry cutoff',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  const r=ok(create(db));const final='2026-12-02T15:30:00+05:30',later=Date.parse(final);
+  const evaluate=(asOf:string)=>reviewStoredPositionalPremiumRisk(db,principal,id,{asOf,policy:explicitPremiumPolicy},later);
+  const before=evaluate('2026-12-02T15:20:00+05:30');assert.equal(before.status,'OK');if(before.status!=='OK')throw Error('review unavailable');
+  assert.equal(before.expiryReview.status,'EXPIRY_SESSION_REVIEW');assert.equal(before.expiryReview.remainingDeclaredMinutes,10);assert.equal(before.expiryReview.remainingDeclaredSessions,1);
+  assert.equal(before.expiryReview.activeSession,true);
+  const atClose=evaluate(final);assert.equal(atClose.status,'OK');if(atClose.status!=='OK')throw Error('review unavailable');
+  assert.equal(atClose.expiryReview.status,'RESIDUAL_SETTLEMENT_REVIEW');assert.equal(atClose.expiryReview.remainingDeclaredMinutes,0);
+  assert.equal(atClose.expiryReview.remainingUnits,130);assert.equal(atClose.expiryReview.residualDebitINR,13000);
+  assert.equal(atClose.expiryReview.requiresSettlementEvidence,true);assert.equal(atClose.expiryReview.realizedPnLINR,null);
+  assert.equal(atClose.expiryReview.automaticExit,false);assert.equal(atClose.expiryReview.automaticRoll,false);
+  assert.ok(parseStoredPremiumReview(atClose,id,r.revision,r.tailHash,final,explicitPremiumPolicy));
+  assert.equal(parseStoredPremiumReview({...atClose,expiryReview:{...atClose.expiryReview,settlementVerified:true}},id,r.revision,r.tailHash,final,explicitPremiumPolicy),null);
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,final,later)).revision,r.revision);
+ }finally{db.close();}
+});
+test('expiry review excludes closed-session gaps from remaining trading time',async()=>{
+ const db=new Database(':memory:');init(db);
+ try{
+  ok(create(db));const asOf='2026-11-27T15:30:00+05:30';
+  const raw=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf,policy:explicitPremiumPolicy},Date.parse(asOf));
+  assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('review unavailable');
+  assert.equal(raw.expiryReview.status,'EXPIRY_NEAR_REVIEW');
+  assert.equal(raw.expiryReview.remainingDeclaredSessions,1);assert.equal(raw.expiryReview.remainingDeclaredMinutes,375);
+  assert.equal(raw.expiryReview.nextAvailableSessionAt,'2026-12-02T09:15:00+05:30');assert.equal(raw.expiryReview.activeSession,false);
+  assert.equal(raw.expiryReview.calendarAuthenticated,false);
+ }finally{db.close();}
+});
