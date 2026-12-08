@@ -4,7 +4,7 @@ import {NativePaperObservationPanel} from './NativePaperObservationPanel.js';
 import {StoredPremiumReviewPanel} from './StoredPremiumReviewPanel.js';
 import {StructuredPositionalOpening,blankOpening,buildStructuredOpening} from './StructuredPositionalOpening.js';
 type Item={scenarioId:string;revision?:number;horizon?:string;optionType?:string;status:string};
-type Report={instrumentKey:string;openedAt:string;latestQuoteAt:string|null;observationBoundaryAt:string|null;lotSize:number;latestEventAt:string;pendingExitReviewId:string|null;horizon:string;optionType:string;revision:number;tailHash:string;simulatedScope:string;cashFlow:{gross:number;proceeds:number;remainingCost:number}|null;status:string;paperRemainingQuantity:number;openExitRequestQuantity:number;simulatedStressedLossINR:number|null;reasons:string[]};
+type Report={latestSnapshotAt:string|null;instrumentKey:string;openedAt:string;latestQuoteAt:string|null;observationBoundaryAt:string|null;lotSize:number;latestEventAt:string;pendingExitReviewId:string|null;horizon:string;optionType:string;revision:number;tailHash:string;simulatedScope:string;cashFlow:{gross:number;proceeds:number;remainingCost:number}|null;status:string;paperRemainingQuantity:number;openExitRequestQuantity:number;simulatedStressedLossINR:number|null;reasons:string[]};
 const object=(x:unknown):x is Record<string,any>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const safe=(x:unknown)=>object(x)&&x.mode==='OFFLINE_PAPER_ONLY'&&x.orderAuthorized===false&&x.liveExecutionAuthorized===false&&x.brokerAuthenticated===false&&x.status==='OK';
 const identifier=(x:unknown):x is string=>typeof x==='string'&&/^[A-Za-z0-9:_-]{1,128}$/.test(x);
@@ -108,14 +108,22 @@ export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
   !Number.isFinite(eventClock(first.event.at))||!Number.isFinite(eventClock(last.event.at))||eventClock(last.event.at)<eventClock(first.event.at))return null;
  const lotSize=first.event.lotSize,latestEventAt=last.event.at,openedAt=first.event.at,instrumentKey=first.event.instrumentKey;
  if(typeof instrumentKey!=='string'||!/^(NSE_FO|BSE_FO)\|[0-9]{1,20}$/.test(instrumentKey))return null;
- let latestQuoteAt:string|null=null,observationBoundaryAt:string|null=null,previousClock=eventClock(openedAt);
+ let latestSnapshotAt:string|null=null,latestQuoteAt:string|null=null,observationBoundaryAt:string|null=null,previousClock=eventClock(openedAt);
  for(const [i,row] of journal.entries.entries()){
   if(!object(row)||row.sequence!==i+1||!object(row.event))return null;
   const e=row.event,t=eventClock(e.at);
   if(!Number.isFinite(t)||t<previousClock)return null;
   previousClock=t;
-  if(e.kind==='RECOVERY_STARTED'){observationBoundaryAt=e.at;latestQuoteAt=null;}
+  if(e.kind==='RECOVERY_STARTED'){observationBoundaryAt=e.at;latestQuoteAt=null;latestSnapshotAt=null;}
   if(e.kind==='SIMULATED_EXIT_FILL')observationBoundaryAt=e.at;
+  if(e.kind==='MOCK_BROKER_SNAPSHOT'){
+   const snap=e.snapshot;
+   if(!object(snap)||snap.source!=='SIMULATED_BROKER_FIXTURE'||snap.accountScopeId!==raw.simulatedScope||
+    snap.instrumentKey!==instrumentKey||snap.productType!=='NRML'||snap.accountView!=='COMPLETE'||
+    !Number.isFinite(eventClock(snap.checkedAt))||eventClock(snap.checkedAt)>t||eventClock(snap.checkedAt)<eventClock(openedAt)||
+    latestSnapshotAt!==null&&eventClock(snap.checkedAt)<=eventClock(latestSnapshotAt))return null;
+   latestSnapshotAt=snap.checkedAt;
+  }
   if(e.kind==='OPTION_L1_OBSERVED'){
    if(!object(e.quote)||e.quote.instrumentKey!==instrumentKey||!Number.isFinite(eventClock(e.quote.observedAt))||
     eventClock(e.quote.observedAt)>t||eventClock(e.quote.observedAt)<eventClock(openedAt)||
@@ -130,7 +138,7 @@ export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
  const pendingExitReviewId=raw.pendingExitReviewId===undefined?null:raw.pendingExitReviewId;
  if(pendingExitReviewId!==null&&(!identifier(pendingExitReviewId)||r.openExitRequestQuantity===0))return null;
  if(raw.pendingExitReviewId===null&&r.openExitRequestQuantity>0)return null;
- return {instrumentKey,openedAt,latestQuoteAt,observationBoundaryAt,lotSize,latestEventAt,pendingExitReviewId,horizon:raw.horizon,optionType:raw.optionType,revision:raw.revision,tailHash:raw.tailHash,simulatedScope:raw.simulatedScope,cashFlow:cash?{gross:cash.simulatedGrossClosedPnlPaise,proceeds:cash.simulatedExitProceedsPaise,remainingCost:cash.remainingPremiumCostPaise}:null,status:r.status,paperRemainingQuantity:r.paperRemainingQuantity,openExitRequestQuantity:r.openExitRequestQuantity,simulatedStressedLossINR:r.simulatedStressedLossINR,reasons:r.reasons};
+ return {latestSnapshotAt,instrumentKey,openedAt,latestQuoteAt,observationBoundaryAt,lotSize,latestEventAt,pendingExitReviewId,horizon:raw.horizon,optionType:raw.optionType,revision:raw.revision,tailHash:raw.tailHash,simulatedScope:raw.simulatedScope,cashFlow:cash?{gross:cash.simulatedGrossClosedPnlPaise,proceeds:cash.simulatedExitProceedsPaise,remainingCost:cash.remainingPremiumCostPaise}:null,status:r.status,paperRemainingQuantity:r.paperRemainingQuantity,openExitRequestQuantity:r.openExitRequestQuantity,simulatedStressedLossINR:r.simulatedStressedLossINR,reasons:r.reasons};
 }
 export function paperExitQuoteBlocked(report:Report){
  return report.reasons.some(reason=>reason.startsWith('EXIT_REVIEW_FIRST_QUOTE_')||reason==='EXIT_REVIEW_AWAITING_FIRST_ELIGIBLE_QUOTE');
@@ -159,6 +167,25 @@ export function buildPaperQuoteObservation(report:Report,input:{eventId:string;a
   !premiumText(bid)||!premiumText(ask)||Number(ask)<=Number(bid)||!depthText(bidQty)||!depthText(askQty))return null;
  return {expectedRevision:report.revision,expectedTailHash:report.tailHash,events:[{eventId,event:{kind:'OPTION_L1_OBSERVED',at,quote:{observedAt,instrumentKey:report.instrumentKey,bid:Number(bid),ask:Number(ask),bidQty:Number(bidQty),askQty:Number(askQty)}}}]};
 }
+const fixtureProtectionStatuses=['ACTIVE_NATIVE_SELL','ABSENT','UNKNOWN','CANCEL_PENDING','CANCELLED','FILLED','REJECTED'] as const;
+const snapshotCount=(v:string)=>/^\d{1,7}$/.test(v)&&qty(Number(v))&&Number(v)<=1000000;
+const blankSnapshot=()=>({eventId:'',at:'',checkedAt:'',netLongQuantity:'',netShortQuantity:'',protectedQuantity:'',unresolvedOtherSellOrders:'',protectionStatus:'',protectionOrderId:'',stopTrigger:''});
+type SnapshotDraft=ReturnType<typeof blankSnapshot>;
+/** Record explicit simulated account evidence including mismatches. Never synthesize protection from the position. */
+export function buildPaperReconciliation(report:Report,d:SnapshotDraft){
+ const receipt=eventClock(d.at),checked=eventClock(d.checkedAt),last=eventClock(report.latestEventAt),opened=eventClock(report.openedAt);
+ if(!identifier(d.eventId)||!/^SIMULATED_[a-f0-9]{64}$/.test(report.simulatedScope)||!/^(NSE_FO|BSE_FO)\|[0-9]{1,20}$/.test(report.instrumentKey)||
+  ![receipt,checked,last,opened].every(Number.isFinite)||receipt<last||checked>receipt||checked<opened||
+  (report.latestSnapshotAt!==null&&(!Number.isFinite(eventClock(report.latestSnapshotAt))||checked<=eventClock(report.latestSnapshotAt)))||
+  (report.observationBoundaryAt!==null&&(!Number.isFinite(eventClock(report.observationBoundaryAt))||checked<=eventClock(report.observationBoundaryAt)))||
+  ![d.netLongQuantity,d.netShortQuantity,d.protectedQuantity,d.unresolvedOtherSellOrders].every(snapshotCount)||
+  !fixtureProtectionStatuses.some(s=>s===d.protectionStatus)||
+  (d.protectionOrderId!==''&&!identifier(d.protectionOrderId))||(d.stopTrigger!==''&&!premiumText(d.stopTrigger)))return null;
+ return {expectedRevision:report.revision,expectedTailHash:report.tailHash,events:[{eventId:d.eventId,event:{kind:'MOCK_BROKER_SNAPSHOT',at:d.at,
+  snapshot:{source:'SIMULATED_BROKER_FIXTURE',checkedAt:d.checkedAt,accountScopeId:report.simulatedScope,instrumentKey:report.instrumentKey,productType:'NRML',accountView:'COMPLETE',
+   netLongQuantity:Number(d.netLongQuantity),netShortQuantity:Number(d.netShortQuantity),protectedQuantity:Number(d.protectedQuantity),unresolvedOtherSellOrders:Number(d.unresolvedOtherSellOrders),
+   protectionStatus:d.protectionStatus,protectionOrderId:d.protectionOrderId||null,stopTrigger:d.stopTrigger===''?null:Number(d.stopTrigger)}}}]};
+}
 /** Recovery invalidates previous fixture evidence; does not change holdings or cancel an exit review. */
 export function buildPaperRecovery(report:Report,eventId:string,at:string){
  if(!identifier(eventId)||!Number.isFinite(eventClock(at))||!Number.isFinite(eventClock(report.latestEventAt))||eventClock(at)<eventClock(report.latestEventAt))return null;
@@ -184,7 +211,8 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
  const resetReview=()=>{setReviewEventId('');setReviewId('');setReviewAt('');setReviewQty('');setReviewReason('MANUAL_REVIEW');};
  const blankQuote={eventId:'',at:'',observedAt:'',bid:'',ask:'',bidQty:'',askQty:''};
  const [quoteInput,setQuoteInput]=useState(blankQuote),[recoveryId,setRecoveryId]=useState(''),[recoveryAt,setRecoveryAt]=useState('');
- const resetEvidence=()=>{setQuoteInput(blankQuote);setRecoveryId('');setRecoveryAt('');};
+ const [snapshotDraft,setSnapshotDraft]=useState(blankSnapshot);
+ const resetEvidence=()=>{setQuoteInput(blankQuote);setRecoveryId('');setRecoveryAt('');setSnapshotDraft(blankSnapshot());};
  const [notice,setNotice]=useState('');
  const [entryMode,setEntryMode]=useState<'structured'|'manual'|'adaptive'>('structured');
  const [openingDraft,setOpeningDraft]=useState(blankOpening);
@@ -202,7 +230,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
    else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));setReviewQueue(parsePositionalReviewQueue(raw));}
   }catch{if(!controller.signal.aborted)setError('Hypothetical scenario evidence unavailable. No execution authority.');}
  };
- const mutate=async(action:'create'|'batch'|'simulate'|'withdraw'|'review'|'quote'|'recovery')=>{
+ const mutate=async(action:'create'|'batch'|'simulate'|'withdraw'|'review'|'quote'|'recovery'|'reconcile')=>{
   if(mutation.current)return;
   const id=action==='create'?newId.trim():selected;
   if(!identifier(id)||action!=='create'&&!detail){setError('Choose a valid scenario and refresh its revision.');return;}
@@ -224,6 +252,9 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
    }else if(action==='quote'){
     payload=buildPaperQuoteObservation(detail!,quoteInput);
     if(!payload)throw Error('invalid observation');
+   }else if(action==='reconcile'){
+    payload=buildPaperReconciliation(detail!,snapshotDraft);
+    if(!payload)throw Error('invalid reconciliation fixture');
    }else if(action==='recovery'){
     payload=buildPaperRecovery(detail!,recoveryId.trim(),recoveryAt.trim());
     if(!payload)throw Error('invalid recovery');
@@ -241,7 +272,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
   pending.current?.abort();setExposure(null);setReviewQueue(null);
   const controller=new AbortController();mutation.current=controller;setBusy(true);setError('');setNotice('');
   try{
-   const suffix=action==='batch'||action==='withdraw'||action==='review'||action==='quote'||action==='recovery'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
+   const suffix=action==='batch'||action==='withdraw'||action==='review'||action==='quote'||action==='recovery'||action==='reconcile'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
    const res=await apiFetch('/api/auth/positional-paper/'+encodeURIComponent(id)+suffix,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal:controller.signal});
    if(!res.ok)throw Error(res.status===409?'Conflict':'Unconfirmed');
    const parsed=parsePositionalPaperReport(await res.json(),id);
@@ -302,6 +333,16 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
     <p className="text-slate-400">Latest observed quote: {detail.latestQuoteAt??'None'} · fill/recovery cutoff: {detail.observationBoundaryAt??'None'}. Thin depth is valid evidence but does not establish a fill.</p>
     <button type="button" disabled={busy||!buildPaperQuoteObservation(detail,quoteInput)} onClick={()=>void mutate('quote')} className="border rounded p-2 disabled:opacity-50">Record hypothetical observation</button>
    </details>}
+   <details className="border border-slate-700 rounded p-2 space-y-2">
+    <summary>Record simulated account reconciliation</summary>
+    <p>Explicit complete hypothetical NRML account fixture for {detail.instrumentKey}. Expected remaining units: {detail.paperRemainingQuantity}. Record actual fixture values even when they disagree; no auto-fill of quantities, broker access or stop installation.</p>
+    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+     {([['eventId','Reconciliation event ID'],['checkedAt','Snapshot capture timestamp'],['at','Snapshot receipt timestamp'],['netLongQuantity','Fixture net long units'],['netShortQuantity','Fixture net short units'],['protectedQuantity','Fixture protected units'],['unresolvedOtherSellOrders','Other unresolved SELL count'],['protectionOrderId','Fixture protection ID (optional)'],['stopTrigger','Fixture stop premium (optional)']] as const).map(([k,label])=><label key={k}>{label}<input aria-label={label} value={snapshotDraft[k]} disabled={busy} maxLength={k==='eventId'||k==='protectionOrderId'?128:k==='at'||k==='checkedAt'?40:12} onChange={e=>setSnapshotDraft(old=>({...old,[k]:e.target.value}))} className="w-full bg-slate-950 border rounded p-2"/></label>)}
+    </div>
+    <label>Fixture protection status <select aria-label="Fixture protection status" disabled={busy} value={snapshotDraft.protectionStatus} onChange={e=>setSnapshotDraft(old=>({...old,protectionStatus:e.target.value}))} className="bg-slate-950 border rounded p-1"><option value="">Choose explicit status</option>{fixtureProtectionStatuses.map(status=><option key={status} value={status}>{status.replaceAll('_',' ')}</option>)}</select></label>
+    <p className="text-slate-400">Latest capture: {detail.latestSnapshotAt??'None'} · last fill/recovery cutoff: {detail.observationBoundaryAt??'None'}. Mismatched or unprotected fixtures remain blocked by the durable replay.</p>
+    <button type="button" disabled={busy||!buildPaperReconciliation(detail,snapshotDraft)} onClick={()=>void mutate('reconcile')} className="border rounded p-2 disabled:opacity-50">Record hypothetical reconciliation</button>
+   </details>
    <details className="border border-slate-700 rounded p-2 space-y-2">
     <summary>Record simulated recovery boundary</summary>
     <p>Explicitly reset prior fixture reconciliation and quote readiness, retaining simulated holdings and any pending exit review. No broker connection or actual restart is performed.</p>

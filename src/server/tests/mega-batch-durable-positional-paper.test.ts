@@ -706,3 +706,63 @@ test('structured opening keeps durable server authority for future event, duplic
   assert.equal(createPositionalPaperScenario(db,principal,'new-id',valid.payload,now).status,'DENIED');
  }finally{db.close();}
 });
+
+
+function reconciliationDraft(min:number,patch:Record<string,string>={}){
+ return {eventId:'snap-'+min,at:at(min),checkedAt:at(min),netLongQuantity:'130',netShortQuantity:'0',protectedQuantity:'130',unresolvedOtherSellOrders:'0',protectionStatus:'ACTIVE_NATIVE_SELL',protectionOrderId:'SIMULATED_STOP',stopTrigger:'85',...patch};
+}
+test('structured reconciliation records negative fixture states and only reconciles on fresh matching evidence',async()=>{
+ const {parsePositionalPaperReport,buildPaperReconciliation}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'q',quote(10)));
+  const record=(min:number,patch:Record<string,string>={})=>{
+   const v=parsePositionalPaperReport(r,id);assert.ok(v);
+   const p=buildPaperReconciliation(v,reconciliationDraft(min,patch));assert.ok(p);
+   r=ok(appendPositionalPaperBatch(db,principal,id,p,now));
+  };
+  record(11,{netLongQuantity:'65'});
+  assert.equal(r.report.status,'WAITING_FOR_RECONCILIATION');
+  assert.ok(r.report.reasons.includes('MOCK_BROKER_POSITION_QUANTITY_MISMATCH'));
+  record(12,{protectionStatus:'ABSENT',protectedQuantity:'0',protectionOrderId:'',stopTrigger:''});
+  assert.equal(r.report.status,'BLOCKED_PROTECTION');
+  record(13,{unresolvedOtherSellOrders:'1'});assert.equal(r.report.status,'BLOCKED_PROTECTION');
+  record(14);assert.equal(r.report.status,'RECONCILED_PAPER_HOLD');
+  const v=parsePositionalPaperReport(r,id);assert.ok(v);assert.equal(v.latestSnapshotAt,at(14));
+  assert.equal(r.report.paperRemainingQuantity,130);assert.equal(r.simulatedCashFlow.simulatedExitedQuantity,0);
+ }finally{db.close();}
+});
+test('structured reconciliation rejects repeat or future capture clocks and invalid counts without changing journal',async()=>{
+ const {parsePositionalPaperReport,buildPaperReconciliation,buildPaperRecovery}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'initial-snapshot',snapshot(r.simulatedScope,10)));
+  let v=parsePositionalPaperReport(r,id);assert.ok(v);
+  for(const patch of [{checkedAt:at(10)},{checkedAt:at(12)},{at:at(9)},{netLongQuantity:''},{netShortQuantity:'-1'},{protectedQuantity:'1.5'},{unresolvedOtherSellOrders:'1000001'},{protectionStatus:'BROKER_AUTHENTICATED'},{protectionOrderId:'bad id'},{stopTrigger:'0'}])assert.equal(buildPaperReconciliation(v,reconciliationDraft(11,patch)),null);
+  const recovery=buildPaperRecovery(v,'restart',at(12));assert.ok(recovery);
+  r=ok(appendPositionalPaperBatch(db,principal,id,recovery,now));
+  v=parsePositionalPaperReport(r,id);assert.ok(v);assert.equal(v.latestSnapshotAt,null);
+  assert.equal(buildPaperReconciliation(v,reconciliationDraft(13,{checkedAt:at(12)})),null);
+  const valid=buildPaperReconciliation(v,reconciliationDraft(13));assert.ok(valid);
+  assert.equal(appendPositionalPaperBatch(db,other,id,valid,now).status,'DENIED');
+  r=ok(appendPositionalPaperBatch(db,principal,id,valid,now));
+  assert.equal(appendPositionalPaperBatch(db,principal,id,valid,now).status,'CONFLICT');
+ }finally{db.close();}
+});
+test('structured reconciliation supports explicit post-fill zero position clearance with no capital authority',async()=>{
+ const {parsePositionalPaperReport,buildPaperReconciliation}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));r=ok(append(db,r,'snap',snapshot(r.simulatedScope,10)));r=ok(append(db,r,'q',quote(11)));
+  r=ok(append(db,r,'request',{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:130,reason:'MANUAL_REVIEW'}));
+  r=ok(append(db,r,'post',quote(13)));
+  r=ok(append(db,r,'fill',{kind:'SIMULATED_EXIT_FILL',at:at(13),requestId:'exit-a',quantity:130,quoteObservedAt:at(13),bid:105}));
+  assert.equal(r.report.status,'PAPER_CLOSED_PENDING_RECONCILIATION');
+  const v=parsePositionalPaperReport(r,id);assert.ok(v);
+  const zero={netLongQuantity:'0',netShortQuantity:'0',protectedQuantity:'0',protectionStatus:'ABSENT',protectionOrderId:'',stopTrigger:''};
+  assert.equal(buildPaperReconciliation(v,reconciliationDraft(14,{...zero,checkedAt:at(13)})),null);
+  const p=buildPaperReconciliation(v,reconciliationDraft(14,zero));assert.ok(p);
+  r=ok(appendPositionalPaperBatch(db,principal,id,p,now));
+  assert.equal(r.report.status,'PAPER_CLOSED_RECONCILED');assert.equal(r.simulatedCashFlow.actualRealizedPnlPaise,null);
+ }finally{db.close();}
+});
