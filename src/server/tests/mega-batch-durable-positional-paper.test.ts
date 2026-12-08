@@ -872,3 +872,36 @@ test('stored partial profit preview is revision bound, read-only and blocked by 
   assert.equal(blocked.partialProfit?.reviewUnits,0);assert.equal(blocked.partialProfit?.status,'RECONCILIATION_OR_PENDING_REVIEW');
  }finally{db.close();}
 });
+
+
+test('underlying regime context recomputes directional review and refuses future, incomplete or stale candle evidence',async()=>{
+ const {reviewPositionRegime,validRegimeContext}=await import('../engine/ema15m/positionalRegimeReview.js');
+ const i=input();const days=['2026-11-20','2026-11-21','2026-11-22','2026-11-23','2026-11-24','2026-11-25'];
+ const candles=days.flatMap((d,j)=>Array.from({length:j===5?3:25},(_,k)=>{
+  const t=Date.parse(d+'T09:15:00+05:30')+k*900000,p=20000+(j*25+k)*5;
+  return {timestamp:new Date(t).toISOString(),availableAt:new Date(t+900000).toISOString(),open:p,high:p+6,low:p-1,close:p+5,isClosed:true as const};
+ }));
+ const x={source:'HYPOTHETICAL_UNDERLYING_CANDLES' as const,indexKey:'NSE_INDEX|Nifty 50',maximumAgeMinutes:15,candles};
+ assert.ok(validRegimeContext(x));
+ const asOf='2026-11-25T10:01:00+05:30';
+ const a=reviewPositionRegime(x,asOf,i.sessions,'CE');assert.equal(a.status,'ALIGNED_TREND_REVIEW');assert.equal(a.orderAuthorized,false);assert.equal(a.contractMappingVerified,false);
+ assert.equal(reviewPositionRegime(x,asOf,i.sessions,'PE').status,'OPPOSITE_TREND_REVIEW');
+ assert.equal(reviewPositionRegime({...x,candles:candles.filter((_,j)=>j!==5)},asOf,i.sessions,'CE').reason,'INCOMPLETE_CANDLE_SESSION');
+ assert.equal(reviewPositionRegime({...x,candles:[...candles.slice(0,-1),{...candles.at(-1)!,availableAt:'2026-11-25T10:02:00+05:30'}]},asOf,i.sessions,'CE').reason,'NONCAUSAL_CANDLE');
+ assert.equal(reviewPositionRegime(x,'2026-11-25T11:00:00+05:30',i.sessions,'CE').status,'EVIDENCE_UNAVAILABLE');
+});
+test('stored regime context is read-only and response rejects invented authority',async()=>{
+ const {parseStoredPremiumReview}=await import('../../components/StoredPremiumReviewPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  const r=ok(create(db));
+  const regimeContext={source:'HYPOTHETICAL_UNDERLYING_CANDLES',indexKey:'NSE_INDEX|Nifty 50',maximumAgeMinutes:15,candles:[]};
+  const raw=reviewStoredPositionalPremiumRisk(db,principal,id,{asOf:at(12),policy:explicitPremiumPolicy,regimeContext},now);
+  assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('unavailable');
+  assert.equal(raw.regimeContext?.status,'EVIDENCE_UNAVAILABLE');
+  assert.ok(parseStoredPremiumReview(raw,id,r.revision,r.tailHash,at(12),explicitPremiumPolicy,null,regimeContext));
+  assert.equal(parseStoredPremiumReview({...raw,regimeContext:{...raw.regimeContext,automaticExit:true}},id,r.revision,r.tailHash,at(12),explicitPremiumPolicy,null,regimeContext),null);
+  assert.equal(reviewStoredPositionalPremiumRisk(db,other,id,{asOf:at(12),policy:explicitPremiumPolicy,regimeContext},now).status,'DENIED');
+  assert.equal(ok(readPositionalPaperScenario(db,principal,id,at(12),now)).revision,r.revision);
+ }finally{db.close();}
+});
