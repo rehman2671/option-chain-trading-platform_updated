@@ -332,9 +332,9 @@ export function simulatePendingPositionalExit(db:Database.Database,p:VerifiedPri
   const s=decode(row,p.userId,scenarioId,now);if(!s)return fail('UNAVAILABLE','STORED_SCENARIO_INVALID');
   if(row.revision!==input.expectedRevision||row.tail_hash!==input.expectedTailHash)return fail('CONFLICT','SCENARIO_REVISION_CHANGED');
   const report=replayAdaptivePositionalPaperJournal(s.journal,input.at,s.policy,s.sessions);
-  if(!['PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'].includes(report.status))return fail('INVALID','SIMULATED_FILL_REQUIRES_RECONCILED_REVIEW');
   const quoteBlock=report.reasons.find(reason=>reason.startsWith('EXIT_REVIEW_FIRST_QUOTE_')||reason==='EXIT_REVIEW_AWAITING_FIRST_ELIGIBLE_QUOTE');
   if(quoteBlock)return fail('INVALID',quoteBlock);
+  if(!['PAPER_EXIT_REVIEW_PENDING','PAPER_PARTIAL_EXIT'].includes(report.status))return fail('INVALID','SIMULATED_FILL_REQUIRES_RECONCILED_REVIEW');
   const request=[...s.journal.entries].reverse().find(e=>e.event.kind==='OPERATOR_EXIT_REVIEW_REQUESTED')?.event;
   const quote=[...s.journal.entries].reverse().find(e=>e.event.kind==='OPTION_L1_OBSERVED')?.event;
   if(request?.kind!=='OPERATOR_EXIT_REVIEW_REQUESTED'||quote?.kind!=='OPTION_L1_OBSERVED')return fail('INVALID','PENDING_REVIEW_OR_QUOTE_MISSING');
