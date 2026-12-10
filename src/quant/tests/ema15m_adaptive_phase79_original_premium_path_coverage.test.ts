@@ -1171,3 +1171,36 @@ describe('fixed candidate alert comparison over identical chronological cohorts'
   assert.equal(replayFixedAlert(candidates[1],100,[q(1,1,0,0)],50).outcome,'NO_ELIGIBLE_BID');
  });
 });
+
+
+describe('confirmed peak and bounded response diagnostics',()=>{
+ const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+ const candidate={id:'late',armPoints:50,givebackPoints:20,targetPoints:100};
+ it('single spike cannot arm giveback; two separated observations confirm conservative peak',async()=>{
+  const {replayConfirmedAlert}=await import('../../server/engine/ema15m/phase79FixedAlertReplay.js');
+  const q=(t:number,bid:number,bidQty=50)=>({event:t*1000,available:t*1000,bid,bidQty});
+  assert.equal(replayConfirmedAlert(candidate,100,[q(1,170),q(61,120)],50,timing).outcome,'NO_ALERT_OBSERVED');
+  const r=replayConfirmedAlert(candidate,100,[q(1,170),q(61,180),q(121,150),q(181,140)],50,timing);
+  assert.equal(r.outcome,'GIVEBACK_ALERT');assert.equal(r.alertGainPoints,50);assert.equal(r.responseGainPoints,40);assert.equal(r.responseDelaySeconds,60);
+  assert.equal(replayConfirmedAlert(candidate,100,[q(1,170),q(30,0,0),q(61,180),q(121,140)],50,timing).outcome,'NO_ALERT_OBSERVED');
+ });
+ it('first bounded thin book is not replaced by later favorable quote, and response never crosses session day',async()=>{
+  const {replayConfirmedAlert}=await import('../../server/engine/ema15m/phase79FixedAlertReplay.js');
+  const q=(t:number,bid:number,bidQty=50)=>({event:t*1000,available:t*1000,bid,bidQty});
+  const r=replayConfirmedAlert(candidate,100,[q(1,210),q(61,0,0),q(91,230)],50,timing);
+  assert.equal(r.responseStatus,'FIRST_BOOK_ILLIQUID');assert.equal(r.responseGainPoints,null);
+  assert.equal(replayConfirmedAlert(candidate,100,[q(1,210),q(200,220)],50,timing).responseStatus,'NO_BOUNDED_BOOK');
+  assert.equal(replayConfirmedAlert(candidate,100,[q(66590,210),q(66610,220)],50,timing).responseStatus,'NO_BOUNDED_BOOK');
+ });
+ it('retains identical cohort denominator and requires unchanged timing pin',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',outcomeThroughDate:'2027-01-15',embargoCalendarDays:0,minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+  const candidates=[candidate,{id:'early',armPoints:30,givebackPoints:20,targetPoints:60}];
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison?.confirmedTimingComparison;assert.ok(x);assert.equal(x.rows[0].test.originalPairs,8);assert.equal(x.rows[0].test.noAlert,8);
+  assert.equal(x.rows[1].test.targetAlert,8);assert.equal(x.rows[1].test.noBoundedBook,8);assert.equal(x.rows[1].test.meanResponseGainPoints,null);
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,timing:{...timing,minimumConfirmSeconds:30}}).status,'INVALID_EVIDENCE');
+ });
+});
