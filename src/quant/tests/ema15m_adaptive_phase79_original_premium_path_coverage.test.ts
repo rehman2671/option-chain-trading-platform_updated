@@ -1540,3 +1540,178 @@ describe('pinned cross-fold robustness diagnostics',()=>{
   assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,noFolds).status,'INVALID_EVIDENCE');
  });
 });
+
+
+describe('pinned adverse cost stress of training-selected candidates',()=>{
+ const base={id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0};
+ const mild={...base,id:'mild',roundTripFeesPaisePerLot:10000};
+ const severe={...base,id:'severe',roundTripFeesPaisePerLot:200000};
+ const costScenarios=[base,mild,severe];
+ const selection={costScenarioId:'base',minimumCommonPairs:1,minimumDistinctDates:1,minimumCommonCoveragePercent:100};
+ const costStress={scenarioIds:['mild','severe'],minimumPositiveScenarioPercent:100,maximumNegativeScenarios:0};
+ it('keeps the training candidate under adverse cost assumptions and reports negative stress',async()=>{
+  const {emptyCommonCohort,recordCommonPair}=await import('../../server/engine/ema15m/phase79HorizonTrainingSelection.js');
+  const {emptyStressCases,recordStressPair,describeCostStress}=await import('../../server/engine/ema15m/phase79MultiScenarioStress.js');
+  const train=emptyCommonCohort(['a','b']),test=emptyCommonCohort(['a','b']),cases=emptyStressCases(costStress,costScenarios,['a','b']);
+  recordCommonPair(train,base,100,[140,130],50,'2026-08-01');
+  recordCommonPair(test,base,100,[120,160],50,'2026-09-01');
+  recordStressPair(cases,100,[120,160],50,'2026-09-01');
+  const r=describeCostStress(train,test,cases,selection,costStress);
+  assert.equal(r.trainingSelection.candidateId,'a');assert.equal(r.validatedScenarios,2);assert.equal(r.negativeScenarios,1);
+  assert.equal(r.rows[0].selectedCandidate?.netPaise,'90000');assert.equal(r.rows[1].selectedCandidate?.netPaise,'-100000');
+  assert.equal(r.rows[1].deteriorationPaise,'200000');assert.equal(r.status,'STRESS_MINIMA_NOT_MET');assert.equal(r.executionAuthorized,false);
+ });
+ it('rejects duplicate, baseline, unknown or more favorable stress assumptions',async()=>{
+  const {validCostStressPolicy}=await import('../../server/engine/ema15m/phase79MultiScenarioStress.js');
+  assert.equal(validCostStressPolicy(costStress,costScenarios,selection),true);
+  for(const ids of [['mild','mild'],['base'],['unknown']])assert.equal(validCostStressPolicy({...costStress,scenarioIds:ids},costScenarios,selection),false);
+  assert.equal(validCostStressPolicy({...costStress,scenarioIds:['base']},costScenarios,{...selection,costScenarioId:'mild'}),false);
+ });
+ it('rejects unequal evidence and never interprets missing responses as zero',async()=>{
+  const {emptyCommonCohort,recordCommonPair}=await import('../../server/engine/ema15m/phase79HorizonTrainingSelection.js');
+  const {emptyStressCases,recordStressPair,describeCostStress}=await import('../../server/engine/ema15m/phase79MultiScenarioStress.js');
+  const train=emptyCommonCohort(['a','b']),test=emptyCommonCohort(['a','b']),cases=emptyStressCases(costStress,costScenarios,['a','b']);
+  recordCommonPair(train,base,100,[140,130],50,'2026-08-01');
+  recordCommonPair(test,base,100,[120,160],50,'2026-09-01');
+  recordStressPair(cases,100,[120,null],50,'2026-09-01');
+  const r=describeCostStress(train,test,cases,selection,costStress);
+  assert.equal(r.validatedScenarios,0);assert.equal(r.zeroScenarios,0);assert.equal(r.worstValidatedNetPaise,null);assert.equal(r.status,'INSUFFICIENT_STRESS_EVIDENCE');
+ });
+ it('integrates eight outer and inner cohort reports and rejects changed policy pins',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',embargoCalendarDays:0,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+  const candidates=[{id:'late',armPoints:50,givebackPoints:20,targetPoints:100},{id:'early',armPoints:30,givebackPoints:20,targetPoints:60}];
+  const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+  const walkForward={embargoCalendarDays:2,folds:[{id:'f1',trainStartDate:'2026-08-01',testStartDate:'2026-09-01',testEndDate:'2026-09-07',outcomeThroughDate:'2026-09-14'},{id:'f2',trainStartDate:'2026-09-01',testStartDate:'2026-10-01',testEndDate:'2026-10-07',outcomeThroughDate:'2026-10-14'}]};
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios),horizonSelection:selection,expectedHorizonSelectionSha256:hashPhase79Object(selection),walkForward,expectedWalkForwardSha256:hashPhase79Object(walkForward),costStress,expectedCostStressSha256:hashPhase79Object(costStress)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison?.costStressValidation;assert.ok(x);assert.equal(x.outerTest.length,8);assert.equal(x.innerFolds.length,2);
+  for(const c of x.outerTest){assert.equal(c.configuredScenarios,2);assert.equal(c.status,'NO_TRAIN_SHORTLIST');assert.equal(c.baseTest.originalPairs,1);}
+  for(const fold of x.innerFolds)for(const c of fold.rows){assert.equal(c.baseTest.originalPairs,0);assert.equal(c.validatedScenarios,0);}
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,costStress:{...costStress,minimumPositiveScenarioPercent:50}}).status,'INVALID_EVIDENCE');
+ });
+});
+
+
+describe('frozen price-path and liquidity haircut replay',()=>{
+ const base={id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0};
+ const selection={costScenarioId:'base',minimumCommonPairs:1,minimumDistinctDates:1,minimumCommonCoveragePercent:100};
+ const candidates=[{id:'a',armPoints:30,givebackPoints:20,targetPoints:60},{id:'b',armPoints:50,givebackPoints:20,targetPoints:100}];
+ const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+ const pathStress={scenarios:[{id:'price',bidHaircutBps:1000,depthHaircutBps:0},{id:'depth',bidHaircutBps:0,depthHaircutBps:6000}],minimumResponseCoveragePercent:100};
+ const t=Date.parse('2026-11-20T10:00:00+05:30');
+ const q=(s:number,bid:number,bidQty=100)=>({event:t+s*1000,available:t+s*1000,bid,bidQty});
+ it('preserves causal timestamps and source quotes; haircuts can remove alerts or eligible liquidity',async()=>{
+  const {perturbPath,replayPathStress}=await import('../../server/engine/ema15m/phase79PriceLiquidityStress.js');
+  const quotes=[q(0,210),q(10,200)];const shocked=perturbPath(quotes,pathStress.scenarios[0]);
+  assert.equal(shocked[0].bid,189);assert.equal(shocked[0].event,quotes[0].event);assert.equal(shocked[0].available,quotes[0].available);assert.equal(quotes[0].bid,210);
+  const p=replayPathStress(pathStress.scenarios[0],candidates,100,quotes,50,timing);
+  assert.equal(p[0].responseBidPoints,180);assert.equal(p[1].outcome,'NO_ALERT_OBSERVED');
+  const d=replayPathStress(pathStress.scenarios[1],candidates,100,quotes,50,timing);
+  assert.ok(d.every(r=>r.outcome==='NO_ELIGIBLE_BID'));
+ });
+ it('keeps the training-selected candidate and pairs costs on surviving baseline common samples only',async()=>{
+  const {emptyCommonCohort,recordCommonPair}=await import('../../server/engine/ema15m/phase79HorizonTrainingSelection.js');
+  const {emptyPathStress,replayPathStress,recordPathStress,describePathStress}=await import('../../server/engine/ema15m/phase79PriceLiquidityStress.js');
+  const train=emptyCommonCohort(['a','b']),test=emptyCommonCohort(['a','b']),cases=emptyPathStress(pathStress,['a','b']);
+  recordCommonPair(train,base,100,[140,130],50,'2026-08-01');
+  recordCommonPair(test,base,100,[200,200],50,'2026-11-20');
+  const stressed=pathStress.scenarios.map(s=>replayPathStress(s,candidates,100,[q(0,210),q(10,200)],50,timing));
+  recordPathStress(cases,base,100,[200,200],stressed,50);
+  const r=describePathStress(train,test,cases,selection,pathStress);
+  assert.equal(r.trainingSelection.candidateId,'a');assert.equal(r.validatedScenarios,1);assert.equal(r.rows[0].selectedCandidate?.pairedNetChangePaise,'-100000');
+  assert.equal(r.rows[1].selectedCandidate?.lostResponses,1);assert.equal(r.rows[1].selectedCandidate?.pairedNetChangePaise,null);
+  assert.equal(r.status,'INSUFFICIENT_STRESS_EVIDENCE');assert.equal(r.executionAuthorized,false);
+ });
+ it('rejects no-op, duplicate and invalid shocks and retains missing baseline evidence',async()=>{
+  const {validPathStressPolicy,emptyPathStress,recordPathStress}=await import('../../server/engine/ema15m/phase79PriceLiquidityStress.js');
+  assert.equal(validPathStressPolicy(pathStress),true);
+  for(const scenarios of [[{id:'noop',bidHaircutBps:0,depthHaircutBps:0}],[pathStress.scenarios[0],{...pathStress.scenarios[0],id:'copy'}],[{id:'bad',bidHaircutBps:-1,depthHaircutBps:0}]])assert.equal(validPathStressPolicy({...pathStress,scenarios}),false);
+  const cases=emptyPathStress(pathStress,['a','b']);recordPathStress(cases,base,null,[],[],50);recordPathStress(cases,base,100,[200,null],[],50);
+  for(const c of cases){assert.equal(c.originalPairs,2);assert.equal(c.missingAsk,1);assert.equal(c.baselineMissingCommon,1);assert.equal(c.baselineCommon,0);}
+ });
+ it('integrates eight outer and inner cells and rejects altered scenario pins',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',embargoCalendarDays:0,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)},costScenarios=[base];
+  const walkForward={embargoCalendarDays:2,folds:[{id:'f1',trainStartDate:'2026-08-01',testStartDate:'2026-09-01',testEndDate:'2026-09-07',outcomeThroughDate:'2026-09-14'},{id:'f2',trainStartDate:'2026-09-01',testStartDate:'2026-10-01',testEndDate:'2026-10-07',outcomeThroughDate:'2026-10-14'}]};
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios),horizonSelection:selection,expectedHorizonSelectionSha256:hashPhase79Object(selection),walkForward,expectedWalkForwardSha256:hashPhase79Object(walkForward),pathStress,expectedPathStressSha256:hashPhase79Object(pathStress)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison?.pathStressValidation;assert.ok(x);assert.equal(x.outerTest.length,8);assert.equal(x.innerFolds.length,2);
+  for(const c of x.outerTest){assert.equal(c.status,'NO_TRAIN_SHORTLIST');assert.equal(c.rows[0].baselineMissingCommon,1);}
+  for(const fold of x.innerFolds)for(const c of fold.rows)assert.equal(c.rows[0].originalPairs,0);
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,pathStress:{...pathStress,minimumResponseCoveragePercent:50}}).status,'INVALID_EVIDENCE');
+ });
+});
+
+
+describe('consolidated descriptive calibration readiness',()=>{
+ const base={id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0};
+ const mild={...base,id:'mild',roundTripFeesPaisePerLot:100};
+ const selection={costScenarioId:'base',minimumCommonPairs:1,minimumDistinctDates:1,minimumCommonCoveragePercent:100};
+ const costStress={scenarioIds:['mild'],minimumPositiveScenarioPercent:100,maximumNegativeScenarios:0};
+ const pathStress={scenarios:[{id:'price',bidHaircutBps:100,depthHaircutBps:0}],minimumResponseCoveragePercent:100};
+ const crossFoldRobustness={minimumValidatedFolds:2,minimumPositiveFoldPercent:100,minimumSelectionConsistencyPercent:100,maximumNegativeFolds:0};
+ const walkForward={embargoCalendarDays:2,folds:[{id:'f1',trainStartDate:'2026-08-01',testStartDate:'2026-09-01',testEndDate:'2026-09-07',outcomeThroughDate:'2026-09-14'},{id:'f2',trainStartDate:'2026-09-01',testStartDate:'2026-10-01',testEndDate:'2026-10-07',outcomeThroughDate:'2026-10-14'}]};
+ const calibrationReadiness={minimumJointInnerFolds:2};
+ async function reports(stressedBid:number,innerSecondCandidate='a'){
+  const {emptyCommonCohort,recordCommonPair,describeHorizonSelection}=await import('../../server/engine/ema15m/phase79HorizonTrainingSelection.js');
+  const {emptyStressCases,recordStressPair,describeCostStress}=await import('../../server/engine/ema15m/phase79MultiScenarioStress.js');
+  const {emptyPathStress,recordPathStress,describePathStress}=await import('../../server/engine/ema15m/phase79PriceLiquidityStress.js');
+  const {describeCrossFoldRobustness}=await import('../../server/engine/ema15m/phase79CrossFoldRobustness.js');
+  const cell={horizon:'1W' as const,side:'CE' as const},ids=['a','b'];
+  function make(candidate:string,bid:number){
+   const train=emptyCommonCohort(ids),test=emptyCommonCohort(ids);
+   recordCommonPair(train,base,100,candidate==='a'?[140,130]:[130,140],50,'2026-08-01');
+   recordCommonPair(test,base,100,[150,150],50,'2026-09-01');
+   const costs=emptyStressCases(costStress,[base,mild],ids);recordStressPair(costs,100,[150,150],50,'2026-09-01');
+   const paths=emptyPathStress(pathStress,ids);
+   const response={outcome:'TARGET_ALERT' as const,alertGainPoints:50,responseStatus:'FIRST_BOOK_ELIGIBLE' as const,responseGainPoints:bid-100,responseBidPoints:bid,responseDelaySeconds:10};
+   recordPathStress(paths,base,100,[150,150],[[response,response]],50);
+   return {h:{...cell,...describeHorizonSelection(train,test,selection),purgedOverlapPairs:0,outcomeAfterCutoffPairs:0,outsideWindowPairs:0},
+    c:{...cell,...describeCostStress(train,test,costs,selection,costStress)},p:{...cell,...describePathStress(train,test,paths,selection,pathStress)}};
+  }
+  const a=make('a',140),b=make(innerSecondCandidate,140),outer=make('a',stressedBid);
+  return {
+   horizonTrainingSelection:{policy:selection,policySha256:'pin',rows:[outer.h],researchOnly:true as const,executionAuthorized:false as const},
+   walkForwardCalibration:{policy:walkForward,policySha256:'pin',folds:walkForward.folds.map((fold,i)=>({fold,rows:[i===0?a.h:b.h]})),outerTestExcluded:true as const,researchOnly:true as const,executionAuthorized:false as const},
+   crossFoldRobustness:{policy:crossFoldRobustness,policySha256:'pin',rows:[{...cell,...describeCrossFoldRobustness([{foldId:'f1',row:a.h},{foldId:'f2',row:b.h}],crossFoldRobustness)}],researchOnly:true as const,executionAuthorized:false as const},
+   costStressValidation:{policy:costStress,policySha256:'pin',outerTest:[outer.c],innerFolds:[{foldId:'f1',rows:[a.c]},{foldId:'f2',rows:[b.c]}],researchOnly:true as const,executionAuthorized:false as const},
+   pathStressValidation:{policy:pathStress,policySha256:'pin',outerTest:[outer.p],innerFolds:[{foldId:'f1',rows:[a.p]},{foldId:'f2',rows:[b.p]}],researchOnly:true as const,executionAuthorized:false as const}
+  };
+ }
+ it('reports descriptive minima only and never authorizes promotion or execution',async()=>{
+  const {describeCalibrationReadiness}=await import('../../server/engine/ema15m/phase79CalibrationReadiness.js');
+  const r=describeCalibrationReadiness(await reports(140),calibrationReadiness);
+  assert.equal(r.rows.length,8);assert.equal(r.cohortsMeetingDescriptiveMinima,1);assert.equal(r.rows[0].jointInnerFolds,2);
+  assert.equal(r.rows[0].status,'DESCRIPTIVE_RESEARCH_MINIMA_MET');assert.equal(r.policyPromotionAuthorized,false);assert.equal(r.executionAuthorized,false);assert.equal(r.actualUntouchedOosVerified,false);
+ });
+ it('does not confuse path response coverage with positive stressed outcomes or change inner selection',async()=>{
+  const {describeCalibrationReadiness}=await import('../../server/engine/ema15m/phase79CalibrationReadiness.js');
+  const r=describeCalibrationReadiness(await reports(90),calibrationReadiness);
+  assert.equal(r.rows[0].innerStatus,'DESCRIPTIVE_INNER_MINIMA_MET');assert.equal(r.rows[0].outerStatus,'OUTER_MINIMA_NOT_MET');
+  assert.ok(r.rows[0].outerReasons.includes('OUTER_PATH_STRESS_NOT_POSITIVE_OR_INCOMPLETE'));assert.equal(r.rows[0].trainingCandidateId,'a');
+ });
+ it('does not combine different candidates or missing reports into joint passes',async()=>{
+  const {describeCalibrationReadiness,validCalibrationReadinessPolicy}=await import('../../server/engine/ema15m/phase79CalibrationReadiness.js');
+  const r=describeCalibrationReadiness(await reports(140,'b'),calibrationReadiness);
+  assert.equal(r.rows[0].jointInnerFolds,1);assert.equal(r.rows[0].innerStatus,'INNER_MINIMA_NOT_MET');
+  const missing=describeCalibrationReadiness({...await reports(140),costStressValidation:null},calibrationReadiness);
+  assert.equal(missing.cohortsMeetingDescriptiveMinima,0);assert.equal(missing.rows[0].jointInnerFolds,0);
+  assert.equal(validCalibrationReadinessPolicy({minimumJointInnerFolds:3},2),false);
+ });
+ it('integrates empty evidence across eight cohorts and requires all independently pinned prerequisites',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',embargoCalendarDays:0,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)},costScenarios=[base,mild];
+  const candidates=[{id:'a',armPoints:30,givebackPoints:20,targetPoints:60},{id:'b',armPoints:50,givebackPoints:20,targetPoints:100}];
+  const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios),horizonSelection:selection,expectedHorizonSelectionSha256:hashPhase79Object(selection),walkForward,expectedWalkForwardSha256:hashPhase79Object(walkForward),crossFoldRobustness,expectedCrossFoldRobustnessSha256:hashPhase79Object(crossFoldRobustness),costStress,expectedCostStressSha256:hashPhase79Object(costStress),pathStress,expectedPathStressSha256:hashPhase79Object(pathStress),calibrationReadiness,expectedCalibrationReadinessSha256:hashPhase79Object(calibrationReadiness)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison?.calibrationReadiness;assert.ok(x);assert.equal(x.rows.length,8);assert.equal(x.cohortsMeetingDescriptiveMinima,0);
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,expectedCalibrationReadinessSha256:'0'.repeat(64)}).status,'INVALID_EVIDENCE');
+  const {pathStress:ignored,expectedPathStressSha256:ignoredPin,...incomplete}=grid;
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,incomplete).status,'INVALID_EVIDENCE');
+ });
+});
