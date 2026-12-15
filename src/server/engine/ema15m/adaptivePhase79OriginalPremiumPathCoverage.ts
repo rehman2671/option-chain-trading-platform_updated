@@ -1,3 +1,4 @@
+import {validCrossFoldPolicy,describeCrossFoldRobustness,type CrossFoldPolicy} from './phase79CrossFoldRobustness.js';
 import {validWalkForwardPolicy,emptyWalkForwardCell,recordWalkForwardPair,describeWalkForwardCell,type WalkForwardPolicy} from './phase79WalkForwardCalibration.js';
 import {validHorizonSelectionPolicy,emptyCommonCohort,recordCommonPair,describeHorizonSelection,type HorizonSelectionPolicy} from './phase79HorizonTrainingSelection.js';
 import {CLAIMED_REGIMES,validRegimePolicy,emptyRegimeCell,recordRegimePair,summarizeRegimeCell,type RegimePolicy} from './phase79RegimePolicyComparison.js';
@@ -179,6 +180,7 @@ export interface Phase79FixedAlertRequest{
  regimePolicy?:RegimePolicy;expectedRegimePolicySha256?:string;
  horizonSelection?:HorizonSelectionPolicy;expectedHorizonSelectionSha256?:string;
  walkForward?:WalkForwardPolicy;expectedWalkForwardSha256?:string;
+ crossFoldRobustness?:CrossFoldPolicy;expectedCrossFoldRobustnessSha256?:string;
 }
 type FixedCandidateRows=ReturnType<typeof makeFixedRows>;
 function makeFixedRows(request:Phase79FixedAlertRequest|undefined){
@@ -203,6 +205,7 @@ export interface Phase79FixedAlertReport{
  candidatesSha256:string;
  byHorizonSide:Phase79FixedHorizonReport[];
  cohortComparisonIsNotHorizonRanking:true;
+ crossFoldRobustness:{policy:CrossFoldPolicy;policySha256:string;rows:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeCrossFoldRobustness>)[];researchOnly:true;executionAuthorized:false}|null;
  walkForwardCalibration:{policy:WalkForwardPolicy;policySha256:string;folds:{fold:WalkForwardPolicy['folds'][number];rows:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeWalkForwardCell>)[]}[];outerTestExcluded:true;researchOnly:true;executionAuthorized:false}|null;
  horizonTrainingSelection:{policy:HorizonSelectionPolicy;policySha256:string;rows:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeHorizonSelection>)[];researchOnly:true;executionAuthorized:false}|null;
  regimePolicyComparison:{policy:RegimePolicy;policySha256:string;overall:ReturnType<typeof summarizeRegimeCell>;byClaimedRegime:({claimedRegime:string}&ReturnType<typeof summarizeRegimeCell>)[];claimedRegimesIndependentlyVerified:false;executionAuthorized:false;winner:null}|null;
@@ -213,6 +216,10 @@ export interface Phase79FixedAlertReport{
  winner:null;policyOptimizationAuthorized:false;executionAuthorized:false;alertsAreNotFills:true;
 }
 function validFixedAlertRequest(r:Phase79FixedAlertRequest):boolean{
+ if(r&&(Object.hasOwn(r,'crossFoldRobustness')||Object.hasOwn(r,'expectedCrossFoldRobustnessSha256'))){
+  const {crossFoldRobustness,expectedCrossFoldRobustnessSha256,...base}=r;
+  return !!base.walkForward&&Array.isArray(base.walkForward.folds)&&!!crossFoldRobustness&&validCrossFoldPolicy(crossFoldRobustness,base.walkForward.folds.length)&&typeof expectedCrossFoldRobustnessSha256==='string'&&SHA.test(expectedCrossFoldRobustnessSha256)&&hashPhase79Object(crossFoldRobustness)===expectedCrossFoldRobustnessSha256&&validFixedAlertRequest(base);
+ }
  if(r&&(Object.hasOwn(r,'walkForward')||Object.hasOwn(r,'expectedWalkForwardSha256'))){
   const {walkForward,expectedWalkForwardSha256,...base}=r;
   return !!base.horizonSelection&&!!walkForward&&typeof expectedWalkForwardSha256==='string'&&SHA.test(expectedWalkForwardSha256)&&hashPhase79Object(walkForward)===expectedWalkForwardSha256&&validFixedAlertRequest(base);
@@ -1045,6 +1052,7 @@ export function auditPhase79OriginalPremiumPathCoverage(
       byHorizonSide:[...fixedHorizonCells.values()].map(cell=>({horizon:cell.horizon,side:cell.side,originalEntryPairs:cell.originalEntryPairs,
        purgedOverlapPairs:cell.purgedOverlapPairs,outcomeAfterCutoffPairs:cell.outcomeAfterCutoffPairs,trainPairs:cell.trainPairs,testPairs:cell.testPairs,
        trainDistinctObservedDates:cell.trainObservedDates.size,testDistinctObservedDates:cell.testObservedDates.size,...describeFixedRows(cell.rows,fixedAlerts)})),
+      crossFoldRobustness:fixedAlerts.crossFoldRobustness&&horizonSelection?{policy:{...fixedAlerts.crossFoldRobustness},policySha256:fixedAlerts.expectedCrossFoldRobustnessSha256!,rows:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeCrossFoldRobustness(walkFolds.map(f=>({foldId:f.fold.id,row:describeWalkForwardCell(f.cells.get(c.horizon+'-'+c.side)!.data,horizonSelection)})),fixedAlerts.crossFoldRobustness!)})),researchOnly:true,executionAuthorized:false}:null,
       walkForwardCalibration:walkForward&&horizonSelection?{policy:{embargoCalendarDays:walkForward.embargoCalendarDays,folds:walkForward.folds.map(f=>({...f}))},policySha256:fixedAlerts.expectedWalkForwardSha256!,folds:walkFolds.map(f=>({fold:{...f.fold},rows:[...f.cells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeWalkForwardCell(c.data,horizonSelection)}))})),outerTestExcluded:true,researchOnly:true,executionAuthorized:false}:null,
       horizonTrainingSelection:horizonSelection?{policy:{...horizonSelection},policySha256:fixedAlerts.expectedHorizonSelectionSha256!,rows:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeHorizonSelection(c.train,c.test,horizonSelection)})),researchOnly:true,executionAuthorized:false}:null,
       regimePolicyComparison:regimePolicy?{policy:{...regimePolicy,byRegime:{...regimePolicy.byRegime}},policySha256:fixedAlerts.expectedRegimePolicySha256!,overall:summarizeRegimeCell(regimeOverall),byClaimedRegime:[...regimeCells].map(([claimedRegime,a])=>({claimedRegime,...summarizeRegimeCell(a)})),claimedRegimesIndependentlyVerified:false,executionAuthorized:false,winner:null}:null,
