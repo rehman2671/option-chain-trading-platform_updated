@@ -1333,3 +1333,46 @@ describe('separately pinned historical partial profit quote replay',()=>{
   assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,noTiming).status,'INVALID_EVIDENCE');
  });
 });
+
+
+describe('frozen decision-regime policy comparison',()=>{
+ const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',outcomeThroughDate:'2027-01-15',embargoCalendarDays:0,minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+ const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+ const candidates=[{id:'late',armPoints:50,givebackPoints:20,targetPoints:100},{id:'early',armPoints:30,givebackPoints:20,targetPoints:60}];
+ const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+ const regimePolicy={baselineCandidateId:'late',byRegime:{TREND:'early',RANGE:'late',VOLATILE:'late',MIXED:'late',UNCLASSIFIED:null}};
+ const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),regimePolicy,expectedRegimePolicySha256:hashPhase79Object(regimePolicy)};
+ it('compares the pinned mapping to the baseline on identical original pairs and retains empty regimes',()=>{
+  const f=fixture();const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison?.regimePolicyComparison;assert.ok(x);assert.equal(x.byClaimedRegime.length,5);
+  assert.equal(x.overall.test.originalPairs,8);assert.equal(x.overall.test.classifiedPairs,8);
+  assert.equal(x.overall.test.baseline.noAlert,8);assert.equal(x.overall.test.mapped.targetAlert,8);
+  assert.equal(x.overall.test.matchedNeither,8);assert.equal(x.overall.test.meanPairedResponseGainDifferencePoints,null);
+  assert.equal(x.byClaimedRegime.find(c=>c.claimedRegime==='RANGE')?.test.originalPairs,0);
+  assert.equal(x.claimedRegimesIndependentlyVerified,false);assert.equal(x.executionAuthorized,false);assert.equal(x.winner,null);
+ });
+ it('rejects changed pins, unknown candidate IDs and a policy on unclassified labels',()=>{
+  const f=fixture();const changed={...regimePolicy,baselineCandidateId:'early'};
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,regimePolicy:changed}).status,'INVALID_EVIDENCE');
+  for(const p of [{...regimePolicy,byRegime:{...regimePolicy.byRegime,TREND:'unknown'}},{...regimePolicy,byRegime:{...regimePolicy.byRegime,UNCLASSIFIED:'early'}}]){
+   assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,regimePolicy:p,expectedRegimePolicySha256:hashPhase79Object(p)}).status,'INVALID_EVIDENCE');
+  }
+ });
+ it('does not turn unclassified, missing or unmatched responses into paired gains',async()=>{
+  const {emptyRegimeCohort,recordRegimePair,summarizeRegimeCohort}=await import('../../server/engine/ema15m/phase79RegimePolicyComparison.js');
+  const a=emptyRegimeCohort();
+  const response=(gain:number)=>({outcome:'TARGET_ALERT' as const,alertGainPoints:gain,responseStatus:'FIRST_BOOK_ELIGIBLE' as const,responseGainPoints:gain,responseBidPoints:100+gain,responseDelaySeconds:10});
+  recordRegimePair(a,false,null,null);recordRegimePair(a,true,null,null);recordRegimePair(a,true,response(10),null);
+  recordRegimePair(a,true,null,response(20));recordRegimePair(a,true,response(10),response(15));
+  const r=summarizeRegimeCohort(a);assert.equal(r.originalPairs,5);assert.equal(r.unclassifiedPairs,1);assert.equal(r.classifiedPairs,4);
+  assert.equal(r.matchedBoth,1);assert.equal(r.matchedBaselineOnly,1);assert.equal(r.matchedMappedOnly,1);assert.equal(r.matchedNeither,1);
+  assert.equal(r.meanPairedResponseGainDifferencePoints,5);assert.equal(r.pairedDifferenceIsNotTradingReturn,true);
+ });
+ it('retains excluded outcomes and missing asks in the mapped comparison',()=>{
+  const f=fixture();for(const row of f.rows)if(row[2]==='OPT_20261120_1W_CE'&&row[3].includes('T09:28'))row[8]='0';
+  f.rebuild();f.repin();const short={...policy,outcomeThroughDate:'2026-11-27'};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,{policy:short,expectedPolicySha256:hashPhase79Object(short)},grid);
+  const x=r.fixedAlertComparison?.regimePolicyComparison;assert.ok(x);assert.equal(x.overall.outcomeAfterCutoffPairs,6);
+  assert.equal(x.overall.test.originalPairs,2);assert.equal(x.overall.test.baseline.missingAsk,1);assert.equal(x.overall.test.mapped.missingAsk,1);
+ });
+});
