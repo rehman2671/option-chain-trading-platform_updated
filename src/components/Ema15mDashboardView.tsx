@@ -53,6 +53,7 @@ import {
 import { ExpertTraderChart } from './ExpertTraderChart.js';
 import {BrokerPreparationRecoveryPanel} from './BrokerPreparationRecoveryPanel.js';
 import {PositionalPaperScenarioPanel} from './PositionalPaperScenarioPanel.js';
+import {HistoricalResearchEvidencePanel} from './HistoricalResearchEvidencePanel.js';
 import { usePollingInterval } from '../lib/usePollingInterval.js';
 
 export const Ema15mDashboardView: React.FC = () => {
@@ -1926,6 +1927,8 @@ export const Ema15mDashboardView: React.FC = () => {
           )}
         </div>
       )}
+
+      {activeSubTab === 'ADAPTIVE_RESEARCH' && user?.id && <HistoricalResearchEvidencePanel key={user.id}/>}
 
       {/* 6. Tab 3: 15-Minute 23/50 EMA Backtesting Tool */}
       {activeSubTab === 'BACKTEST' && (
