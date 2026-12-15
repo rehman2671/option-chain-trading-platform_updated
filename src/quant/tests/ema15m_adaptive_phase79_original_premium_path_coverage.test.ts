@@ -1376,3 +1376,55 @@ describe('frozen decision-regime policy comparison',()=>{
   assert.equal(x.overall.test.originalPairs,2);assert.equal(x.overall.test.baseline.missingAsk,1);assert.equal(x.overall.test.mapped.missingAsk,1);
  });
 });
+
+
+describe('training-only horizon research shortlist on common samples',()=>{
+ const scenario={id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0};
+ const horizonSelection={costScenarioId:'base',minimumCommonPairs:2,minimumDistinctDates:2,minimumCommonCoveragePercent:50};
+ it('selects from training only and reports the same candidate even when test ordering reverses',async()=>{
+  const {emptyCommonCohort,recordCommonPair,describeHorizonSelection}=await import('../../server/engine/ema15m/phase79HorizonTrainingSelection.js');
+  const train=emptyCommonCohort(['a','b']),test=emptyCommonCohort(['a','b']);
+  for(const date of ['2026-11-01','2026-11-02']){
+   recordCommonPair(train,scenario,100,[130,120],50,date);
+   recordCommonPair(test,scenario,100,[90,150],50,date);
+  }
+  const r=describeHorizonSelection(train,test,horizonSelection);
+  assert.equal(r.selection.candidateId,'a');assert.equal(r.test.selectedCandidate?.candidateId,'a');
+  assert.equal(r.test.selectedCandidate?.netPaise,'-100000');assert.equal(r.test.status,'DESCRIPTIVE_TEST_MINIMA_MET');
+  assert.equal(r.actualUntouchedOosVerified,false);assert.equal(r.executionAuthorized,false);
+ });
+ it('excludes unmatched pairs for every candidate and refuses inadequate coverage',async()=>{
+  const {emptyCommonCohort,recordCommonPair,selectTrainingCandidate,commonCoverage}=await import('../../server/engine/ema15m/phase79HorizonTrainingSelection.js');
+  const train=emptyCommonCohort(['a','b']);
+  recordCommonPair(train,scenario,100,[130,null],50,'2026-11-01');
+  recordCommonPair(train,scenario,null,[],50,'2026-11-02');
+  recordCommonPair(train,scenario,100,[120,130],50,'2026-11-03');
+  assert.equal(commonCoverage(train).commonPairs,1);assert.equal(train.missingAsk,1);assert.equal(train.missingCommonResponse,1);
+  assert.ok(train.rows.every(r=>r.cost.matchedPairs===1));
+  assert.equal(selectTrainingCandidate(train,horizonSelection).status,'INSUFFICIENT_TRAIN_EVIDENCE');
+ });
+ it('abstains on ties and nonpositive training outcomes',async()=>{
+  const {emptyCommonCohort,recordCommonPair,selectTrainingCandidate}=await import('../../server/engine/ema15m/phase79HorizonTrainingSelection.js');
+  for(const [bids,status] of [[[120,120],'TRAIN_TIE'],[[90,95],'NO_POSITIVE_TRAIN_MODEL']] as const){
+   const train=emptyCommonCohort(['a','b']);
+   for(const date of ['2026-11-01','2026-11-02'])recordCommonPair(train,scenario,100,bids,50,date);
+   assert.equal(selectTrainingCandidate(train,horizonSelection).status,status);
+   assert.equal(selectTrainingCandidate(train,horizonSelection).candidateId,null);
+  }
+ });
+ it('integrates all horizon-side cells, preserves missing common responses and rejects changed policy pins',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',outcomeThroughDate:'2027-01-15',embargoCalendarDays:0,minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+  const candidates=[{id:'late',armPoints:50,givebackPoints:20,targetPoints:100},{id:'early',armPoints:30,givebackPoints:20,targetPoints:60}];
+  const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+  const costScenarios=[scenario];
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios),horizonSelection,expectedHorizonSelectionSha256:hashPhase79Object(horizonSelection)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison?.horizonTrainingSelection;assert.ok(x);assert.equal(x.rows.length,8);
+  for(const c of x.rows){assert.equal(c.test.originalPairs,1);assert.equal(c.test.missingCommonResponse,1);assert.equal(c.selection.candidateId,null);assert.equal(c.test.selectedCandidate,null);}
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,horizonSelection:{...horizonSelection,minimumCommonPairs:1}}).status,'INVALID_EVIDENCE');
+  const unknown={...horizonSelection,costScenarioId:'unknown'};
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,horizonSelection:unknown,expectedHorizonSelectionSha256:hashPhase79Object(unknown)}).status,'INVALID_EVIDENCE');
+ });
+});
