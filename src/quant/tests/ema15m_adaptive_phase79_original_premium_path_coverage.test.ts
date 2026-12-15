@@ -1814,3 +1814,54 @@ describe('browser-local historical evidence dashboard',()=>{
   await assert.rejects(inspectResearchEvidence(JSON.stringify(e),e.envelopeSha256,rev,sha));
  });
 });
+
+
+describe('private Phase79 dataset execution workflow',()=>{
+ const rev='a'.repeat(40);
+ function source(){
+  const f=fixture(),{originalNativeL1Csv:csv,...input}=f.input;
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',embargoCalendarDays:0,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const comparison={policy,expectedPolicySha256:hashPhase79Object(policy)};
+  const candidates=[{id:'a',armPoints:30,givebackPoints:20,targetPoints:60},{id:'b',armPoints:50,givebackPoints:20,targetPoints:100}];
+  const fixedAlerts={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates)};
+  const config={schemaVersion:'PHASE79_PRIVATE_RESEARCH_WORKFLOW_V1' as const,input,pins:f.pins,comparison,fixedAlerts};
+  const bytes=Buffer.from(JSON.stringify(config));
+  return {config,bytes,csv,pin:digest(bytes)};
+ }
+ it('executes a frozen local dataset and replays a dashboard-compatible aggregate export',async()=>{
+  const {executePhase79DatasetWorkflow,replayPhase79DatasetWorkflow}=await import('../../server/engine/ema15m/phase79DatasetWorkflow.js');
+  const {inspectResearchEvidence}=await import('../../lib/researchEvidenceDashboard.js');
+  const f=source(),r=executePhase79DatasetWorkflow(f.bytes,f.csv,f.pin,rev);
+  assert.equal(r.status,'EXPORTED_DESCRIPTIVE_EVIDENCE');assert.ok(r.evidence&&r.json);
+  assert.equal(r.executionAuthorized,false);assert.ok(!r.json.includes('OPT_20261120'));
+  const v=replayPhase79DatasetWorkflow(f.bytes,f.csv,f.pin,rev,Buffer.from(r.json),r.evidence.envelopeSha256);
+  assert.equal(v.status,'DESCRIPTIVE_REPLAY_MATCH');assert.equal(v.exactReplayMatched,true);
+  const view=await inspectResearchEvidence(r.json,r.evidence.envelopeSha256,rev,async x=>hashPhase79Object(x));
+  assert.equal(view.originalPairs,16);assert.equal(view.entryPairs,8);
+ });
+ it('rejects changed CSV bytes, config whitespace without a new pin, and invalid revisions',async()=>{
+  const {executePhase79DatasetWorkflow}=await import('../../server/engine/ema15m/phase79DatasetWorkflow.js');
+  const f=source();
+  for(const [config,csv,pin,revision] of [[f.bytes,Buffer.concat([f.csv,Buffer.from('x')]),f.pin,rev],[Buffer.concat([f.bytes,Buffer.from(' ')]),f.csv,f.pin,rev],[f.bytes,f.csv,f.pin,'main']] as const){
+   const r=executePhase79DatasetWorkflow(config,csv,pin,revision);assert.equal(r.status,'CONFIG_OR_SOURCE_PIN_INVALID');assert.equal(r.evidence,null);assert.equal(r.json,null);
+  }
+ });
+ it('rejects malformed metadata, embedded raw CSV, invalid UTF8 and invalid audit inputs',async()=>{
+  const {executePhase79DatasetWorkflow}=await import('../../server/engine/ema15m/phase79DatasetWorkflow.js');
+  const f=source();
+  for(const bytes of [Buffer.from('{'),Buffer.from([0xff]),Buffer.from(JSON.stringify({...f.config,input:{...f.config.input,originalNativeL1Csv:'embedded'}})),Buffer.from(JSON.stringify({...f.config,fixedAlerts:null}))]){
+   assert.equal(executePhase79DatasetWorkflow(bytes,f.csv,digest(bytes),rev).status,'CONFIG_OR_SOURCE_PIN_INVALID');
+  }
+  const invalid=Buffer.from(JSON.stringify({...f.config,pins:{...f.config.pins,expectedPolicySha256:'0'.repeat(64)}}));
+  assert.equal(executePhase79DatasetWorkflow(invalid,f.csv,digest(invalid),rev).status,'INVALID_OR_INCOMPLETE_EVIDENCE');
+ });
+ it('detects separately repinned policy changes, malformed evidence, and oversized input',async()=>{
+  const {executePhase79DatasetWorkflow,replayPhase79DatasetWorkflow,PHASE79_CONFIG_MAX_BYTES,PHASE79_EXPORT_MAX_BYTES}=await import('../../server/engine/ema15m/phase79DatasetWorkflow.js');
+  const f=source(),r=executePhase79DatasetWorkflow(f.bytes,f.csv,f.pin,rev);assert.ok(r.evidence&&r.json);
+  const candidates=[{...f.config.fixedAlerts.candidates[0],targetPoints:65},f.config.fixedAlerts.candidates[1]];
+  const changed=Buffer.from(JSON.stringify({...f.config,fixedAlerts:{...f.config.fixedAlerts,candidates,expectedCandidatesSha256:hashPhase79Object(candidates)}}));
+  assert.equal(replayPhase79DatasetWorkflow(changed,f.csv,digest(changed),rev,Buffer.from(r.json),r.evidence.envelopeSha256).status,'REPLAY_MISMATCH');
+  for(const bytes of [Buffer.from('{'),Buffer.alloc(PHASE79_EXPORT_MAX_BYTES+1)])assert.equal(replayPhase79DatasetWorkflow(f.bytes,f.csv,f.pin,rev,bytes,r.evidence.envelopeSha256).status,'INVALID_EVIDENCE_FILE');
+  assert.equal(executePhase79DatasetWorkflow(Buffer.alloc(PHASE79_CONFIG_MAX_BYTES+1),f.csv,f.pin,rev).status,'CONFIG_OR_SOURCE_PIN_INVALID');
+ });
+});
