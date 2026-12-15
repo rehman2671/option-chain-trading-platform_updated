@@ -3,6 +3,7 @@ const SHA=/^[0-9a-f]{64}$/,REV=/^[0-9a-f]{40}$/;
 export const MAX_RESEARCH_EVIDENCE_BYTES=5*1024*1024;
 const obj=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&!Array.isArray(x);
 const count=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x)&&x>=0;
+const oneOf=(x:unknown,values:readonly string[])=>typeof x==='string'&&values.includes(x);
 const text=(x:unknown)=>typeof x==='string'&&x.length<=100?x:null;
 export type ResearchDashboardRow={horizon:string;side:string;candidateId:string|null;innerStatus:string;outerStatus:string;status:string;jointInnerFolds:number;configuredFolds:number};
 export type ResearchDashboardEvidence={revision:string;datasetKind:string;reportStatus:string;originalPairs:number;entryPairs:number;missingAskPairs:number;rows:ResearchDashboardRow[];envelopeSha256:string;json:string};
@@ -18,11 +19,11 @@ export async function inspectResearchEvidence(raw:string,expectedHash:string,exp
  if(!obj(e)||Object.keys(e).length!==3||!obj(e.manifest)||!obj(e.report)||e.envelopeSha256!==expectedHash)throw Error('Invalid evidence envelope');
  const m=e.manifest,r=e.report;
  if(m.schemaVersion!=='PHASE79_RESEARCH_EVIDENCE_EXPORT_V1'||m.serialization!=='EXACT_JSON_STRINGIFY_UTF8_SHA256'||m.declaredEngineRevision!==expectedRevision||
- !['SYNTHETIC_FIXTURE','UNVERIFIED_EXTERNAL_SOURCE_CANDIDATE'].includes(String(m.datasetKind))||
+ !oneOf(m.datasetKind,['SYNTHETIC_FIXTURE','UNVERIFIED_EXTERNAL_SOURCE_CANDIDATE'])||
  !['inputPinsSha256','nativeCsvSha256','originalCatalogSha256','declaredSessionsSha256','basePolicySha256','reportSha256'].every(k=>typeof m[k]==='string'&&SHA.test(m[k] as string))||
  !['chronologicalRequestSha256','fixedAlertRequestSha256'].every(k=>m[k]===null||typeof m[k]==='string'&&SHA.test(m[k] as string)))throw Error('Invalid evidence manifest');
  if(await hash(r)!==m.reportSha256||await hash({manifest:m,report:r})!==expectedHash)throw Error('Evidence integrity mismatch');
- if(r.mode!=='OFFLINE_ORIGINAL_OPTION_PREMIUM_PATH_COVERAGE_NOT_EXECUTION'||!['DESCRIPTIVE_CENSORED_ORIGINAL_L1_NOT_TRADING','DESCRIPTIVE_CLAIMED_L1_COVERAGE_NOT_AUTHENTICATED'].includes(String(r.status))||
+ if(r.mode!=='OFFLINE_ORIGINAL_OPTION_PREMIUM_PATH_COVERAGE_NOT_EXECUTION'||!oneOf(r.status,['DESCRIPTIVE_CENSORED_ORIGINAL_L1_NOT_TRADING','DESCRIPTIVE_CLAIMED_L1_COVERAGE_NOT_AUTHENTICATED'])||
  r.executionAuthorized!==false||r.productionSafe!==false||r.nativeOrderInstruction!==null||r.realOutOfSampleOptionReturnOrProfitabilityProven!==false||
  r.syntheticDataset!==(m.datasetKind==='SYNTHETIC_FIXTURE')||!count(r.originallyListedPairs)||!count(r.originalEntryClaimedPairs)||!count(r.entryPairsMissingClaimedAsOfAsk)||
  r.originalEntryClaimedPairs>r.originallyListedPairs||r.entryPairsMissingClaimedAsOfAsk>r.originalEntryClaimedPairs)throw Error('Invalid research-only report');
@@ -34,12 +35,12 @@ export async function inspectResearchEvidence(raw:string,expectedHash:string,exp
    !Array.isArray(readiness.rows)||readiness.rows.length!==8)throw Error('Invalid calibration report');
   const keys=new Set<string>();
   for(const a of readiness.rows){
-   if(!obj(a)||!['1W','2W','4W','8W'].includes(String(a.horizon))||!['CE','PE'].includes(String(a.side))||
+   if(!obj(a)||!oneOf(a.horizon,['1W','2W','4W','8W'])||!oneOf(a.side,['CE','PE'])||
     (a.trainingCandidateId!==null&&!text(a.trainingCandidateId))||!count(a.configuredFolds)||a.configuredFolds>8||!count(a.jointInnerFolds)||a.jointInnerFolds>a.configuredFolds||
-    !['INNER_MINIMA_NOT_MET','DESCRIPTIVE_INNER_MINIMA_MET'].includes(String(a.innerStatus))||
-    !['OUTER_MINIMA_NOT_MET','DESCRIPTIVE_OUTER_MINIMA_MET'].includes(String(a.outerStatus))||
+    !oneOf(a.innerStatus,['INNER_MINIMA_NOT_MET','DESCRIPTIVE_INNER_MINIMA_MET'])||
+    !oneOf(a.outerStatus,['OUTER_MINIMA_NOT_MET','DESCRIPTIVE_OUTER_MINIMA_MET'])||
     a.status!==((a.innerStatus==='DESCRIPTIVE_INNER_MINIMA_MET'&&a.outerStatus==='DESCRIPTIVE_OUTER_MINIMA_MET')?'DESCRIPTIVE_RESEARCH_MINIMA_MET':'RESEARCH_MINIMA_NOT_MET'))throw Error('Invalid calibration cohort');
-   const key=a.horizon+'-'+a.side;if(keys.has(key))throw Error('Duplicate calibration cohort');keys.add(key);
+   const key=String(a.horizon)+'-'+String(a.side);if(keys.has(key))throw Error('Duplicate calibration cohort');keys.add(key);
    rows.push({horizon:String(a.horizon),side:String(a.side),candidateId:text(a.trainingCandidateId),innerStatus:String(a.innerStatus),outerStatus:String(a.outerStatus),status:String(a.status),jointInnerFolds:a.jointInnerFolds,configuredFolds:a.configuredFolds});
   }
   if(readiness.cohortsMeetingDescriptiveMinima!==rows.filter(a=>a.status==='DESCRIPTIVE_RESEARCH_MINIMA_MET').length)throw Error('Calibration count mismatch');
