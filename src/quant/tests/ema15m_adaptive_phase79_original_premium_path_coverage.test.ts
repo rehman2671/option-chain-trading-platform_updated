@@ -1288,3 +1288,48 @@ describe('fixed policy diagnostics by all four horizons and both sides',()=>{
   }
  });
 });
+
+
+describe('separately pinned historical partial profit quote replay',()=>{
+ const candidate={id:'partial',armPoints:50,givebackPoints:20,targetPoints:100};
+ const partialProfit={originalLots:4,armCumulativePercent:25,targetCumulativePercent:75};
+ const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+ const t=Date.parse('2026-11-20T10:00:00+05:30');
+ const q=(s:number,bid:number,bidQty=200)=>({event:t+s*1000,available:t+s*1000,bid,bidQty});
+ it('models only cumulative whole-lot reductions after independent confirmation and bounded response',async()=>{
+  const {replayPartialProfit}=await import('../../server/engine/ema15m/phase79PartialProfitReplay.js');
+  const r=replayPartialProfit(candidate,partialProfit,timing,100,200,[q(0,155),q(60,160),q(61,160),q(120,205),q(180,210),q(181,210),q(240,220),q(300,220)],50);
+  assert.deepEqual(r.stages.map(s=>[s.tier,s.lots]),[['ARM',1],['TARGET',2]]);
+  assert.equal(r.modeledResidualLots,1);assert.equal(r.status,'OBSERVATION_ENDED');
+ });
+ it('rejects insufficient multi-lot entry depth and never cherry-picks after a thin response',async()=>{
+  const {replayPartialProfit}=await import('../../server/engine/ema15m/phase79PartialProfitReplay.js');
+  assert.equal(replayPartialProfit(candidate,partialProfit,timing,100,50,[q(0,160)],50).status,'ENTRY_DEPTH_MISSING');
+  const r=replayPartialProfit(candidate,partialProfit,timing,100,200,[q(0,155),q(60,160),q(61,160,50),q(62,190)],50);
+  assert.equal(r.status,'RESPONSE_ILLIQUID');assert.equal(r.modeledResidualLots,4);assert.equal(r.stages.length,0);
+ });
+ it('does not treat a single spike, missing response, or intervening giveback as a reduction',async()=>{
+  const {replayPartialProfit}=await import('../../server/engine/ema15m/phase79PartialProfitReplay.js');
+  assert.equal(replayPartialProfit(candidate,partialProfit,timing,100,200,[q(0,220)],50).stages.length,0);
+  const missing=replayPartialProfit(candidate,partialProfit,timing,100,200,[q(0,155),q(60,160)],50);
+  assert.equal(missing.status,'RESPONSE_MISSING');assert.equal(missing.modeledResidualLots,4);
+  const risk=replayPartialProfit(candidate,partialProfit,timing,100,200,[q(0,155),q(60,160),q(61,130),q(62,180)],50);
+  assert.equal(risk.status,'RESPONSE_RISK_REVIEW');assert.equal(risk.stages.length,0);
+ });
+ it('preserves all eight horizon-side denominators and requires an unchanged policy pin',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',outcomeThroughDate:'2027-01-15',embargoCalendarDays:0,minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+  const candidates=[candidate,{id:'early',armPoints:30,givebackPoints:20,targetPoints:60}];
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),partialProfit,expectedPartialProfitSha256:hashPhase79Object(partialProfit)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison;assert.ok(x);assert.ok(x.partialProfitComparison);
+  assert.equal(x.partialProfitComparison.rows[0].test.originalPairs,8);
+  assert.equal(x.partialProfitComparison.rows[0].test.entryDepthMissing,8);
+  assert.equal(x.byHorizonSide.reduce((n,c)=>n+(c.partialProfitComparison?.rows[0].test.originalPairs??0),0),8);
+  assert.equal(x.partialProfitComparison.rows[0].test.executionAuthorized,false);
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,partialProfit:{...partialProfit,originalLots:3}}).status,'INVALID_EVIDENCE');
+  const {timing:ignored,expectedTimingSha256:ignoredPin,...noTiming}=grid;
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,noTiming).status,'INVALID_EVIDENCE');
+ });
+});
