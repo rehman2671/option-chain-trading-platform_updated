@@ -1592,3 +1592,55 @@ describe('pinned adverse cost stress of training-selected candidates',()=>{
   assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,costStress:{...costStress,minimumPositiveScenarioPercent:50}}).status,'INVALID_EVIDENCE');
  });
 });
+
+
+describe('frozen price-path and liquidity haircut replay',()=>{
+ const base={id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0};
+ const selection={costScenarioId:'base',minimumCommonPairs:1,minimumDistinctDates:1,minimumCommonCoveragePercent:100};
+ const candidates=[{id:'a',armPoints:30,givebackPoints:20,targetPoints:60},{id:'b',armPoints:50,givebackPoints:20,targetPoints:100}];
+ const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+ const pathStress={scenarios:[{id:'price',bidHaircutBps:1000,depthHaircutBps:0},{id:'depth',bidHaircutBps:0,depthHaircutBps:6000}],minimumResponseCoveragePercent:100};
+ const t=Date.parse('2026-11-20T10:00:00+05:30');
+ const q=(s:number,bid:number,bidQty=100)=>({event:t+s*1000,available:t+s*1000,bid,bidQty});
+ it('preserves causal timestamps and source quotes; haircuts can remove alerts or eligible liquidity',async()=>{
+  const {perturbPath,replayPathStress}=await import('../../server/engine/ema15m/phase79PriceLiquidityStress.js');
+  const quotes=[q(0,210),q(10,200)];const shocked=perturbPath(quotes,pathStress.scenarios[0]);
+  assert.equal(shocked[0].bid,189);assert.equal(shocked[0].event,quotes[0].event);assert.equal(shocked[0].available,quotes[0].available);assert.equal(quotes[0].bid,210);
+  const p=replayPathStress(pathStress.scenarios[0],candidates,100,quotes,50,timing);
+  assert.equal(p[0].responseBidPoints,180);assert.equal(p[1].outcome,'NO_ALERT_OBSERVED');
+  const d=replayPathStress(pathStress.scenarios[1],candidates,100,quotes,50,timing);
+  assert.ok(d.every(r=>r.outcome==='NO_ELIGIBLE_BID'));
+ });
+ it('keeps the training-selected candidate and pairs costs on surviving baseline common samples only',async()=>{
+  const {emptyCommonCohort,recordCommonPair}=await import('../../server/engine/ema15m/phase79HorizonTrainingSelection.js');
+  const {emptyPathStress,replayPathStress,recordPathStress,describePathStress}=await import('../../server/engine/ema15m/phase79PriceLiquidityStress.js');
+  const train=emptyCommonCohort(['a','b']),test=emptyCommonCohort(['a','b']),cases=emptyPathStress(pathStress,['a','b']);
+  recordCommonPair(train,base,100,[140,130],50,'2026-08-01');
+  recordCommonPair(test,base,100,[200,200],50,'2026-11-20');
+  const stressed=pathStress.scenarios.map(s=>replayPathStress(s,candidates,100,[q(0,210),q(10,200)],50,timing));
+  recordPathStress(cases,base,100,[200,200],stressed,50);
+  const r=describePathStress(train,test,cases,selection,pathStress);
+  assert.equal(r.trainingSelection.candidateId,'a');assert.equal(r.validatedScenarios,1);assert.equal(r.rows[0].selectedCandidate?.pairedNetChangePaise,'-100000');
+  assert.equal(r.rows[1].selectedCandidate?.lostResponses,1);assert.equal(r.rows[1].selectedCandidate?.pairedNetChangePaise,null);
+  assert.equal(r.status,'INSUFFICIENT_STRESS_EVIDENCE');assert.equal(r.executionAuthorized,false);
+ });
+ it('rejects no-op, duplicate and invalid shocks and retains missing baseline evidence',async()=>{
+  const {validPathStressPolicy,emptyPathStress,recordPathStress}=await import('../../server/engine/ema15m/phase79PriceLiquidityStress.js');
+  assert.equal(validPathStressPolicy(pathStress),true);
+  for(const scenarios of [[{id:'noop',bidHaircutBps:0,depthHaircutBps:0}],[pathStress.scenarios[0],{...pathStress.scenarios[0],id:'copy'}],[{id:'bad',bidHaircutBps:-1,depthHaircutBps:0}]])assert.equal(validPathStressPolicy({...pathStress,scenarios}),false);
+  const cases=emptyPathStress(pathStress,['a','b']);recordPathStress(cases,base,null,[],[],50);recordPathStress(cases,base,100,[200,null],[],50);
+  for(const c of cases){assert.equal(c.originalPairs,2);assert.equal(c.missingAsk,1);assert.equal(c.baselineMissingCommon,1);assert.equal(c.baselineCommon,0);}
+ });
+ it('integrates eight outer and inner cells and rejects altered scenario pins',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',embargoCalendarDays:0,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)},costScenarios=[base];
+  const walkForward={embargoCalendarDays:2,folds:[{id:'f1',trainStartDate:'2026-08-01',testStartDate:'2026-09-01',testEndDate:'2026-09-07',outcomeThroughDate:'2026-09-14'},{id:'f2',trainStartDate:'2026-09-01',testStartDate:'2026-10-01',testEndDate:'2026-10-07',outcomeThroughDate:'2026-10-14'}]};
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios),horizonSelection:selection,expectedHorizonSelectionSha256:hashPhase79Object(selection),walkForward,expectedWalkForwardSha256:hashPhase79Object(walkForward),pathStress,expectedPathStressSha256:hashPhase79Object(pathStress)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison?.pathStressValidation;assert.ok(x);assert.equal(x.outerTest.length,8);assert.equal(x.innerFolds.length,2);
+  for(const c of x.outerTest){assert.equal(c.status,'NO_TRAIN_SHORTLIST');assert.equal(c.rows[0].baselineMissingCommon,1);}
+  for(const fold of x.innerFolds)for(const c of fold.rows)assert.equal(c.rows[0].originalPairs,0);
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,pathStress:{...pathStress,minimumResponseCoveragePercent:50}}).status,'INVALID_EVIDENCE');
+ });
+});
