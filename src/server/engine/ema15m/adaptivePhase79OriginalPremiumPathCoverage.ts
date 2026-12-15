@@ -1,3 +1,4 @@
+import {replayPartialProfit,validPartialReplayPolicy,emptyPartialReplay,recordPartialReplay,summarizePartialReplay,type PartialReplayPolicy} from './phase79PartialProfitReplay.js';
 import {emptyQuoteCost,recordQuoteCost,summarizeQuoteCost,type QuoteCostScenario} from './phase79QuoteCostSensitivity.js';
 import {replayFixedAlert,emptyAlertCounts,recordFixedAlert,summarizeFixedAlert,type FixedAlertCandidate,replayConfirmedAlert,emptyConfirmedCounts,recordConfirmed,summarizeConfirmed,type ConfirmedAlertTiming} from './phase79FixedAlertReplay.js';
 /**
@@ -171,17 +172,19 @@ export interface Phase79FixedAlertRequest{
  candidates:FixedAlertCandidate[];expectedCandidatesSha256:string;
  timing?:ConfirmedAlertTiming;expectedTimingSha256?:string;
  costScenarios?:QuoteCostScenario[];expectedCostScenariosSha256?:string;
+ partialProfit?:PartialReplayPolicy;expectedPartialProfitSha256?:string;
 }
 type FixedCandidateRows=ReturnType<typeof makeFixedRows>;
 function makeFixedRows(request:Phase79FixedAlertRequest|undefined){
  return (request?.candidates??[]).map(candidate=>({candidate,train:emptyAlertCounts(),test:emptyAlertCounts(),
-  confirmedTrain:emptyConfirmedCounts(),confirmedTest:emptyConfirmedCounts(),
+  confirmedTrain:emptyConfirmedCounts(),confirmedTest:emptyConfirmedCounts(),partialTrain:emptyPartialReplay(),partialTest:emptyPartialReplay(),
   costs:(request?.costScenarios??[]).map(scenario=>({scenario,train:emptyQuoteCost(),test:emptyQuoteCost()}))}));
 }
 function describeFixedRows(rows:FixedCandidateRows,request:Phase79FixedAlertRequest){
  return {
   rows:rows.map(r=>({candidate:{...r.candidate},train:summarizeFixedAlert(r.train),test:summarizeFixedAlert(r.test)})),
   confirmedTimingComparison:request.timing?{timing:{...request.timing},timingSha256:request.expectedTimingSha256!,rows:rows.map(r=>({candidateId:r.candidate.id,train:summarizeConfirmed(r.confirmedTrain),test:summarizeConfirmed(r.confirmedTest)}))}:null,
+  partialProfitComparison:request.partialProfit?{policy:{...request.partialProfit},policySha256:request.expectedPartialProfitSha256!,rows:rows.map(r=>({candidateId:r.candidate.id,train:summarizePartialReplay(r.partialTrain),test:summarizePartialReplay(r.partialTest)})),quoteResponsesAreNotFills:true as const}:null,
   quoteCostComparison:request.costScenarios?{scenariosSha256:request.expectedCostScenariosSha256!,rows:rows.flatMap(r=>r.costs.map(cost=>({candidateId:r.candidate.id,scenario:{...cost.scenario},train:summarizeQuoteCost(cost.train),test:summarizeQuoteCost(cost.test)}))),oneLotPerPair:true as const,winner:null,actualProfitabilityProven:false as const}:null
  };
 }
@@ -194,12 +197,17 @@ export interface Phase79FixedAlertReport{
  candidatesSha256:string;
  byHorizonSide:Phase79FixedHorizonReport[];
  cohortComparisonIsNotHorizonRanking:true;
+ partialProfitComparison:ReturnType<typeof describeFixedRows>['partialProfitComparison'];
  rows:{candidate:FixedAlertCandidate;train:ReturnType<typeof summarizeFixedAlert>;test:ReturnType<typeof summarizeFixedAlert>}[];
  confirmedTimingComparison:{timing:ConfirmedAlertTiming;timingSha256:string;rows:{candidateId:string;train:ReturnType<typeof summarizeConfirmed>;test:ReturnType<typeof summarizeConfirmed>}[]}|null;
  quoteCostComparison:{scenariosSha256:string;rows:{candidateId:string;scenario:QuoteCostScenario;train:ReturnType<typeof summarizeQuoteCost>;test:ReturnType<typeof summarizeQuoteCost>}[];oneLotPerPair:true;winner:null;actualProfitabilityProven:false}|null;
  winner:null;policyOptimizationAuthorized:false;executionAuthorized:false;alertsAreNotFills:true;
 }
 function validFixedAlertRequest(r:Phase79FixedAlertRequest):boolean{
+ if(r&&(Object.hasOwn(r,'partialProfit')||Object.hasOwn(r,'expectedPartialProfitSha256'))){
+  const {partialProfit,expectedPartialProfitSha256,...base}=r;
+  return !!base.timing&&!!partialProfit&&validPartialReplayPolicy(partialProfit)&&typeof expectedPartialProfitSha256==='string'&&SHA.test(expectedPartialProfitSha256)&&hashPhase79Object(partialProfit)===expectedPartialProfitSha256&&validFixedAlertRequest(base);
+ }
  if(!r||![3,5,7].includes(Object.keys(r).length)||r.source!=='PREREGISTERED_FIXED_ALERT_COMPARISON'||!Array.isArray(r.candidates)||r.candidates.length<2||r.candidates.length>16||
   !SHA.test(r.expectedCandidatesSha256)||hashPhase79Object(r.candidates)!==r.expectedCandidatesSha256)return false;
  const timing=r.timing;
@@ -719,6 +727,7 @@ export function auditPhase79OriginalPremiumPathCoverage(
           if(cohort==='TRAIN'||cohort==='TEST')for(const row of [...fixedRows,...(fixedCell?.rows??[])]){
             recordFixedAlert(cohort==='TRAIN'?row.train:row.test,null);
             if(fixedAlerts?.timing)recordConfirmed(cohort==='TRAIN'?row.confirmedTrain:row.confirmedTest,null);
+            if(fixedAlerts?.partialProfit)recordPartialReplay(cohort==='TRAIN'?row.partialTrain:row.partialTest,null);
             for(const cost of row.costs)recordQuoteCost(cohort==='TRAIN'?cost.train:cost.test,cost.scenario,null,null,c.lotSize);
           }
         }
@@ -789,10 +798,12 @@ export function auditPhase79OriginalPremiumPathCoverage(
              const depth=p.minBestBidAndAskDepthLots*c.lotSize;
              const result=replayFixedAlert(row.candidate,entry.ask,replayBook,depth);
              const response=fixedAlerts?.timing?replayConfirmedAlert(row.candidate,entry.ask,replayBook,depth,fixedAlerts.timing):null;
+             const partial=fixedAlerts?.partialProfit&&fixedAlerts.timing?replayPartialProfit(row.candidate,fixedAlerts.partialProfit,fixedAlerts.timing,entry.ask,entry.askQty,replayBook,depth):null;
              // Reuse identical replay result; cohort summaries never rerun or
              // alter a candidate based on horizon, side or observed outcome.
              for(const target of [row,...(fixedCell?[fixedCell.rows[index]]:[])]){
               recordFixedAlert(cohort==='TRAIN'?target.train:target.test,result);
+              if(partial)recordPartialReplay(cohort==='TRAIN'?target.partialTrain:target.partialTest,partial);
               if(response){
                recordConfirmed(cohort==='TRAIN'?target.confirmedTrain:target.confirmedTest,response);
                for(const cost of target.costs)recordQuoteCost(cohort==='TRAIN'?cost.train:cost.test,cost.scenario,entry.ask,response.responseBidPoints,c.lotSize);
