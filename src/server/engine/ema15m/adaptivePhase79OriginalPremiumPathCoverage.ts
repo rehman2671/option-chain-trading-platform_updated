@@ -1,5 +1,6 @@
+import {validCostStressPolicy,emptyStressCases,recordStressPair,describeCostStress,type CostStressPolicy} from './phase79MultiScenarioStress.js';
 import {validCrossFoldPolicy,describeCrossFoldRobustness,type CrossFoldPolicy} from './phase79CrossFoldRobustness.js';
-import {validWalkForwardPolicy,emptyWalkForwardCell,recordWalkForwardPair,describeWalkForwardCell,type WalkForwardPolicy} from './phase79WalkForwardCalibration.js';
+import {classifyWalkForwardPair,validWalkForwardPolicy,emptyWalkForwardCell,recordWalkForwardPair,describeWalkForwardCell,type WalkForwardPolicy} from './phase79WalkForwardCalibration.js';
 import {validHorizonSelectionPolicy,emptyCommonCohort,recordCommonPair,describeHorizonSelection,type HorizonSelectionPolicy} from './phase79HorizonTrainingSelection.js';
 import {CLAIMED_REGIMES,validRegimePolicy,emptyRegimeCell,recordRegimePair,summarizeRegimeCell,type RegimePolicy} from './phase79RegimePolicyComparison.js';
 import {replayPartialProfit,validPartialReplayPolicy,emptyPartialReplay,recordPartialReplay,summarizePartialReplay,type PartialReplayPolicy} from './phase79PartialProfitReplay.js';
@@ -181,6 +182,7 @@ export interface Phase79FixedAlertRequest{
  horizonSelection?:HorizonSelectionPolicy;expectedHorizonSelectionSha256?:string;
  walkForward?:WalkForwardPolicy;expectedWalkForwardSha256?:string;
  crossFoldRobustness?:CrossFoldPolicy;expectedCrossFoldRobustnessSha256?:string;
+ costStress?:CostStressPolicy;expectedCostStressSha256?:string;
 }
 type FixedCandidateRows=ReturnType<typeof makeFixedRows>;
 function makeFixedRows(request:Phase79FixedAlertRequest|undefined){
@@ -205,6 +207,7 @@ export interface Phase79FixedAlertReport{
  candidatesSha256:string;
  byHorizonSide:Phase79FixedHorizonReport[];
  cohortComparisonIsNotHorizonRanking:true;
+ costStressValidation:{policy:CostStressPolicy;policySha256:string;outerTest:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeCostStress>)[];innerFolds:{foldId:string;rows:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeCostStress>)[]}[];researchOnly:true;executionAuthorized:false}|null;
  crossFoldRobustness:{policy:CrossFoldPolicy;policySha256:string;rows:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeCrossFoldRobustness>)[];researchOnly:true;executionAuthorized:false}|null;
  walkForwardCalibration:{policy:WalkForwardPolicy;policySha256:string;folds:{fold:WalkForwardPolicy['folds'][number];rows:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeWalkForwardCell>)[]}[];outerTestExcluded:true;researchOnly:true;executionAuthorized:false}|null;
  horizonTrainingSelection:{policy:HorizonSelectionPolicy;policySha256:string;rows:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeHorizonSelection>)[];researchOnly:true;executionAuthorized:false}|null;
@@ -216,6 +219,10 @@ export interface Phase79FixedAlertReport{
  winner:null;policyOptimizationAuthorized:false;executionAuthorized:false;alertsAreNotFills:true;
 }
 function validFixedAlertRequest(r:Phase79FixedAlertRequest):boolean{
+ if(r&&(Object.hasOwn(r,'costStress')||Object.hasOwn(r,'expectedCostStressSha256'))){
+  const {costStress,expectedCostStressSha256,...base}=r;
+  return !!base.horizonSelection&&!!base.costScenarios&&validFixedAlertRequest(base)&&!!costStress&&validCostStressPolicy(costStress,base.costScenarios,base.horizonSelection)&&typeof expectedCostStressSha256==='string'&&SHA.test(expectedCostStressSha256)&&hashPhase79Object(costStress)===expectedCostStressSha256;
+ }
  if(r&&(Object.hasOwn(r,'crossFoldRobustness')||Object.hasOwn(r,'expectedCrossFoldRobustnessSha256'))){
   const {crossFoldRobustness,expectedCrossFoldRobustnessSha256,...base}=r;
   return !!base.walkForward&&Array.isArray(base.walkForward.folds)&&!!crossFoldRobustness&&validCrossFoldPolicy(crossFoldRobustness,base.walkForward.folds.length)&&typeof expectedCrossFoldRobustnessSha256==='string'&&SHA.test(expectedCrossFoldRobustnessSha256)&&hashPhase79Object(crossFoldRobustness)===expectedCrossFoldRobustnessSha256&&validFixedAlertRequest(base);
@@ -620,11 +627,12 @@ export function auditPhase79OriginalPremiumPathCoverage(
   const allExcursions=emptyExcursion();
   const fixedRows=makeFixedRows(fixedAlerts);
   const horizonSelection=fixedAlerts?.horizonSelection,selectionScenario=fixedAlerts?.costScenarios?.find(s=>s.id===horizonSelection?.costScenarioId);
-  const walkForward=fixedAlerts?.walkForward;
-  const walkFolds=(walkForward?.folds??[]).map(fold=>({fold,cells:new Map<string,{horizon:Phase79Horizon;side:Phase79Side;data:ReturnType<typeof emptyWalkForwardCell>}>()}));
-  for(const f of walkFolds)for(const horizon of HORIZONS)for(const side of ['CE','PE'] as const)f.cells.set(horizon+'-'+side,{horizon,side,data:emptyWalkForwardCell(fixedRows.map(r=>r.candidate.id))});
-  const selectionCells=new Map<string,{horizon:Phase79Horizon;side:Phase79Side;train:ReturnType<typeof emptyCommonCohort>;test:ReturnType<typeof emptyCommonCohort>}>();
-  if(horizonSelection)for(const horizon of HORIZONS)for(const side of ['CE','PE'] as const){const ids=fixedRows.map(r=>r.candidate.id);selectionCells.set(horizon+'-'+side,{horizon,side,train:emptyCommonCohort(ids),test:emptyCommonCohort(ids)});}
+  const walkForward=fixedAlerts?.walkForward,costStress=fixedAlerts?.costStress;
+  const makeStress=()=>emptyStressCases(costStress,fixedAlerts?.costScenarios??[],fixedRows.map(r=>r.candidate.id));
+  const walkFolds=(walkForward?.folds??[]).map(fold=>({fold,cells:new Map<string,{horizon:Phase79Horizon;side:Phase79Side;data:ReturnType<typeof emptyWalkForwardCell>;stress:ReturnType<typeof makeStress>}>()}));
+  for(const f of walkFolds)for(const horizon of HORIZONS)for(const side of ['CE','PE'] as const)f.cells.set(horizon+'-'+side,{horizon,side,data:emptyWalkForwardCell(fixedRows.map(r=>r.candidate.id)),stress:makeStress()});
+  const selectionCells=new Map<string,{horizon:Phase79Horizon;side:Phase79Side;train:ReturnType<typeof emptyCommonCohort>;test:ReturnType<typeof emptyCommonCohort>;stress:ReturnType<typeof makeStress>}>();
+  if(horizonSelection)for(const horizon of HORIZONS)for(const side of ['CE','PE'] as const){const ids=fixedRows.map(r=>r.candidate.id);selectionCells.set(horizon+'-'+side,{horizon,side,train:emptyCommonCohort(ids),test:emptyCommonCohort(ids),stress:makeStress()});}
   const regimePolicy=fixedAlerts?.regimePolicy,regimeOverall=emptyRegimeCell();
   const regimeCells=new Map(CLAIMED_REGIMES.map(r=>[r,emptyRegimeCell()]));
   const fixedHorizonCells=new Map<string,FixedHorizonCell>();
@@ -750,6 +758,8 @@ export function auditPhase79OriginalPremiumPathCoverage(
       const selectionCell=selectionCells.get(h+'-'+c.optionType);
       const common=cohort==='TRAIN'?selectionCell?.train:cohort==='TEST'?selectionCell?.test:undefined;
       if(common&&selectionScenario&&!entry)recordCommonPair(common,selectionScenario,null,[],c.lotSize,d.sessionDate);
+      const stressTargets=cohort==='TEST'&&selectionCell?[selectionCell.stress]:cohort==='TRAIN'&&walkForward?walkFolds.filter(f=>classifyWalkForwardPair(f.fold,walkForward.embargoCalendarDays,d.sessionDate,c.expiry)==='TEST').map(f=>f.cells.get(h+'-'+c.optionType)!.stress):[];
+      if(!entry)for(const target of stressTargets)recordStressPair(target,null,[],c.lotSize,d.sessionDate);
       if(cohort==='TRAIN'&&walkForward&&selectionScenario&&!entry)for(const f of walkFolds)recordWalkForwardPair(f.cells.get(h+'-'+c.optionType)!.data,f.fold,walkForward.embargoCalendarDays,selectionScenario,null,[],c.lotSize,d.sessionDate,c.expiry);
       const regimeTargets=regimePolicy&&cohort?[regimeOverall,regimeCells.get(d.claimedRegime)!]:[];
       const mappedId=regimePolicy?.byRegime[d.claimedRegime]??null;
@@ -861,6 +871,7 @@ export function auditPhase79OriginalPremiumPathCoverage(
              }
             }
             if(common&&selectionScenario)recordCommonPair(common,selectionScenario,entry.ask,commonBids,c.lotSize,d.sessionDate);
+            for(const target of stressTargets)recordStressPair(target,entry.ask,commonBids,c.lotSize,d.sessionDate);
             if(cohort==='TRAIN'&&walkForward&&selectionScenario)for(const f of walkFolds)recordWalkForwardPair(f.cells.get(h+'-'+c.optionType)!.data,f.fold,walkForward.embargoCalendarDays,selectionScenario,entry.ask,commonBids,c.lotSize,d.sessionDate,c.expiry);
             for(const a of regimeTargets)recordRegimePair(cohort==='TRAIN'?a.train:a.test,mappedId!==null,baselineResponse,mappedResponse);
           }
@@ -1052,6 +1063,7 @@ export function auditPhase79OriginalPremiumPathCoverage(
       byHorizonSide:[...fixedHorizonCells.values()].map(cell=>({horizon:cell.horizon,side:cell.side,originalEntryPairs:cell.originalEntryPairs,
        purgedOverlapPairs:cell.purgedOverlapPairs,outcomeAfterCutoffPairs:cell.outcomeAfterCutoffPairs,trainPairs:cell.trainPairs,testPairs:cell.testPairs,
        trainDistinctObservedDates:cell.trainObservedDates.size,testDistinctObservedDates:cell.testObservedDates.size,...describeFixedRows(cell.rows,fixedAlerts)})),
+      costStressValidation:costStress&&horizonSelection?{policy:{...costStress,scenarioIds:[...costStress.scenarioIds]},policySha256:fixedAlerts.expectedCostStressSha256!,outerTest:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeCostStress(c.train,c.test,c.stress,horizonSelection,costStress)})),innerFolds:walkFolds.map(f=>({foldId:f.fold.id,rows:[...f.cells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeCostStress(c.data.train,c.data.test,c.stress,horizonSelection,costStress)}))})),researchOnly:true,executionAuthorized:false}:null,
       crossFoldRobustness:fixedAlerts.crossFoldRobustness&&horizonSelection?{policy:{...fixedAlerts.crossFoldRobustness},policySha256:fixedAlerts.expectedCrossFoldRobustnessSha256!,rows:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeCrossFoldRobustness(walkFolds.map(f=>({foldId:f.fold.id,row:describeWalkForwardCell(f.cells.get(c.horizon+'-'+c.side)!.data,horizonSelection)})),fixedAlerts.crossFoldRobustness!)})),researchOnly:true,executionAuthorized:false}:null,
       walkForwardCalibration:walkForward&&horizonSelection?{policy:{embargoCalendarDays:walkForward.embargoCalendarDays,folds:walkForward.folds.map(f=>({...f}))},policySha256:fixedAlerts.expectedWalkForwardSha256!,folds:walkFolds.map(f=>({fold:{...f.fold},rows:[...f.cells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeWalkForwardCell(c.data,horizonSelection)}))})),outerTestExcluded:true,researchOnly:true,executionAuthorized:false}:null,
       horizonTrainingSelection:horizonSelection?{policy:{...horizonSelection},policySha256:fixedAlerts.expectedHorizonSelectionSha256!,rows:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeHorizonSelection(c.train,c.test,horizonSelection)})),researchOnly:true,executionAuthorized:false}:null,
