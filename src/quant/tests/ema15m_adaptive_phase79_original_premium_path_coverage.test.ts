@@ -1540,3 +1540,55 @@ describe('pinned cross-fold robustness diagnostics',()=>{
   assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,noFolds).status,'INVALID_EVIDENCE');
  });
 });
+
+
+describe('pinned adverse cost stress of training-selected candidates',()=>{
+ const base={id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0};
+ const mild={...base,id:'mild',roundTripFeesPaisePerLot:10000};
+ const severe={...base,id:'severe',roundTripFeesPaisePerLot:200000};
+ const costScenarios=[base,mild,severe];
+ const selection={costScenarioId:'base',minimumCommonPairs:1,minimumDistinctDates:1,minimumCommonCoveragePercent:100};
+ const costStress={scenarioIds:['mild','severe'],minimumPositiveScenarioPercent:100,maximumNegativeScenarios:0};
+ it('keeps the training candidate under adverse cost assumptions and reports negative stress',async()=>{
+  const {emptyCommonCohort,recordCommonPair}=await import('../../server/engine/ema15m/phase79HorizonTrainingSelection.js');
+  const {emptyStressCases,recordStressPair,describeCostStress}=await import('../../server/engine/ema15m/phase79MultiScenarioStress.js');
+  const train=emptyCommonCohort(['a','b']),test=emptyCommonCohort(['a','b']),cases=emptyStressCases(costStress,costScenarios,['a','b']);
+  recordCommonPair(train,base,100,[140,130],50,'2026-08-01');
+  recordCommonPair(test,base,100,[120,160],50,'2026-09-01');
+  recordStressPair(cases,100,[120,160],50,'2026-09-01');
+  const r=describeCostStress(train,test,cases,selection,costStress);
+  assert.equal(r.trainingSelection.candidateId,'a');assert.equal(r.validatedScenarios,2);assert.equal(r.negativeScenarios,1);
+  assert.equal(r.rows[0].selectedCandidate?.netPaise,'90000');assert.equal(r.rows[1].selectedCandidate?.netPaise,'-100000');
+  assert.equal(r.rows[1].deteriorationPaise,'200000');assert.equal(r.status,'STRESS_MINIMA_NOT_MET');assert.equal(r.executionAuthorized,false);
+ });
+ it('rejects duplicate, baseline, unknown or more favorable stress assumptions',async()=>{
+  const {validCostStressPolicy}=await import('../../server/engine/ema15m/phase79MultiScenarioStress.js');
+  assert.equal(validCostStressPolicy(costStress,costScenarios,selection),true);
+  for(const ids of [['mild','mild'],['base'],['unknown']])assert.equal(validCostStressPolicy({...costStress,scenarioIds:ids},costScenarios,selection),false);
+  assert.equal(validCostStressPolicy({...costStress,scenarioIds:['base']},costScenarios,{...selection,costScenarioId:'mild'}),false);
+ });
+ it('rejects unequal evidence and never interprets missing responses as zero',async()=>{
+  const {emptyCommonCohort,recordCommonPair}=await import('../../server/engine/ema15m/phase79HorizonTrainingSelection.js');
+  const {emptyStressCases,recordStressPair,describeCostStress}=await import('../../server/engine/ema15m/phase79MultiScenarioStress.js');
+  const train=emptyCommonCohort(['a','b']),test=emptyCommonCohort(['a','b']),cases=emptyStressCases(costStress,costScenarios,['a','b']);
+  recordCommonPair(train,base,100,[140,130],50,'2026-08-01');
+  recordCommonPair(test,base,100,[120,160],50,'2026-09-01');
+  recordStressPair(cases,100,[120,null],50,'2026-09-01');
+  const r=describeCostStress(train,test,cases,selection,costStress);
+  assert.equal(r.validatedScenarios,0);assert.equal(r.zeroScenarios,0);assert.equal(r.worstValidatedNetPaise,null);assert.equal(r.status,'INSUFFICIENT_STRESS_EVIDENCE');
+ });
+ it('integrates eight outer and inner cohort reports and rejects changed policy pins',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',embargoCalendarDays:0,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+  const candidates=[{id:'late',armPoints:50,givebackPoints:20,targetPoints:100},{id:'early',armPoints:30,givebackPoints:20,targetPoints:60}];
+  const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+  const walkForward={embargoCalendarDays:2,folds:[{id:'f1',trainStartDate:'2026-08-01',testStartDate:'2026-09-01',testEndDate:'2026-09-07',outcomeThroughDate:'2026-09-14'},{id:'f2',trainStartDate:'2026-09-01',testStartDate:'2026-10-01',testEndDate:'2026-10-07',outcomeThroughDate:'2026-10-14'}]};
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios),horizonSelection:selection,expectedHorizonSelectionSha256:hashPhase79Object(selection),walkForward,expectedWalkForwardSha256:hashPhase79Object(walkForward),costStress,expectedCostStressSha256:hashPhase79Object(costStress)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison?.costStressValidation;assert.ok(x);assert.equal(x.outerTest.length,8);assert.equal(x.innerFolds.length,2);
+  for(const c of x.outerTest){assert.equal(c.configuredScenarios,2);assert.equal(c.status,'NO_TRAIN_SHORTLIST');assert.equal(c.baseTest.originalPairs,1);}
+  for(const fold of x.innerFolds)for(const c of fold.rows){assert.equal(c.baseTest.originalPairs,0);assert.equal(c.validatedScenarios,0);}
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,costStress:{...costStress,minimumPositiveScenarioPercent:50}}).status,'INVALID_EVIDENCE');
+ });
+});
