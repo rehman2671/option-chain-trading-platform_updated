@@ -1428,3 +1428,115 @@ describe('training-only horizon research shortlist on common samples',()=>{
   assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,horizonSelection:unknown,expectedHorizonSelectionSha256:hashPhase79Object(unknown)}).status,'INVALID_EVIDENCE');
  });
 });
+
+
+describe('purged inner walk-forward calibration',()=>{
+ const folds=[{id:'f1',trainStartDate:'2026-08-01',testStartDate:'2026-09-01',testEndDate:'2026-09-07',outcomeThroughDate:'2026-09-14'},{id:'f2',trainStartDate:'2026-09-01',testStartDate:'2026-10-01',testEndDate:'2026-10-07',outcomeThroughDate:'2026-10-14'}];
+ const walkForward={embargoCalendarDays:2,folds};
+ const outer={testStartDate:'2026-11-20',embargoCalendarDays:0};
+ const scenario={id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0};
+ const selection={costScenarioId:'base',minimumCommonPairs:1,minimumDistinctDates:1,minimumCommonCoveragePercent:50};
+ it('validates strictly ordered nonoverlapping outcome windows and excludes the outer test',async()=>{
+  const {validWalkForwardPolicy}=await import('../../server/engine/ema15m/phase79WalkForwardCalibration.js');
+  assert.equal(validWalkForwardPolicy(walkForward,outer),true);
+  for(const bad of [
+   {...walkForward,folds:[folds[0],{...folds[1],id:'f1'}]},
+   {...walkForward,folds:[folds[0],{...folds[1],testStartDate:'2026-09-14'}]},
+   {...walkForward,folds:[folds[0],{...folds[1],outcomeThroughDate:'2026-11-20'}]},
+   {...walkForward,folds:[{...folds[0],trainStartDate:'2026-08-32'},folds[1]]},
+  ])assert.equal(validWalkForwardPolicy(bad,outer),false);
+  assert.equal(validWalkForwardPolicy(walkForward,{testStartDate:'2026-10-15',embargoCalendarDays:1}),false);
+ });
+ it('purges training expiries at the embargo boundary and test outcomes beyond the cutoff',async()=>{
+  const {classifyWalkForwardPair}=await import('../../server/engine/ema15m/phase79WalkForwardCalibration.js');
+  const f=folds[0];
+  assert.equal(classifyWalkForwardPair(f,2,'2026-08-01','2026-08-29'),'TRAIN');
+  assert.equal(classifyWalkForwardPair(f,2,'2026-08-01','2026-08-30'),'PURGED_OVERLAP');
+  assert.equal(classifyWalkForwardPair(f,2,'2026-09-07','2026-09-14'),'TEST');
+  assert.equal(classifyWalkForwardPair(f,2,'2026-09-07','2026-09-15'),'OUTCOME_AFTER_CUTOFF');
+  assert.equal(classifyWalkForwardPair(f,2,'2026-09-08','2026-09-14'),'OUTSIDE_WINDOW');
+ });
+ it('reselects solely on each fold training set and retains adverse test outcomes and exclusions',async()=>{
+  const {emptyWalkForwardCell,recordWalkForwardPair,describeWalkForwardCell}=await import('../../server/engine/ema15m/phase79WalkForwardCalibration.js');
+  const cells=folds.map(()=>emptyWalkForwardCell(['a','b']));
+  const add=(i:number,date:string,expiry:string,bids:readonly (number|null)[])=>recordWalkForwardPair(cells[i],folds[i],2,scenario,100,bids,50,date,expiry);
+  add(0,'2026-08-01','2026-08-08',[130,120]);add(0,'2026-09-01','2026-09-07',[90,140]);
+  add(0,'2026-08-20','2026-08-30',[150,160]);add(0,'2026-09-02','2026-09-15',[150,160]);
+  add(1,'2026-09-01','2026-09-07',[110,140]);add(1,'2026-10-01','2026-10-07',[160,90]);
+  const a=describeWalkForwardCell(cells[0],selection),b=describeWalkForwardCell(cells[1],selection);
+  assert.equal(a.selection.candidateId,'a');assert.equal(b.selection.candidateId,'b');
+  assert.equal(a.test.selectedCandidate?.netPaise,'-50000');assert.equal(b.test.selectedCandidate?.netPaise,'-50000');
+  assert.equal(a.purgedOverlapPairs,1);assert.equal(a.outcomeAfterCutoffPairs,1);
+  assert.equal(a.executionAuthorized,false);
+ });
+ it('integrates eight cells per fold without importing outer test pairs and rejects changed pins',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,...outer,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+  const candidates=[{id:'late',armPoints:50,givebackPoints:20,targetPoints:100},{id:'early',armPoints:30,givebackPoints:20,targetPoints:60}];
+  const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+  const costScenarios=[scenario];
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios),horizonSelection:selection,expectedHorizonSelectionSha256:hashPhase79Object(selection),walkForward,expectedWalkForwardSha256:hashPhase79Object(walkForward)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison?.walkForwardCalibration;assert.ok(x);assert.equal(x.folds.length,2);assert.equal(x.outerTestExcluded,true);
+  for(const fold of x.folds){assert.equal(fold.rows.length,8);for(const cell of fold.rows){assert.equal(cell.train.originalPairs,0);assert.equal(cell.test.originalPairs,0);assert.equal(cell.selection.candidateId,null);}}
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,walkForward:{...walkForward,embargoCalendarDays:3}}).status,'INVALID_EVIDENCE');
+ });
+});
+
+
+describe('pinned cross-fold robustness diagnostics',()=>{
+ const scenario={id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0};
+ const selection={costScenarioId:'base',minimumCommonPairs:1,minimumDistinctDates:1,minimumCommonCoveragePercent:50};
+ const crossFoldRobustness={minimumValidatedFolds:2,minimumPositiveFoldPercent:75,minimumSelectionConsistencyPercent:75,maximumNegativeFolds:0};
+ const folds=[{id:'f1',trainStartDate:'2026-08-01',testStartDate:'2026-09-01',testEndDate:'2026-09-07',outcomeThroughDate:'2026-09-14'},{id:'f2',trainStartDate:'2026-09-01',testStartDate:'2026-10-01',testEndDate:'2026-10-07',outcomeThroughDate:'2026-10-14'}];
+ const walkForward={embargoCalendarDays:2,folds};
+ async function row(trainBids:readonly (number|null)[],testBids:readonly (number|null)[]){
+  const {emptyWalkForwardCell,recordWalkForwardPair,describeWalkForwardCell}=await import('../../server/engine/ema15m/phase79WalkForwardCalibration.js');
+  const a=emptyWalkForwardCell(['a','b']);
+  recordWalkForwardPair(a,folds[0],2,scenario,100,trainBids,50,'2026-08-01','2026-08-08');
+  recordWalkForwardPair(a,folds[0],2,scenario,100,testBids,50,'2026-09-01','2026-09-07');
+  return describeWalkForwardCell(a,selection);
+ }
+ it('retains adverse test results, detects candidate changes and never selects a cross-fold winner',async()=>{
+  const {describeCrossFoldRobustness}=await import('../../server/engine/ema15m/phase79CrossFoldRobustness.js');
+  const a=await row([130,120],[140,160]),b=await row([120,130],[160,90]);
+  const r=describeCrossFoldRobustness([{foldId:'f1',row:a},{foldId:'f2',row:b}],crossFoldRobustness);
+  assert.equal(r.validatedFolds,2);assert.equal(r.positiveValidatedFolds,1);assert.equal(r.negativeValidatedFolds,1);
+  assert.equal(r.maximumSelectionSharePercentOfAll,50);assert.equal(r.adjacentSelectionChanges,1);
+  assert.equal(r.worstValidatedFoldMeanNetINR,-500);assert.equal(r.status,'ROBUSTNESS_MINIMA_NOT_MET');
+  assert.ok(r.reasons.includes('NEGATIVE_FOLD_LIMIT_EXCEEDED'));assert.equal(r.winner,null);assert.equal(r.executionAuthorized,false);
+ });
+ it('counts abstentions and unvalidated folds in the full denominator without treating missing as zero',async()=>{
+  const {describeCrossFoldRobustness}=await import('../../server/engine/ema15m/phase79CrossFoldRobustness.js');
+  const a=await row([130,120],[140,160]),b=await row([130,130],[140,160]),c=await row([130,120],[140,null]);
+  const r=describeCrossFoldRobustness([{foldId:'a',row:a},{foldId:'b',row:b},{foldId:'c',row:c}],crossFoldRobustness);
+  assert.equal(r.configuredFolds,3);assert.equal(r.abstainedFolds,1);assert.equal(r.unvalidatedFolds,2);
+  assert.equal(r.zeroValidatedFolds,0);assert.equal(r.positiveFoldPercentOfAll,33.3333);assert.equal(r.maximumSelectionSharePercentOfAll,66.6667);
+  assert.equal(r.status,'INSUFFICIENT_FOLD_EVIDENCE');assert.equal(r.rows[2].netModeledPaise,null);
+ });
+ it('reports descriptive minima only for consistent positive validated folds and rejects impossible thresholds',async()=>{
+  const {describeCrossFoldRobustness,validCrossFoldPolicy}=await import('../../server/engine/ema15m/phase79CrossFoldRobustness.js');
+  const a=await row([130,120],[140,160]);
+  const r=describeCrossFoldRobustness([{foldId:'f1',row:a},{foldId:'f2',row:a}],crossFoldRobustness);
+  assert.equal(r.status,'DESCRIPTIVE_ROBUSTNESS_MINIMA_MET');assert.equal(r.actualProfitabilityProven,false);assert.equal(r.outerTestUsed,false);
+  assert.equal(validCrossFoldPolicy(crossFoldRobustness,2),true);
+  assert.equal(validCrossFoldPolicy({...crossFoldRobustness,minimumValidatedFolds:3},2),false);
+  assert.equal(validCrossFoldPolicy({...crossFoldRobustness,minimumPositiveFoldPercent:0},2),false);
+ });
+ it('integrates eight horizon-side reports without outer test access and rejects changed or missing pins',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',embargoCalendarDays:0,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+  const candidates=[{id:'late',armPoints:50,givebackPoints:20,targetPoints:100},{id:'early',armPoints:30,givebackPoints:20,targetPoints:60}];
+  const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+  const costScenarios=[scenario];
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios),horizonSelection:selection,expectedHorizonSelectionSha256:hashPhase79Object(selection),walkForward,expectedWalkForwardSha256:hashPhase79Object(walkForward),crossFoldRobustness,expectedCrossFoldRobustnessSha256:hashPhase79Object(crossFoldRobustness)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison?.crossFoldRobustness;assert.ok(x);assert.equal(x.rows.length,8);
+  for(const c of x.rows){assert.equal(c.configuredFolds,2);assert.equal(c.validatedFolds,0);assert.equal(c.status,'INSUFFICIENT_FOLD_EVIDENCE');assert.equal(c.outerTestUsed,false);}
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,crossFoldRobustness:{...crossFoldRobustness,minimumPositiveFoldPercent:50}}).status,'INVALID_EVIDENCE');
+  const {walkForward:ignored,expectedWalkForwardSha256:ignoredPin,...noFolds}=grid;
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,noFolds).status,'INVALID_EVIDENCE');
+ });
+});
