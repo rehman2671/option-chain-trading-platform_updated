@@ -16,7 +16,7 @@ export type Phase79WorkflowConfig={
  fixedAlerts?:Phase79FixedAlertRequest;
 };
 type Loaded={input:Phase79Input;pins:Phase79Pins;comparison?:Phase79ChronologicalRequest;fixedAlerts?:Phase79FixedAlertRequest};
-function load(config:Uint8Array,csv:Uint8Array,expectedConfigSha256:string):Loaded|null{
+export function loadPhase79PinnedDataset(config:Uint8Array,csv:Uint8Array,expectedConfigSha256:string):Loaded|null{
  if(!(config instanceof Uint8Array)||!(csv instanceof Uint8Array)||!config.length||config.length>PHASE79_CONFIG_MAX_BYTES||!csv.length||csv.length>PHASE79_CSV_MAX_BYTES||
   typeof expectedConfigSha256!=='string'||!SHA.test(expectedConfigSha256)||sha(config)!==expectedConfigSha256)return null;
  try{
@@ -33,7 +33,7 @@ function load(config:Uint8Array,csv:Uint8Array,expectedConfigSha256:string):Load
 export function executePhase79DatasetWorkflow(config:Uint8Array,csv:Uint8Array,expectedConfigSha256:string,revision:string):
  {status:'EXPORTED_DESCRIPTIVE_EVIDENCE'|'CONFIG_OR_SOURCE_PIN_INVALID'|'INVALID_OR_INCOMPLETE_EVIDENCE'|'EXPORT_TOO_LARGE';evidence:ResearchEvidenceExport|null;json:string|null;executionAuthorized:false}{
  const blocked=(status:'CONFIG_OR_SOURCE_PIN_INVALID'|'INVALID_OR_INCOMPLETE_EVIDENCE'|'EXPORT_TOO_LARGE')=>({status,evidence:null,json:null,executionAuthorized:false as const});
- const loaded=load(config,csv,expectedConfigSha256);
+ const loaded=loadPhase79PinnedDataset(config,csv,expectedConfigSha256);
  if(!loaded||typeof revision!=='string'||!REV.test(revision))return blocked('CONFIG_OR_SOURCE_PIN_INVALID');
  try{
   const r=exportPhase79ResearchEvidence(loaded.input,loaded.pins,revision,loaded.comparison,loaded.fixedAlerts);
@@ -45,7 +45,7 @@ export function executePhase79DatasetWorkflow(config:Uint8Array,csv:Uint8Array,e
 }
 export function replayPhase79DatasetWorkflow(config:Uint8Array,csv:Uint8Array,expectedConfigSha256:string,revision:string,evidenceBytes:Uint8Array,expectedEnvelopeSha256:string){
  const blocked=(status:'CONFIG_OR_SOURCE_PIN_INVALID'|'INVALID_EVIDENCE_FILE')=>({status,exactReplayMatched:false,executionAuthorized:false as const});
- const loaded=load(config,csv,expectedConfigSha256);
+ const loaded=loadPhase79PinnedDataset(config,csv,expectedConfigSha256);
  if(!loaded)return blocked('CONFIG_OR_SOURCE_PIN_INVALID');
  if(!(evidenceBytes instanceof Uint8Array)||!evidenceBytes.length||evidenceBytes.length>PHASE79_EXPORT_MAX_BYTES)return blocked('INVALID_EVIDENCE_FILE');
  try{
