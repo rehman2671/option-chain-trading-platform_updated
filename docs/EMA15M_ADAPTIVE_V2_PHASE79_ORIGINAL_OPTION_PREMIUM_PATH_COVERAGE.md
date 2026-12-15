@@ -36,3 +36,17 @@ Dedicated workflow: `.github/workflows/adaptive-phase79-premium-path-coverage.ym
 5. Broker-sanctioned test environment evidence for native NRML stop/GTT child order exchange ACK, partial fill, cancel, restart, gap nonfill, holiday and expiry handling; written human risk, capital and release sign-off.
 
 Release issues #17–#22, especially stop-lifecycle #20, remain OPEN. Nothing in Phase79 enables live broker actions or marks the strategy profitable/production-ready.
+
+
+## 2026-12-16 — private historical dataset ingestion and research workflow (staged)
+Descendant of #253; #252–253 initially 3/5 CI each. Adds offline Phase79 dataset workflow accepting independently SHA-256-pinned exact UTF-8 JSON configuration and separately pinned original native L1 CSV; validates envelope, size, source bytes and existing catalog/session/policy/request pins before running audit/export or deterministic replay. Adds `npm run research:phase79` CLI, bounded file reads, distinct private source paths, checkout-external absolute paths, create-only 0600 aggregate evidence output, sanitized status/digest output, and dashboard-compatible 5 MiB export bound. Four authored regression cases cover generated fixture export/replay/dashboard compatibility, changed bytes, malformed inputs, repinned policy changes and bounds. Four trackers and Phase79 module documentation updated; fresh CI required. No server upload, raw data publication, broker calls or live activation. Supplied revision is declared, not independently authenticated; genuine licensed market data, untouched OOS, verified exchange calendar, broker and hosted evidence remain outstanding. P01 remains 12/50 accepted, 38 partial. MIS and live NRML safety gates unchanged.
+
+### Private offline runner
+Configuration is exact UTF-8 JSON with `schemaVersion: PHASE79_PRIVATE_RESEARCH_WORKFLOW_V1`, `input` (the existing Phase79 input excluding `originalNativeL1Csv`), `pins` (Phase79Pins), optional `comparison` and `fixedAlerts`. Keep the original native CSV separate. Independently retain the SHA-256 of the exact config bytes, all existing input and policy pins, the declared 40-hex Git revision and the resulting envelope hash. Do not derive replacement pins after observing validation results. All files must be absolute paths outside the checkout; output must not exist. The configuration/CSV/export caps are 16/50/5 MiB respectively.
+
+```sh
+npm run research:phase79 -- export /private/config.json /private/native.csv <config-sha256> <declared-revision> /private/evidence.json
+npm run research:phase79 -- verify /private/config.json /private/native.csv <config-sha256> <declared-revision> /private/evidence.json <independently-retained-envelope-sha256>
+```
+
+The runner returns a nonzero exit status for blocked export or nonmatching replay. Standard output contains only status and permitted digests, not private input rows. Browser dashboard import checks envelope integrity, not full replay. File mode 0600 is requested on creation; keep the containing directory private as well. No authentication of external sources or trading authorization is implied.
