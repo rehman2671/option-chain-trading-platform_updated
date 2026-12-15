@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "research:phase79": "tsx scripts/run-phase79-private-research.ts",
     "dev": "tsx server.ts",
     "build": "vite build && esbuild serverApp.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node server.ts",
