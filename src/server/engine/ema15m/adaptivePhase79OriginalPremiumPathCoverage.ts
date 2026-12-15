@@ -1,3 +1,5 @@
+import {validHorizonSelectionPolicy,emptyCommonCohort,recordCommonPair,describeHorizonSelection,type HorizonSelectionPolicy} from './phase79HorizonTrainingSelection.js';
+import {CLAIMED_REGIMES,validRegimePolicy,emptyRegimeCell,recordRegimePair,summarizeRegimeCell,type RegimePolicy} from './phase79RegimePolicyComparison.js';
 import {replayPartialProfit,validPartialReplayPolicy,emptyPartialReplay,recordPartialReplay,summarizePartialReplay,type PartialReplayPolicy} from './phase79PartialProfitReplay.js';
 import {emptyQuoteCost,recordQuoteCost,summarizeQuoteCost,type QuoteCostScenario} from './phase79QuoteCostSensitivity.js';
 import {replayFixedAlert,emptyAlertCounts,recordFixedAlert,summarizeFixedAlert,type FixedAlertCandidate,replayConfirmedAlert,emptyConfirmedCounts,recordConfirmed,summarizeConfirmed,type ConfirmedAlertTiming} from './phase79FixedAlertReplay.js';
@@ -173,6 +175,8 @@ export interface Phase79FixedAlertRequest{
  timing?:ConfirmedAlertTiming;expectedTimingSha256?:string;
  costScenarios?:QuoteCostScenario[];expectedCostScenariosSha256?:string;
  partialProfit?:PartialReplayPolicy;expectedPartialProfitSha256?:string;
+ regimePolicy?:RegimePolicy;expectedRegimePolicySha256?:string;
+ horizonSelection?:HorizonSelectionPolicy;expectedHorizonSelectionSha256?:string;
 }
 type FixedCandidateRows=ReturnType<typeof makeFixedRows>;
 function makeFixedRows(request:Phase79FixedAlertRequest|undefined){
@@ -197,6 +201,8 @@ export interface Phase79FixedAlertReport{
  candidatesSha256:string;
  byHorizonSide:Phase79FixedHorizonReport[];
  cohortComparisonIsNotHorizonRanking:true;
+ horizonTrainingSelection:{policy:HorizonSelectionPolicy;policySha256:string;rows:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeHorizonSelection>)[];researchOnly:true;executionAuthorized:false}|null;
+ regimePolicyComparison:{policy:RegimePolicy;policySha256:string;overall:ReturnType<typeof summarizeRegimeCell>;byClaimedRegime:({claimedRegime:string}&ReturnType<typeof summarizeRegimeCell>)[];claimedRegimesIndependentlyVerified:false;executionAuthorized:false;winner:null}|null;
  partialProfitComparison:ReturnType<typeof describeFixedRows>['partialProfitComparison'];
  rows:{candidate:FixedAlertCandidate;train:ReturnType<typeof summarizeFixedAlert>;test:ReturnType<typeof summarizeFixedAlert>}[];
  confirmedTimingComparison:{timing:ConfirmedAlertTiming;timingSha256:string;rows:{candidateId:string;train:ReturnType<typeof summarizeConfirmed>;test:ReturnType<typeof summarizeConfirmed>}[]}|null;
@@ -204,6 +210,14 @@ export interface Phase79FixedAlertReport{
  winner:null;policyOptimizationAuthorized:false;executionAuthorized:false;alertsAreNotFills:true;
 }
 function validFixedAlertRequest(r:Phase79FixedAlertRequest):boolean{
+ if(r&&(Object.hasOwn(r,'horizonSelection')||Object.hasOwn(r,'expectedHorizonSelectionSha256'))){
+  const {horizonSelection,expectedHorizonSelectionSha256,...base}=r;
+  return !!base.costScenarios&&validFixedAlertRequest(base)&&!!horizonSelection&&validHorizonSelectionPolicy(horizonSelection,base.costScenarios)&&typeof expectedHorizonSelectionSha256==='string'&&SHA.test(expectedHorizonSelectionSha256)&&hashPhase79Object(horizonSelection)===expectedHorizonSelectionSha256;
+ }
+ if(r&&(Object.hasOwn(r,'regimePolicy')||Object.hasOwn(r,'expectedRegimePolicySha256'))){
+  const {regimePolicy,expectedRegimePolicySha256,...base}=r;
+  return !!base.timing&&validFixedAlertRequest(base)&&!!regimePolicy&&validRegimePolicy(regimePolicy,base.candidates.map(c=>c.id))&&typeof expectedRegimePolicySha256==='string'&&SHA.test(expectedRegimePolicySha256)&&hashPhase79Object(regimePolicy)===expectedRegimePolicySha256;
+ }
  if(r&&(Object.hasOwn(r,'partialProfit')||Object.hasOwn(r,'expectedPartialProfitSha256'))){
   const {partialProfit,expectedPartialProfitSha256,...base}=r;
   return !!base.timing&&!!partialProfit&&validPartialReplayPolicy(partialProfit)&&typeof expectedPartialProfitSha256==='string'&&SHA.test(expectedPartialProfitSha256)&&hashPhase79Object(partialProfit)===expectedPartialProfitSha256&&validFixedAlertRequest(base);
@@ -590,6 +604,11 @@ export function auditPhase79OriginalPremiumPathCoverage(
   const excursionByGroup=new Map<string,ExcursionAccumulator>();
   const allExcursions=emptyExcursion();
   const fixedRows=makeFixedRows(fixedAlerts);
+  const horizonSelection=fixedAlerts?.horizonSelection,selectionScenario=fixedAlerts?.costScenarios?.find(s=>s.id===horizonSelection?.costScenarioId);
+  const selectionCells=new Map<string,{horizon:Phase79Horizon;side:Phase79Side;train:ReturnType<typeof emptyCommonCohort>;test:ReturnType<typeof emptyCommonCohort>}>();
+  if(horizonSelection)for(const horizon of HORIZONS)for(const side of ['CE','PE'] as const){const ids=fixedRows.map(r=>r.candidate.id);selectionCells.set(horizon+'-'+side,{horizon,side,train:emptyCommonCohort(ids),test:emptyCommonCohort(ids)});}
+  const regimePolicy=fixedAlerts?.regimePolicy,regimeOverall=emptyRegimeCell();
+  const regimeCells=new Map(CLAIMED_REGIMES.map(r=>[r,emptyRegimeCell()]));
   const fixedHorizonCells=new Map<string,FixedHorizonCell>();
   if(fixedAlerts)for(const horizon of HORIZONS)for(const side of ['CE','PE'] as const)
    fixedHorizonCells.set(horizon+'-'+side,{horizon,side,originalEntryPairs:0,purgedOverlapPairs:0,outcomeAfterCutoffPairs:0,trainPairs:0,testPairs:0,trainObservedDates:new Set(),testObservedDates:new Set(),rows:makeFixedRows(fixedAlerts)});
@@ -710,6 +729,13 @@ export function auditPhase79OriginalPremiumPathCoverage(
       const cohort=comparison&&!noEntry?classifyPhase79ChronologicalPair(d.sessionDate,c.expiry,comparison.policy):null;
       const cohortAccumulators=cohort?[chronological,chronologicalGroups.get(g)!]:[];
       const fixedCell=fixedHorizonCells.get(h+'-'+c.optionType);
+      const selectionCell=selectionCells.get(h+'-'+c.optionType);
+      const common=cohort==='TRAIN'?selectionCell?.train:cohort==='TEST'?selectionCell?.test:undefined;
+      if(common&&selectionScenario&&!entry)recordCommonPair(common,selectionScenario,null,[],c.lotSize,d.sessionDate);
+      const regimeTargets=regimePolicy&&cohort?[regimeOverall,regimeCells.get(d.claimedRegime)!]:[];
+      const mappedId=regimePolicy?.byRegime[d.claimedRegime]??null;
+      for(const a of regimeTargets){if(cohort==='PURGED_OVERLAP')a.purgedOverlapPairs++;else if(cohort==='OUTCOME_AFTER_CUTOFF')a.outcomeAfterCutoffPairs++;}
+      if(!entry&&(cohort==='TRAIN'||cohort==='TEST'))for(const a of regimeTargets)recordRegimePair(cohort==='TRAIN'?a.train:a.test,mappedId!==null,null,null);
       if(fixedCell&&cohort){
        fixedCell.originalEntryPairs++;
        if(cohort==='TRAIN')fixedCell.trainPairs++;
@@ -794,10 +820,15 @@ export function auditPhase79OriginalPremiumPathCoverage(
           // missing marks never become zero-return observations.
           if(cohort==='TRAIN'||cohort==='TEST'){
             if(fixedCell&&after.length)(cohort==='TRAIN'?fixedCell.trainObservedDates:fixedCell.testObservedDates).add(d.sessionDate);
+            const commonBids:(number|null)[]=[];
+            let baselineResponse:ReturnType<typeof replayConfirmedAlert>|null=null,mappedResponse:ReturnType<typeof replayConfirmedAlert>|null=null;
             for(const [index,row] of fixedRows.entries()){
              const depth=p.minBestBidAndAskDepthLots*c.lotSize;
              const result=replayFixedAlert(row.candidate,entry.ask,replayBook,depth);
              const response=fixedAlerts?.timing?replayConfirmedAlert(row.candidate,entry.ask,replayBook,depth,fixedAlerts.timing):null;
+             if(common)commonBids.push(response?.responseBidPoints??null);
+             if(row.candidate.id===regimePolicy?.baselineCandidateId)baselineResponse=response;
+             if(row.candidate.id===mappedId)mappedResponse=response;
              const partial=fixedAlerts?.partialProfit&&fixedAlerts.timing?replayPartialProfit(row.candidate,fixedAlerts.partialProfit,fixedAlerts.timing,entry.ask,entry.askQty,replayBook,depth):null;
              // Reuse identical replay result; cohort summaries never rerun or
              // alter a candidate based on horizon, side or observed outcome.
@@ -810,6 +841,8 @@ export function auditPhase79OriginalPremiumPathCoverage(
               }
              }
             }
+            if(common&&selectionScenario)recordCommonPair(common,selectionScenario,entry.ask,commonBids,c.lotSize,d.sessionDate);
+            for(const a of regimeTargets)recordRegimePair(cohort==='TRAIN'?a.train:a.test,mappedId!==null,baselineResponse,mappedResponse);
           }
           recordExcursion(allExcursions,entry.ask,after,p,d.sessionDate);
           recordExcursion(excursionByGroup.get(g)!,entry.ask,after,p,d.sessionDate);
@@ -999,6 +1032,8 @@ export function auditPhase79OriginalPremiumPathCoverage(
       byHorizonSide:[...fixedHorizonCells.values()].map(cell=>({horizon:cell.horizon,side:cell.side,originalEntryPairs:cell.originalEntryPairs,
        purgedOverlapPairs:cell.purgedOverlapPairs,outcomeAfterCutoffPairs:cell.outcomeAfterCutoffPairs,trainPairs:cell.trainPairs,testPairs:cell.testPairs,
        trainDistinctObservedDates:cell.trainObservedDates.size,testDistinctObservedDates:cell.testObservedDates.size,...describeFixedRows(cell.rows,fixedAlerts)})),
+      horizonTrainingSelection:horizonSelection?{policy:{...horizonSelection},policySha256:fixedAlerts.expectedHorizonSelectionSha256!,rows:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeHorizonSelection(c.train,c.test,horizonSelection)})),researchOnly:true,executionAuthorized:false}:null,
+      regimePolicyComparison:regimePolicy?{policy:{...regimePolicy,byRegime:{...regimePolicy.byRegime}},policySha256:fixedAlerts.expectedRegimePolicySha256!,overall:summarizeRegimeCell(regimeOverall),byClaimedRegime:[...regimeCells].map(([claimedRegime,a])=>({claimedRegime,...summarizeRegimeCell(a)})),claimedRegimesIndependentlyVerified:false,executionAuthorized:false,winner:null}:null,
       cohortComparisonIsNotHorizonRanking:true,winner:null,policyOptimizationAuthorized:false,executionAuthorized:false,alertsAreNotFills:true}:null,
     chronologicalComparison:comparison?{policy:{...comparison.policy},policySha256:comparison.expectedPolicySha256,...finishChronological(chronological,comparison.policy),
       cells:[...groups.entries()].map(([key,cell])=>({claimedRegime:cell.claimedRegime,horizon:cell.horizon,side:cell.side,...finishChronological(chronologicalGroups.get(key)!,comparison.policy)})).sort((a,b)=>JSON.stringify([a.claimedRegime,a.horizon,a.side]).localeCompare(JSON.stringify([b.claimedRegime,b.horizon,b.side]))),
