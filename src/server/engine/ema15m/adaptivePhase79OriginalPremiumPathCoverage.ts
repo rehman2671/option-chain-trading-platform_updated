@@ -1,3 +1,4 @@
+import {validCalibrationReadinessPolicy,describeCalibrationReadiness,type CalibrationReadinessPolicy} from './phase79CalibrationReadiness.js';
 import {validPathStressPolicy,emptyPathStress,replayPathStress,recordPathStress,describePathStress,type PathStressPolicy} from './phase79PriceLiquidityStress.js';
 import {validCostStressPolicy,emptyStressCases,recordStressPair,describeCostStress,type CostStressPolicy} from './phase79MultiScenarioStress.js';
 import {validCrossFoldPolicy,describeCrossFoldRobustness,type CrossFoldPolicy} from './phase79CrossFoldRobustness.js';
@@ -185,6 +186,7 @@ export interface Phase79FixedAlertRequest{
  crossFoldRobustness?:CrossFoldPolicy;expectedCrossFoldRobustnessSha256?:string;
  costStress?:CostStressPolicy;expectedCostStressSha256?:string;
  pathStress?:PathStressPolicy;expectedPathStressSha256?:string;
+ calibrationReadiness?:CalibrationReadinessPolicy;expectedCalibrationReadinessSha256?:string;
 }
 type FixedCandidateRows=ReturnType<typeof makeFixedRows>;
 function makeFixedRows(request:Phase79FixedAlertRequest|undefined){
@@ -209,6 +211,7 @@ export interface Phase79FixedAlertReport{
  candidatesSha256:string;
  byHorizonSide:Phase79FixedHorizonReport[];
  cohortComparisonIsNotHorizonRanking:true;
+ calibrationReadiness:{policy:CalibrationReadinessPolicy;policySha256:string}&ReturnType<typeof describeCalibrationReadiness>|null;
  pathStressValidation:{policy:PathStressPolicy;policySha256:string;outerTest:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describePathStress>)[];innerFolds:{foldId:string;rows:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describePathStress>)[]}[];researchOnly:true;executionAuthorized:false}|null;
  costStressValidation:{policy:CostStressPolicy;policySha256:string;outerTest:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeCostStress>)[];innerFolds:{foldId:string;rows:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeCostStress>)[]}[];researchOnly:true;executionAuthorized:false}|null;
  crossFoldRobustness:{policy:CrossFoldPolicy;policySha256:string;rows:({horizon:Phase79Horizon;side:Phase79Side}&ReturnType<typeof describeCrossFoldRobustness>)[];researchOnly:true;executionAuthorized:false}|null;
@@ -222,6 +225,10 @@ export interface Phase79FixedAlertReport{
  winner:null;policyOptimizationAuthorized:false;executionAuthorized:false;alertsAreNotFills:true;
 }
 function validFixedAlertRequest(r:Phase79FixedAlertRequest):boolean{
+ if(r&&(Object.hasOwn(r,'calibrationReadiness')||Object.hasOwn(r,'expectedCalibrationReadinessSha256'))){
+  const {calibrationReadiness,expectedCalibrationReadinessSha256,...base}=r;
+  return !!base.walkForward&&Array.isArray(base.walkForward.folds)&&!!base.crossFoldRobustness&&!!base.costStress&&!!base.pathStress&&!!base.horizonSelection&&validFixedAlertRequest(base)&&!!calibrationReadiness&&validCalibrationReadinessPolicy(calibrationReadiness,base.walkForward.folds.length)&&typeof expectedCalibrationReadinessSha256==='string'&&SHA.test(expectedCalibrationReadinessSha256)&&hashPhase79Object(calibrationReadiness)===expectedCalibrationReadinessSha256;
+ }
  if(r&&(Object.hasOwn(r,'pathStress')||Object.hasOwn(r,'expectedPathStressSha256'))){
   const {pathStress,expectedPathStressSha256,...base}=r;
   return !!base.horizonSelection&&validFixedAlertRequest(base)&&!!pathStress&&validPathStressPolicy(pathStress)&&typeof expectedPathStressSha256==='string'&&SHA.test(expectedPathStressSha256)&&hashPhase79Object(pathStress)===expectedPathStressSha256;
@@ -1049,6 +1056,18 @@ export function auditPhase79OriginalPremiumPathCoverage(
   if(input.datasetKind==='SYNTHETIC_FIXTURE')reasons.push('SYNTHETIC_FIXTURE_NOT_REAL_MARKET_TAPE');
   if(allExcursions.observed<allExcursions.entryAskPairs)reasons.push('ENTRY_ASK_WITHOUT_ELIGIBLE_POST_DECISION_BID_EXCURSION_UNAVAILABLE');
   for(const [key,cell] of groups)cell.quotedExcursion=summarizeExcursion(excursionByGroup.get(key)!,cell.originalEntryClaimedPairs);
+  const fixedReport:Phase79FixedAlertReport|null=fixedAlerts?{calibrationReadiness:null,candidatesSha256:fixedAlerts.expectedCandidatesSha256,...describeFixedRows(fixedRows,fixedAlerts),
+      byHorizonSide:[...fixedHorizonCells.values()].map(cell=>({horizon:cell.horizon,side:cell.side,originalEntryPairs:cell.originalEntryPairs,
+       purgedOverlapPairs:cell.purgedOverlapPairs,outcomeAfterCutoffPairs:cell.outcomeAfterCutoffPairs,trainPairs:cell.trainPairs,testPairs:cell.testPairs,
+       trainDistinctObservedDates:cell.trainObservedDates.size,testDistinctObservedDates:cell.testObservedDates.size,...describeFixedRows(cell.rows,fixedAlerts)})),
+      pathStressValidation:pathStress&&horizonSelection?{policy:{...pathStress,scenarios:pathStress.scenarios.map(s=>({...s}))},policySha256:fixedAlerts.expectedPathStressSha256!,outerTest:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describePathStress(c.train,c.test,c.pathStress,horizonSelection,pathStress)})),innerFolds:walkFolds.map(f=>({foldId:f.fold.id,rows:[...f.cells.values()].map(c=>({horizon:c.horizon,side:c.side,...describePathStress(c.data.train,c.data.test,c.pathStress,horizonSelection,pathStress)}))})),researchOnly:true,executionAuthorized:false}:null,
+      costStressValidation:costStress&&horizonSelection?{policy:{...costStress,scenarioIds:[...costStress.scenarioIds]},policySha256:fixedAlerts.expectedCostStressSha256!,outerTest:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeCostStress(c.train,c.test,c.stress,horizonSelection,costStress)})),innerFolds:walkFolds.map(f=>({foldId:f.fold.id,rows:[...f.cells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeCostStress(c.data.train,c.data.test,c.stress,horizonSelection,costStress)}))})),researchOnly:true,executionAuthorized:false}:null,
+      crossFoldRobustness:fixedAlerts.crossFoldRobustness&&horizonSelection?{policy:{...fixedAlerts.crossFoldRobustness},policySha256:fixedAlerts.expectedCrossFoldRobustnessSha256!,rows:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeCrossFoldRobustness(walkFolds.map(f=>({foldId:f.fold.id,row:describeWalkForwardCell(f.cells.get(c.horizon+'-'+c.side)!.data,horizonSelection)})),fixedAlerts.crossFoldRobustness!)})),researchOnly:true,executionAuthorized:false}:null,
+      walkForwardCalibration:walkForward&&horizonSelection?{policy:{embargoCalendarDays:walkForward.embargoCalendarDays,folds:walkForward.folds.map(f=>({...f}))},policySha256:fixedAlerts.expectedWalkForwardSha256!,folds:walkFolds.map(f=>({fold:{...f.fold},rows:[...f.cells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeWalkForwardCell(c.data,horizonSelection)}))})),outerTestExcluded:true,researchOnly:true,executionAuthorized:false}:null,
+      horizonTrainingSelection:horizonSelection?{policy:{...horizonSelection},policySha256:fixedAlerts.expectedHorizonSelectionSha256!,rows:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeHorizonSelection(c.train,c.test,horizonSelection)})),researchOnly:true,executionAuthorized:false}:null,
+      regimePolicyComparison:regimePolicy?{policy:{...regimePolicy,byRegime:{...regimePolicy.byRegime}},policySha256:fixedAlerts.expectedRegimePolicySha256!,overall:summarizeRegimeCell(regimeOverall),byClaimedRegime:[...regimeCells].map(([claimedRegime,a])=>({claimedRegime,...summarizeRegimeCell(a)})),claimedRegimesIndependentlyVerified:false,executionAuthorized:false,winner:null}:null,
+      cohortComparisonIsNotHorizonRanking:true,winner:null,policyOptimizationAuthorized:false,executionAuthorized:false,alertsAreNotFills:true}:null;
+  if(fixedReport&&fixedAlerts?.calibrationReadiness)fixedReport.calibrationReadiness={policy:{...fixedAlerts.calibrationReadiness},policySha256:fixedAlerts.expectedCalibrationReadinessSha256!,...describeCalibrationReadiness(fixedReport,fixedAlerts.calibrationReadiness)};
   return {...blank(),status:missingAsk||censored||missingNextOpen||
       weekdayGapPairs||unresolvedOvernightTransitions||firstOpenIlliquidPairs||
       unmarketableEntryBids||wideDecisionSpreads||
@@ -1074,17 +1093,7 @@ export function auditPhase79OriginalPremiumPathCoverage(
     originalPairsWithPotentialUndeclaredWeekdays:weekdayGapPairs,
     potentialUndeclaredWeekdayObservations:weekdayGapObservations,
     quotedExcursion:summarizeExcursion(allExcursions,entries),
-    fixedAlertComparison:fixedAlerts?{candidatesSha256:fixedAlerts.expectedCandidatesSha256,...describeFixedRows(fixedRows,fixedAlerts),
-      byHorizonSide:[...fixedHorizonCells.values()].map(cell=>({horizon:cell.horizon,side:cell.side,originalEntryPairs:cell.originalEntryPairs,
-       purgedOverlapPairs:cell.purgedOverlapPairs,outcomeAfterCutoffPairs:cell.outcomeAfterCutoffPairs,trainPairs:cell.trainPairs,testPairs:cell.testPairs,
-       trainDistinctObservedDates:cell.trainObservedDates.size,testDistinctObservedDates:cell.testObservedDates.size,...describeFixedRows(cell.rows,fixedAlerts)})),
-      pathStressValidation:pathStress&&horizonSelection?{policy:{...pathStress,scenarios:pathStress.scenarios.map(s=>({...s}))},policySha256:fixedAlerts.expectedPathStressSha256!,outerTest:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describePathStress(c.train,c.test,c.pathStress,horizonSelection,pathStress)})),innerFolds:walkFolds.map(f=>({foldId:f.fold.id,rows:[...f.cells.values()].map(c=>({horizon:c.horizon,side:c.side,...describePathStress(c.data.train,c.data.test,c.pathStress,horizonSelection,pathStress)}))})),researchOnly:true,executionAuthorized:false}:null,
-      costStressValidation:costStress&&horizonSelection?{policy:{...costStress,scenarioIds:[...costStress.scenarioIds]},policySha256:fixedAlerts.expectedCostStressSha256!,outerTest:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeCostStress(c.train,c.test,c.stress,horizonSelection,costStress)})),innerFolds:walkFolds.map(f=>({foldId:f.fold.id,rows:[...f.cells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeCostStress(c.data.train,c.data.test,c.stress,horizonSelection,costStress)}))})),researchOnly:true,executionAuthorized:false}:null,
-      crossFoldRobustness:fixedAlerts.crossFoldRobustness&&horizonSelection?{policy:{...fixedAlerts.crossFoldRobustness},policySha256:fixedAlerts.expectedCrossFoldRobustnessSha256!,rows:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeCrossFoldRobustness(walkFolds.map(f=>({foldId:f.fold.id,row:describeWalkForwardCell(f.cells.get(c.horizon+'-'+c.side)!.data,horizonSelection)})),fixedAlerts.crossFoldRobustness!)})),researchOnly:true,executionAuthorized:false}:null,
-      walkForwardCalibration:walkForward&&horizonSelection?{policy:{embargoCalendarDays:walkForward.embargoCalendarDays,folds:walkForward.folds.map(f=>({...f}))},policySha256:fixedAlerts.expectedWalkForwardSha256!,folds:walkFolds.map(f=>({fold:{...f.fold},rows:[...f.cells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeWalkForwardCell(c.data,horizonSelection)}))})),outerTestExcluded:true,researchOnly:true,executionAuthorized:false}:null,
-      horizonTrainingSelection:horizonSelection?{policy:{...horizonSelection},policySha256:fixedAlerts.expectedHorizonSelectionSha256!,rows:[...selectionCells.values()].map(c=>({horizon:c.horizon,side:c.side,...describeHorizonSelection(c.train,c.test,horizonSelection)})),researchOnly:true,executionAuthorized:false}:null,
-      regimePolicyComparison:regimePolicy?{policy:{...regimePolicy,byRegime:{...regimePolicy.byRegime}},policySha256:fixedAlerts.expectedRegimePolicySha256!,overall:summarizeRegimeCell(regimeOverall),byClaimedRegime:[...regimeCells].map(([claimedRegime,a])=>({claimedRegime,...summarizeRegimeCell(a)})),claimedRegimesIndependentlyVerified:false,executionAuthorized:false,winner:null}:null,
-      cohortComparisonIsNotHorizonRanking:true,winner:null,policyOptimizationAuthorized:false,executionAuthorized:false,alertsAreNotFills:true}:null,
+    fixedAlertComparison:fixedReport,
     chronologicalComparison:comparison?{policy:{...comparison.policy},policySha256:comparison.expectedPolicySha256,...finishChronological(chronological,comparison.policy),
       cells:[...groups.entries()].map(([key,cell])=>({claimedRegime:cell.claimedRegime,horizon:cell.horizon,side:cell.side,...finishChronological(chronologicalGroups.get(key)!,comparison.policy)})).sort((a,b)=>JSON.stringify([a.claimedRegime,a.horizon,a.side]).localeCompare(JSON.stringify([b.claimedRegime,b.horizon,b.side]))),
       actualUntouchedOosVerified:false,policyOptimizationAuthorized:false,executionAuthorized:false}:null,
