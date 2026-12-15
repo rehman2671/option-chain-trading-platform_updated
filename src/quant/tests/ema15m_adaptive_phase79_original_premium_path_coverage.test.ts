@@ -1644,3 +1644,74 @@ describe('frozen price-path and liquidity haircut replay',()=>{
   assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,pathStress:{...pathStress,minimumResponseCoveragePercent:50}}).status,'INVALID_EVIDENCE');
  });
 });
+
+
+describe('consolidated descriptive calibration readiness',()=>{
+ const base={id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0};
+ const mild={...base,id:'mild',roundTripFeesPaisePerLot:100};
+ const selection={costScenarioId:'base',minimumCommonPairs:1,minimumDistinctDates:1,minimumCommonCoveragePercent:100};
+ const costStress={scenarioIds:['mild'],minimumPositiveScenarioPercent:100,maximumNegativeScenarios:0};
+ const pathStress={scenarios:[{id:'price',bidHaircutBps:100,depthHaircutBps:0}],minimumResponseCoveragePercent:100};
+ const crossFoldRobustness={minimumValidatedFolds:2,minimumPositiveFoldPercent:100,minimumSelectionConsistencyPercent:100,maximumNegativeFolds:0};
+ const walkForward={embargoCalendarDays:2,folds:[{id:'f1',trainStartDate:'2026-08-01',testStartDate:'2026-09-01',testEndDate:'2026-09-07',outcomeThroughDate:'2026-09-14'},{id:'f2',trainStartDate:'2026-09-01',testStartDate:'2026-10-01',testEndDate:'2026-10-07',outcomeThroughDate:'2026-10-14'}]};
+ const calibrationReadiness={minimumJointInnerFolds:2};
+ async function reports(stressedBid:number,innerSecondCandidate='a'){
+  const {emptyCommonCohort,recordCommonPair,describeHorizonSelection}=await import('../../server/engine/ema15m/phase79HorizonTrainingSelection.js');
+  const {emptyStressCases,recordStressPair,describeCostStress}=await import('../../server/engine/ema15m/phase79MultiScenarioStress.js');
+  const {emptyPathStress,recordPathStress,describePathStress}=await import('../../server/engine/ema15m/phase79PriceLiquidityStress.js');
+  const {describeCrossFoldRobustness}=await import('../../server/engine/ema15m/phase79CrossFoldRobustness.js');
+  const cell={horizon:'1W' as const,side:'CE' as const},ids=['a','b'];
+  function make(candidate:string,bid:number){
+   const train=emptyCommonCohort(ids),test=emptyCommonCohort(ids);
+   recordCommonPair(train,base,100,candidate==='a'?[140,130]:[130,140],50,'2026-08-01');
+   recordCommonPair(test,base,100,[150,150],50,'2026-09-01');
+   const costs=emptyStressCases(costStress,[base,mild],ids);recordStressPair(costs,100,[150,150],50,'2026-09-01');
+   const paths=emptyPathStress(pathStress,ids);
+   const response={outcome:'TARGET_ALERT' as const,alertGainPoints:50,responseStatus:'FIRST_BOOK_ELIGIBLE' as const,responseGainPoints:bid-100,responseBidPoints:bid,responseDelaySeconds:10};
+   recordPathStress(paths,base,100,[150,150],[[response,response]],50);
+   return {h:{...cell,...describeHorizonSelection(train,test,selection),purgedOverlapPairs:0,outcomeAfterCutoffPairs:0,outsideWindowPairs:0},
+    c:{...cell,...describeCostStress(train,test,costs,selection,costStress)},p:{...cell,...describePathStress(train,test,paths,selection,pathStress)}};
+  }
+  const a=make('a',140),b=make(innerSecondCandidate,140),outer=make('a',stressedBid);
+  return {
+   horizonTrainingSelection:{policy:selection,policySha256:'pin',rows:[outer.h],researchOnly:true as const,executionAuthorized:false as const},
+   walkForwardCalibration:{policy:walkForward,policySha256:'pin',folds:walkForward.folds.map((fold,i)=>({fold,rows:[i===0?a.h:b.h]})),outerTestExcluded:true as const,researchOnly:true as const,executionAuthorized:false as const},
+   crossFoldRobustness:{policy:crossFoldRobustness,policySha256:'pin',rows:[{...cell,...describeCrossFoldRobustness([{foldId:'f1',row:a.h},{foldId:'f2',row:b.h}],crossFoldRobustness)}],researchOnly:true as const,executionAuthorized:false as const},
+   costStressValidation:{policy:costStress,policySha256:'pin',outerTest:[outer.c],innerFolds:[{foldId:'f1',rows:[a.c]},{foldId:'f2',rows:[b.c]}],researchOnly:true as const,executionAuthorized:false as const},
+   pathStressValidation:{policy:pathStress,policySha256:'pin',outerTest:[outer.p],innerFolds:[{foldId:'f1',rows:[a.p]},{foldId:'f2',rows:[b.p]}],researchOnly:true as const,executionAuthorized:false as const}
+  };
+ }
+ it('reports descriptive minima only and never authorizes promotion or execution',async()=>{
+  const {describeCalibrationReadiness}=await import('../../server/engine/ema15m/phase79CalibrationReadiness.js');
+  const r=describeCalibrationReadiness(await reports(140),calibrationReadiness);
+  assert.equal(r.rows.length,8);assert.equal(r.cohortsMeetingDescriptiveMinima,1);assert.equal(r.rows[0].jointInnerFolds,2);
+  assert.equal(r.rows[0].status,'DESCRIPTIVE_RESEARCH_MINIMA_MET');assert.equal(r.policyPromotionAuthorized,false);assert.equal(r.executionAuthorized,false);assert.equal(r.actualUntouchedOosVerified,false);
+ });
+ it('does not confuse path response coverage with positive stressed outcomes or change inner selection',async()=>{
+  const {describeCalibrationReadiness}=await import('../../server/engine/ema15m/phase79CalibrationReadiness.js');
+  const r=describeCalibrationReadiness(await reports(90),calibrationReadiness);
+  assert.equal(r.rows[0].innerStatus,'DESCRIPTIVE_INNER_MINIMA_MET');assert.equal(r.rows[0].outerStatus,'OUTER_MINIMA_NOT_MET');
+  assert.ok(r.rows[0].outerReasons.includes('OUTER_PATH_STRESS_NOT_POSITIVE_OR_INCOMPLETE'));assert.equal(r.rows[0].trainingCandidateId,'a');
+ });
+ it('does not combine different candidates or missing reports into joint passes',async()=>{
+  const {describeCalibrationReadiness,validCalibrationReadinessPolicy}=await import('../../server/engine/ema15m/phase79CalibrationReadiness.js');
+  const r=describeCalibrationReadiness(await reports(140,'b'),calibrationReadiness);
+  assert.equal(r.rows[0].jointInnerFolds,1);assert.equal(r.rows[0].innerStatus,'INNER_MINIMA_NOT_MET');
+  const missing=describeCalibrationReadiness({...await reports(140),costStressValidation:null},calibrationReadiness);
+  assert.equal(missing.cohortsMeetingDescriptiveMinima,0);assert.equal(missing.rows[0].jointInnerFolds,0);
+  assert.equal(validCalibrationReadinessPolicy({minimumJointInnerFolds:3},2),false);
+ });
+ it('integrates empty evidence across eight cohorts and requires all independently pinned prerequisites',()=>{
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',embargoCalendarDays:0,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)},costScenarios=[base,mild];
+  const candidates=[{id:'a',armPoints:30,givebackPoints:20,targetPoints:60},{id:'b',armPoints:50,givebackPoints:20,targetPoints:100}];
+  const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios),horizonSelection:selection,expectedHorizonSelectionSha256:hashPhase79Object(selection),walkForward,expectedWalkForwardSha256:hashPhase79Object(walkForward),crossFoldRobustness,expectedCrossFoldRobustnessSha256:hashPhase79Object(crossFoldRobustness),costStress,expectedCostStressSha256:hashPhase79Object(costStress),pathStress,expectedPathStressSha256:hashPhase79Object(pathStress),calibrationReadiness,expectedCalibrationReadinessSha256:hashPhase79Object(calibrationReadiness)};
+  const r=auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,grid);neverTrades(r);
+  const x=r.fixedAlertComparison?.calibrationReadiness;assert.ok(x);assert.equal(x.rows.length,8);assert.equal(x.cohortsMeetingDescriptiveMinima,0);
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,{...grid,expectedCalibrationReadinessSha256:'0'.repeat(64)}).status,'INVALID_EVIDENCE');
+  const {pathStress:ignored,expectedPathStressSha256:ignoredPin,...incomplete}=grid;
+  assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,incomplete).status,'INVALID_EVIDENCE');
+ });
+});
