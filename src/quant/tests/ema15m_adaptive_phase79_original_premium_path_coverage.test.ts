@@ -1930,4 +1930,44 @@ describe('separate later-dataset frozen holdout evaluation',()=>{
   assert.equal(evaluatePhase79SeparateHoldout(p,hashPhase79Object(p),f.priorBytes,f.priorCsv,injected,f.nextCsv).status,'HOLDOUT_SOURCE_OR_POLICY_MISMATCH');
   assert.equal(evaluatePhase79SeparateHoldout(f.plan,hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,Buffer.concat([f.nextCsv,Buffer.from('x')])).status,'HOLDOUT_SOURCE_OR_POLICY_MISMATCH');
  });
+ it('exports and verifies a frozen holdout envelope through the browser projection',async()=>{
+  const {exportPhase79HoldoutEvidence,verifyPhase79HoldoutEvidence}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const {inspectHoldoutEvidence}=await import('../../lib/holdoutEvidenceDashboard.js');
+  const f=await setup(),plan=Buffer.from(JSON.stringify(f.plan)),pin=hashPhase79Object(f.plan);
+  const args=[plan,pin,f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv] as const;
+  const r=exportPhase79HoldoutEvidence(...args);assert.equal(r.status,'EXPORTED_DESCRIPTIVE_HOLDOUT');assert.ok(r.evidence&&r.json);
+  assert.deepEqual(exportPhase79HoldoutEvidence(...args),r);
+  const v=verifyPhase79HoldoutEvidence(...args,Buffer.from(r.json),r.evidence.envelopeSha256);assert.equal(v.status,'DESCRIPTIVE_HOLDOUT_REPLAY_MATCH');assert.equal(v.exactReplayMatched,true);
+  const view=await inspectHoldoutEvidence(r.json,r.evidence.envelopeSha256,revision,async x=>hashPhase79Object(x));
+  assert.equal(view.rows.length,8);assert.ok(view.rows.every(c=>c.candidateId==='late'&&c.status==='DESCRIPTIVE_NONPOSITIVE_HOLDOUT'));assert.equal(view.json,r.json);
+  assert.ok(!r.json.includes('OPT_20261120'));assert.equal(v.executionAuthorized,false);
+ });
+ it('rejects altered evidence and separately repinned forged outcomes on full replay',async()=>{
+  const {exportPhase79HoldoutEvidence,verifyPhase79HoldoutEvidence}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const f=await setup(),args=[Buffer.from(JSON.stringify(f.plan)),hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv] as const;
+  const r=exportPhase79HoldoutEvidence(...args);assert.ok(r.evidence);
+  const changed=structuredClone(r.evidence);changed.report.rows[0].originalPairs++;
+  assert.equal(verifyPhase79HoldoutEvidence(...args,Buffer.from(JSON.stringify(changed)),r.evidence.envelopeSha256).status,'HOLDOUT_ENVELOPE_MISMATCH');
+  changed.manifest.reportSha256=hashPhase79Object(changed.report);changed.envelopeSha256=hashPhase79Object({manifest:changed.manifest,report:changed.report});
+  assert.equal(verifyPhase79HoldoutEvidence(...args,Buffer.from(JSON.stringify(changed)),changed.envelopeSha256).status,'HOLDOUT_REPLAY_MISMATCH');
+ });
+ it('rejects unsafe flags and duplicate rows in locally repinned holdout evidence',async()=>{
+  const {exportPhase79HoldoutEvidence}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const {inspectHoldoutEvidence}=await import('../../lib/holdoutEvidenceDashboard.js');
+  const f=await setup(),r=exportPhase79HoldoutEvidence(Buffer.from(JSON.stringify(f.plan)),hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv);assert.ok(r.evidence&&r.json);
+  const hash=async(x:unknown)=>hashPhase79Object(x);
+  await assert.rejects(inspectHoldoutEvidence(r.json,r.evidence.envelopeSha256,'b'.repeat(40),hash));
+  const unsafe={...r.evidence.report,executionAuthorized:true},duplicate={...r.evidence.report,rows:[r.evidence.report.rows[0],...r.evidence.report.rows.slice(0,7)]};
+  for(const report of [unsafe,duplicate]){
+   const manifest={...r.evidence.manifest,reportSha256:hashPhase79Object(report)},envelopeSha256=hashPhase79Object({manifest,report});
+   await assert.rejects(inspectHoldoutEvidence(JSON.stringify({manifest,report,envelopeSha256}),envelopeSha256,revision,hash));
+  }
+ });
+ it('fails closed on oversized or malformed holdout plan files and invalid envelope pins',async()=>{
+  const {exportPhase79HoldoutEvidence,verifyPhase79HoldoutEvidence,PHASE79_HOLDOUT_PLAN_MAX_BYTES}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const f=await setup(),args=[hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv] as const;
+  for(const plan of [Buffer.from('{'),Buffer.alloc(PHASE79_HOLDOUT_PLAN_MAX_BYTES+1),Buffer.from([0xff])])assert.equal(exportPhase79HoldoutEvidence(plan,...args).evidence,null);
+  assert.equal(verifyPhase79HoldoutEvidence(Buffer.from(JSON.stringify(f.plan)),...args,Buffer.from('{}'),'bad').status,'INVALID_EXTERNAL_PIN');
+ });
+
 });
