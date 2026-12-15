@@ -1715,3 +1715,48 @@ describe('consolidated descriptive calibration readiness',()=>{
   assert.equal(auditPhase79OriginalPremiumPathCoverage(f.input,f.pins,split,incomplete).status,'INVALID_EVIDENCE');
  });
 });
+
+
+describe('frozen Phase79 research evidence export and replay',()=>{
+ const rev='a'.repeat(40);
+ const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',embargoCalendarDays:0,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+ const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+ const candidates=[{id:'a',armPoints:30,givebackPoints:20,targetPoints:60},{id:'b',armPoints:50,givebackPoints:20,targetPoints:100}];
+ const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates)};
+ it('exports deterministic aggregate evidence without private native quote or listing rows',async()=>{
+  const {exportPhase79ResearchEvidence,verifyPhase79ResearchEvidence}=await import('../../server/engine/ema15m/phase79ResearchEvidenceExport.js');
+  const f=fixture(),a=exportPhase79ResearchEvidence(f.input,f.pins,rev,split,grid),b=exportPhase79ResearchEvidence(f.input,f.pins,rev,split,grid);
+  assert.ok(a.evidence);assert.deepEqual(a,b);assert.equal(a.evidence.manifest.nativeCsvSha256,f.pins.expectedNativeCsvSha256);
+  assert.equal(a.evidence.manifest.fixedAlertRequestSha256,hashPhase79Object(grid));
+  const json=JSON.stringify(a.evidence);assert.ok(!json.includes('OPT_20261120'));assert.ok(!json.includes('sourceRecordId'));assert.ok(!json.includes('originalNativeL1Csv'));
+  const v=verifyPhase79ResearchEvidence(JSON.parse(json),a.evidence.envelopeSha256,rev,f.input,f.pins,split,grid);
+  assert.equal(v.status,'DESCRIPTIVE_REPLAY_MATCH');assert.equal(v.sourceAuthenticated,false);assert.equal(v.executionAuthorized,false);assert.equal(v.engineRevisionIndependentlyVerified,false);
+ });
+ it('rejects tampered reports, self-rehashed envelopes and mismatched revision pins',async()=>{
+  const {exportPhase79ResearchEvidence,verifyPhase79ResearchEvidence}=await import('../../server/engine/ema15m/phase79ResearchEvidenceExport.js');
+  const f=fixture(),a=exportPhase79ResearchEvidence(f.input,f.pins,rev,split,grid);assert.ok(a.evidence);
+  const tampered=structuredClone(a.evidence);tampered.report.originalDecisionDates++;
+  assert.equal(verifyPhase79ResearchEvidence(tampered,a.evidence.envelopeSha256,rev,f.input,f.pins,split,grid).status,'ENVELOPE_INTEGRITY_MISMATCH');
+  tampered.manifest.reportSha256=hashPhase79Object(tampered.report);tampered.envelopeSha256=hashPhase79Object({manifest:tampered.manifest,report:tampered.report});
+  assert.equal(verifyPhase79ResearchEvidence(tampered,a.evidence.envelopeSha256,rev,f.input,f.pins,split,grid).status,'ENVELOPE_INTEGRITY_MISMATCH');
+  assert.equal(verifyPhase79ResearchEvidence(tampered,tampered.envelopeSha256,rev,f.input,f.pins,split,grid).status,'REPLAY_MISMATCH');
+  assert.equal(verifyPhase79ResearchEvidence(a.evidence,a.evidence.envelopeSha256,'b'.repeat(40),f.input,f.pins,split,grid).status,'ENVELOPE_INTEGRITY_MISMATCH');
+ });
+ it('rejects changed input bytes and detects valid but different policy or dataset pins',async()=>{
+  const {exportPhase79ResearchEvidence,verifyPhase79ResearchEvidence}=await import('../../server/engine/ema15m/phase79ResearchEvidenceExport.js');
+  const f=fixture(),a=exportPhase79ResearchEvidence(f.input,f.pins,rev,split,grid);assert.ok(a.evidence);
+  const changed=fixture();changed.input.originalNativeL1Csv=Buffer.concat([changed.input.originalNativeL1Csv,Buffer.from('bad')]);
+  assert.equal(verifyPhase79ResearchEvidence(a.evidence,a.evidence.envelopeSha256,rev,changed.input,changed.pins,split,grid).status,'REPLAY_INPUT_INVALID');
+  const alternate={...grid,candidates:[{...candidates[0],targetPoints:65},candidates[1]]};
+  alternate.expectedCandidatesSha256=hashPhase79Object(alternate.candidates);
+  assert.equal(verifyPhase79ResearchEvidence(a.evidence,a.evidence.envelopeSha256,rev,f.input,f.pins,split,alternate).status,'REPLAY_MISMATCH');
+  assert.equal(verifyPhase79ResearchEvidence(a.evidence,a.evidence.envelopeSha256,rev,f.input,f.pins,split).status,'REPLAY_MISMATCH');
+ });
+ it('fails closed on invalid revision or malformed evidence and never exports invalid inputs',async()=>{
+  const {exportPhase79ResearchEvidence,verifyPhase79ResearchEvidence}=await import('../../server/engine/ema15m/phase79ResearchEvidenceExport.js');
+  const f=fixture();assert.equal(exportPhase79ResearchEvidence(f.input,f.pins,'main').evidence,null);
+  assert.equal(exportPhase79ResearchEvidence(f.input,{...f.pins,expectedNativeCsvSha256:'0'.repeat(64)},rev).evidence,null);
+  assert.equal(verifyPhase79ResearchEvidence(null,'bad',rev,f.input,f.pins).status,'INVALID_EXTERNAL_PIN');
+  assert.equal(verifyPhase79ResearchEvidence({},'0'.repeat(64),rev,f.input,f.pins).status,'ENVELOPE_INTEGRITY_MISMATCH');
+ });
+});
