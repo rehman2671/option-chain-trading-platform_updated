@@ -1760,3 +1760,57 @@ describe('frozen Phase79 research evidence export and replay',()=>{
   assert.equal(verifyPhase79ResearchEvidence({},'0'.repeat(64),rev,f.input,f.pins).status,'ENVELOPE_INTEGRITY_MISMATCH');
  });
 });
+
+
+describe('browser-local historical evidence dashboard',()=>{
+ const rev='a'.repeat(40),sha=async(v:unknown)=>hashPhase79Object(v);
+ async function evidence(full=false){
+  const {exportPhase79ResearchEvidence}=await import('../../server/engine/ema15m/phase79ResearchEvidenceExport.js');
+  const f=fixture();
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',embargoCalendarDays:0,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const split={policy,expectedPolicySha256:hashPhase79Object(policy)};
+  const candidates=[{id:'a',armPoints:30,givebackPoints:20,targetPoints:60},{id:'b',armPoints:50,givebackPoints:20,targetPoints:100}];
+  const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+  const base={id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0},costScenarios=[base,{...base,id:'mild',roundTripFeesPaisePerLot:100}];
+  const horizonSelection={costScenarioId:'base',minimumCommonPairs:1,minimumDistinctDates:1,minimumCommonCoveragePercent:100};
+  const walkForward={embargoCalendarDays:2,folds:[{id:'f1',trainStartDate:'2026-08-01',testStartDate:'2026-09-01',testEndDate:'2026-09-07',outcomeThroughDate:'2026-09-14'},{id:'f2',trainStartDate:'2026-09-01',testStartDate:'2026-10-01',testEndDate:'2026-10-07',outcomeThroughDate:'2026-10-14'}]};
+  const crossFoldRobustness={minimumValidatedFolds:2,minimumPositiveFoldPercent:100,minimumSelectionConsistencyPercent:100,maximumNegativeFolds:0};
+  const costStress={scenarioIds:['mild'],minimumPositiveScenarioPercent:100,maximumNegativeScenarios:0};
+  const pathStress={scenarios:[{id:'price',bidHaircutBps:100,depthHaircutBps:0}],minimumResponseCoveragePercent:100};
+  const calibrationReadiness={minimumJointInnerFolds:2};
+  const grid={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios),horizonSelection,expectedHorizonSelectionSha256:hashPhase79Object(horizonSelection),walkForward,expectedWalkForwardSha256:hashPhase79Object(walkForward),crossFoldRobustness,expectedCrossFoldRobustnessSha256:hashPhase79Object(crossFoldRobustness),costStress,expectedCostStressSha256:hashPhase79Object(costStress),pathStress,expectedPathStressSha256:hashPhase79Object(pathStress),calibrationReadiness,expectedCalibrationReadinessSha256:hashPhase79Object(calibrationReadiness)};
+  const r=exportPhase79ResearchEvidence(f.input,f.pins,rev,full?split:undefined,full?grid:undefined);assert.ok(r.evidence);return r.evidence;
+ }
+ it('projects a genuine generated fixture envelope and retains exact local download bytes',async()=>{
+  const {inspectResearchEvidence}=await import('../../lib/researchEvidenceDashboard.js');
+  const e=await evidence(),raw=JSON.stringify(e,null,2);
+  const r=await inspectResearchEvidence(raw,e.envelopeSha256,rev,sha);
+  assert.equal(r.json,raw);assert.equal(r.datasetKind,'SYNTHETIC_FIXTURE');assert.equal(r.originalPairs,16);assert.equal(r.entryPairs,8);assert.equal(r.rows.length,0);
+ });
+ it('projects all eight calibration rows without suggesting missing evidence is ready',async()=>{
+  const {inspectResearchEvidence}=await import('../../lib/researchEvidenceDashboard.js');
+  const e=await evidence(true),r=await inspectResearchEvidence(JSON.stringify(e),e.envelopeSha256,rev,sha);
+  assert.equal(r.rows.length,8);assert.equal(new Set(r.rows.map(a=>a.horizon+a.side)).size,8);
+  assert.ok(r.rows.every(a=>a.status==='RESEARCH_MINIMA_NOT_MET'&&a.candidateId===null));
+ });
+ it('rejects pin mismatch, report tampering and rehashed unsafe claims',async()=>{
+  const {inspectResearchEvidence}=await import('../../lib/researchEvidenceDashboard.js');
+  const e=await evidence(),raw=JSON.stringify(e);
+  await assert.rejects(inspectResearchEvidence(raw,'0'.repeat(64),rev,sha));
+  await assert.rejects(inspectResearchEvidence(raw,e.envelopeSha256,'b'.repeat(40),sha));
+  const changed=structuredClone(e);changed.report.originallyListedPairs++;
+  await assert.rejects(inspectResearchEvidence(JSON.stringify(changed),e.envelopeSha256,rev,sha));
+  const unsafe={...e.report,executionAuthorized:true};const manifest={...e.manifest,reportSha256:hashPhase79Object(unsafe)};
+  const envelopeSha256=hashPhase79Object({manifest,report:unsafe});
+  await assert.rejects(inspectResearchEvidence(JSON.stringify({manifest,report:unsafe,envelopeSha256}),envelopeSha256,rev,sha));
+ });
+ it('rejects oversized and malformed evidence and duplicate cohort rows',async()=>{
+  const {inspectResearchEvidence,MAX_RESEARCH_EVIDENCE_BYTES}=await import('../../lib/researchEvidenceDashboard.js');
+  const e=await evidence(true);
+  await assert.rejects(inspectResearchEvidence(' '.repeat(MAX_RESEARCH_EVIDENCE_BYTES+1),e.envelopeSha256,rev,sha));
+  await assert.rejects(inspectResearchEvidence('{',e.envelopeSha256,rev,sha));
+  const rows=e.report.fixedAlertComparison!.calibrationReadiness!.rows;rows[1]=rows[0];
+  e.manifest.reportSha256=hashPhase79Object(e.report);e.envelopeSha256=hashPhase79Object({manifest:e.manifest,report:e.report});
+  await assert.rejects(inspectResearchEvidence(JSON.stringify(e),e.envelopeSha256,rev,sha));
+ });
+});
