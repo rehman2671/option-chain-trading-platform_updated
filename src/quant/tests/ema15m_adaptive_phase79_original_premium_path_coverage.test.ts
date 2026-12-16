@@ -1814,3 +1814,160 @@ describe('browser-local historical evidence dashboard',()=>{
   await assert.rejects(inspectResearchEvidence(JSON.stringify(e),e.envelopeSha256,rev,sha));
  });
 });
+
+
+describe('private Phase79 dataset execution workflow',()=>{
+ const rev='a'.repeat(40);
+ function source(){
+  const f=fixture(),{originalNativeL1Csv:csv,...input}=f.input;
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2026-11-20',embargoCalendarDays:0,outcomeThroughDate:'2027-01-15',minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const comparison={policy,expectedPolicySha256:hashPhase79Object(policy)};
+  const candidates=[{id:'a',armPoints:30,givebackPoints:20,targetPoints:60},{id:'b',armPoints:50,givebackPoints:20,targetPoints:100}];
+  const fixedAlerts={source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates)};
+  const config={schemaVersion:'PHASE79_PRIVATE_RESEARCH_WORKFLOW_V1' as const,input,pins:f.pins,comparison,fixedAlerts};
+  const bytes=Buffer.from(JSON.stringify(config));
+  return {config,bytes,csv,pin:digest(bytes)};
+ }
+ it('executes a frozen local dataset and replays a dashboard-compatible aggregate export',async()=>{
+  const {executePhase79DatasetWorkflow,replayPhase79DatasetWorkflow}=await import('../../server/engine/ema15m/phase79DatasetWorkflow.js');
+  const {inspectResearchEvidence}=await import('../../lib/researchEvidenceDashboard.js');
+  const f=source(),r=executePhase79DatasetWorkflow(f.bytes,f.csv,f.pin,rev);
+  assert.equal(r.status,'EXPORTED_DESCRIPTIVE_EVIDENCE');assert.ok(r.evidence&&r.json);
+  assert.equal(r.executionAuthorized,false);assert.ok(!r.json.includes('OPT_20261120'));
+  const v=replayPhase79DatasetWorkflow(f.bytes,f.csv,f.pin,rev,Buffer.from(r.json),r.evidence.envelopeSha256);
+  assert.equal(v.status,'DESCRIPTIVE_REPLAY_MATCH');assert.equal(v.exactReplayMatched,true);
+  const view=await inspectResearchEvidence(r.json,r.evidence.envelopeSha256,rev,async x=>hashPhase79Object(x));
+  assert.equal(view.originalPairs,16);assert.equal(view.entryPairs,8);
+ });
+ it('rejects changed CSV bytes, config whitespace without a new pin, and invalid revisions',async()=>{
+  const {executePhase79DatasetWorkflow}=await import('../../server/engine/ema15m/phase79DatasetWorkflow.js');
+  const f=source();
+  for(const [config,csv,pin,revision] of [[f.bytes,Buffer.concat([f.csv,Buffer.from('x')]),f.pin,rev],[Buffer.concat([f.bytes,Buffer.from(' ')]),f.csv,f.pin,rev],[f.bytes,f.csv,f.pin,'main']] as const){
+   const r=executePhase79DatasetWorkflow(config,csv,pin,revision);assert.equal(r.status,'CONFIG_OR_SOURCE_PIN_INVALID');assert.equal(r.evidence,null);assert.equal(r.json,null);
+  }
+ });
+ it('rejects malformed metadata, embedded raw CSV, invalid UTF8 and invalid audit inputs',async()=>{
+  const {executePhase79DatasetWorkflow}=await import('../../server/engine/ema15m/phase79DatasetWorkflow.js');
+  const f=source();
+  for(const bytes of [Buffer.from('{'),Buffer.from([0xff]),Buffer.from(JSON.stringify({...f.config,input:{...f.config.input,originalNativeL1Csv:'embedded'}})),Buffer.from(JSON.stringify({...f.config,fixedAlerts:null}))]){
+   assert.equal(executePhase79DatasetWorkflow(bytes,f.csv,digest(bytes),rev).status,'CONFIG_OR_SOURCE_PIN_INVALID');
+  }
+  const invalid=Buffer.from(JSON.stringify({...f.config,pins:{...f.config.pins,expectedPolicySha256:'0'.repeat(64)}}));
+  assert.equal(executePhase79DatasetWorkflow(invalid,f.csv,digest(invalid),rev).status,'INVALID_OR_INCOMPLETE_EVIDENCE');
+ });
+ it('detects separately repinned policy changes, malformed evidence, and oversized input',async()=>{
+  const {executePhase79DatasetWorkflow,replayPhase79DatasetWorkflow,PHASE79_CONFIG_MAX_BYTES,PHASE79_EXPORT_MAX_BYTES}=await import('../../server/engine/ema15m/phase79DatasetWorkflow.js');
+  const f=source(),r=executePhase79DatasetWorkflow(f.bytes,f.csv,f.pin,rev);assert.ok(r.evidence&&r.json);
+  const candidates=[{...f.config.fixedAlerts.candidates[0],targetPoints:65},f.config.fixedAlerts.candidates[1]];
+  const changed=Buffer.from(JSON.stringify({...f.config,fixedAlerts:{...f.config.fixedAlerts,candidates,expectedCandidatesSha256:hashPhase79Object(candidates)}}));
+  assert.equal(replayPhase79DatasetWorkflow(changed,f.csv,digest(changed),rev,Buffer.from(r.json),r.evidence.envelopeSha256).status,'REPLAY_MISMATCH');
+  for(const bytes of [Buffer.from('{'),Buffer.alloc(PHASE79_EXPORT_MAX_BYTES+1)])assert.equal(replayPhase79DatasetWorkflow(f.bytes,f.csv,f.pin,rev,bytes,r.evidence.envelopeSha256).status,'INVALID_EVIDENCE_FILE');
+  assert.equal(executePhase79DatasetWorkflow(Buffer.alloc(PHASE79_CONFIG_MAX_BYTES+1),f.csv,f.pin,rev).status,'CONFIG_OR_SOURCE_PIN_INVALID');
+ });
+});
+
+
+describe('separate later-dataset frozen holdout evaluation',()=>{
+ const revision='a'.repeat(40);
+ const shift=(s:string,n:number)=>s.replace(/\d{4}-\d{2}-\d{2}/g,d=>addDay(d,n));
+ function dataset(days:number,lastBid:number){
+  const f=fixture();
+  for(const c of f.input.originalCatalog.decisions[1].originallyListedContracts){
+   const close=f.rows.find(r=>r[2]===c.instrumentKey&&r[3].startsWith('2026-11-20T15:29'))!;
+   close[1]='6';
+   for(const [seq,minute,bid] of [[3,1,180],[4,2,220],[5,3,lastBid]]){
+    const when=ist('2026-11-20',10,minute);
+    f.rows.push(['REC-EXTRA-'+c.instrumentKey+'-'+seq,String(seq),c.instrumentKey,when,when,String(bid),String(bid+1),'100','100']);
+   }
+  }
+  f.rebuild();f.repin();
+  const {originalNativeL1Csv,...metadata}=f.input;
+  const csv=Buffer.from(shift(Buffer.from(originalNativeL1Csv).toString('utf8'),days));
+  const input=JSON.parse(shift(JSON.stringify(metadata),days)) as Omit<Phase79Input,'originalNativeL1Csv'>;
+  const pins={...f.pins,expectedNativeCsvSha256:digest(csv),expectedOriginalCatalogSha256:hashPhase79Object(input.originalCatalog),expectedDeclaredSessionsSha256:hashPhase79Object(input.declaredSessions)};
+  return {csv,config:{schemaVersion:'PHASE79_PRIVATE_RESEARCH_WORKFLOW_V1' as const,input,pins}};
+ }
+ async function setup(days=84,lastBid=90){
+  const {executePhase79DatasetWorkflow}=await import('../../server/engine/ema15m/phase79DatasetWorkflow.js');
+  const a=dataset(0,230),b=dataset(days,lastBid);
+  const policy={source:'PREREGISTERED_CHRONOLOGICAL_QUOTE_COMPARISON' as const,testStartDate:'2027-01-16',outcomeThroughDate:'2027-01-16',embargoCalendarDays:0,minimumObservedPairs:1,minimumDistinctDecisionDates:1,minimumCoveragePercent:100};
+  const candidates=[{id:'early',armPoints:30,givebackPoints:20,targetPoints:60},{id:'late',armPoints:50,givebackPoints:20,targetPoints:100}];
+  const timing={minimumConfirmSeconds:60,maximumConfirmSeconds:180,minimumResponseSeconds:1,maximumResponseSeconds:120};
+  const costScenarios=[{id:'base',entrySlippageBps:0,responseSlippageBps:0,roundTripFeesPaisePerLot:0}];
+  const horizonSelection={costScenarioId:'base',minimumCommonPairs:1,minimumDistinctDates:1,minimumCommonCoveragePercent:100};
+  const prior={...a.config,comparison:{policy,expectedPolicySha256:hashPhase79Object(policy)},fixedAlerts:{source:'PREREGISTERED_FIXED_ALERT_COMPARISON' as const,candidates,expectedCandidatesSha256:hashPhase79Object(candidates),timing,expectedTimingSha256:hashPhase79Object(timing),costScenarios,expectedCostScenariosSha256:hashPhase79Object(costScenarios),horizonSelection,expectedHorizonSelectionSha256:hashPhase79Object(horizonSelection)}};
+  const priorBytes=Buffer.from(JSON.stringify(prior)),nextBytes=Buffer.from(JSON.stringify(b.config));
+  const r=executePhase79DatasetWorkflow(priorBytes,a.csv,digest(priorBytes),revision);assert.ok(r.evidence);
+  const plan={schemaVersion:'PHASE79_SEPARATE_HOLDOUT_V1' as const,calibrationConfigSha256:digest(priorBytes),calibrationEnvelopeSha256:r.evidence.envelopeSha256,holdoutConfigSha256:digest(nextBytes),declaredEngineRevision:revision,testStartDate:addDay('2026-11-19',days),outcomeThroughDate:addDay('2027-01-15',days),embargoCalendarDays:2};
+  return {plan,priorBytes,nextBytes,priorCsv:a.csv,nextCsv:b.csv,priorReport:r.evidence.report,nextConfig:b.config};
+ }
+ it('uses the prior training-selected candidate even when the later dataset reverses candidate performance',async()=>{
+  const {evaluatePhase79SeparateHoldout}=await import('../../server/engine/ema15m/phase79SeparateHoldout.js');
+  const f=await setup();const r=evaluatePhase79SeparateHoldout(f.plan,hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv);
+  assert.ok(f.priorReport.fixedAlertComparison?.horizonTrainingSelection?.rows.every(c=>c.selection.candidateId==='late'));
+  assert.equal(r.status,'DESCRIPTIVE_SEPARATE_HOLDOUT_REPORTED');assert.ok(r.report);assert.equal(r.report.rows.length,8);
+  assert.ok(r.report.rows.every(c=>c.frozenCandidateId==='late'&&c.status==='DESCRIPTIVE_NONPOSITIVE_HOLDOUT'));
+  assert.equal(r.actualUntouchedOosVerified,false);assert.equal(r.holdoutReselectionAuthorized,false);assert.equal(r.executionAuthorized,false);
+ });
+ it('preserves positive modeled results without claiming genuine profitability',async()=>{
+  const {evaluatePhase79SeparateHoldout}=await import('../../server/engine/ema15m/phase79SeparateHoldout.js');
+  const f=await setup(84,230),r=evaluatePhase79SeparateHoldout(f.plan,hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv);
+  assert.ok(r.report);assert.ok(r.report.rows.every(c=>c.status==='DESCRIPTIVE_POSITIVE_HOLDOUT'));assert.equal(r.actualProfitabilityProven,false);
+ });
+ it('rejects overlapping windows and changed external pins',async()=>{
+  const {evaluatePhase79SeparateHoldout}=await import('../../server/engine/ema15m/phase79SeparateHoldout.js');
+  const f=await setup(28),run=(p:typeof f.plan,pin:string)=>evaluatePhase79SeparateHoldout(p,pin,f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv);
+  assert.equal(run(f.plan,hashPhase79Object(f.plan)).status,'HOLDOUT_CHRONOLOGY_OR_EXPIRY_OVERLAP');
+  assert.equal(run(f.plan,'0'.repeat(64)).status,'HOLDOUT_PLAN_PIN_INVALID');
+  const bad={...f.plan,calibrationEnvelopeSha256:'0'.repeat(64)};
+  assert.equal(run(bad,hashPhase79Object(bad)).status,'CALIBRATION_REPLAY_MISMATCH');
+ });
+ it('rejects holdout-side strategy requests and altered source bytes',async()=>{
+  const {evaluatePhase79SeparateHoldout}=await import('../../server/engine/ema15m/phase79SeparateHoldout.js');
+  const f=await setup();
+  const injected=Buffer.from(JSON.stringify({...f.nextConfig,comparison:{}}));
+  const p={...f.plan,holdoutConfigSha256:digest(injected)};
+  assert.equal(evaluatePhase79SeparateHoldout(p,hashPhase79Object(p),f.priorBytes,f.priorCsv,injected,f.nextCsv).status,'HOLDOUT_SOURCE_OR_POLICY_MISMATCH');
+  assert.equal(evaluatePhase79SeparateHoldout(f.plan,hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,Buffer.concat([f.nextCsv,Buffer.from('x')])).status,'HOLDOUT_SOURCE_OR_POLICY_MISMATCH');
+ });
+ it('exports and verifies a frozen holdout envelope through the browser projection',async()=>{
+  const {exportPhase79HoldoutEvidence,verifyPhase79HoldoutEvidence}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const {inspectHoldoutEvidence}=await import('../../lib/holdoutEvidenceDashboard.js');
+  const f=await setup(),plan=Buffer.from(JSON.stringify(f.plan)),pin=hashPhase79Object(f.plan);
+  const args=[plan,pin,f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv] as const;
+  const r=exportPhase79HoldoutEvidence(...args);assert.equal(r.status,'EXPORTED_DESCRIPTIVE_HOLDOUT');assert.ok(r.evidence&&r.json);
+  assert.deepEqual(exportPhase79HoldoutEvidence(...args),r);
+  const v=verifyPhase79HoldoutEvidence(...args,Buffer.from(r.json),r.evidence.envelopeSha256);assert.equal(v.status,'DESCRIPTIVE_HOLDOUT_REPLAY_MATCH');assert.equal(v.exactReplayMatched,true);
+  const view=await inspectHoldoutEvidence(r.json,r.evidence.envelopeSha256,revision,async x=>hashPhase79Object(x));
+  assert.equal(view.rows.length,8);assert.ok(view.rows.every(c=>c.candidateId==='late'&&c.status==='DESCRIPTIVE_NONPOSITIVE_HOLDOUT'));assert.equal(view.json,r.json);
+  assert.ok(!r.json.includes('OPT_20261120'));assert.equal(v.executionAuthorized,false);
+ });
+ it('rejects altered evidence and separately repinned forged outcomes on full replay',async()=>{
+  const {exportPhase79HoldoutEvidence,verifyPhase79HoldoutEvidence}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const f=await setup(),args=[Buffer.from(JSON.stringify(f.plan)),hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv] as const;
+  const r=exportPhase79HoldoutEvidence(...args);assert.ok(r.evidence);
+  const changed=structuredClone(r.evidence);changed.report.rows[0].originalPairs++;
+  assert.equal(verifyPhase79HoldoutEvidence(...args,Buffer.from(JSON.stringify(changed)),r.evidence.envelopeSha256).status,'HOLDOUT_ENVELOPE_MISMATCH');
+  changed.manifest.reportSha256=hashPhase79Object(changed.report);changed.envelopeSha256=hashPhase79Object({manifest:changed.manifest,report:changed.report});
+  assert.equal(verifyPhase79HoldoutEvidence(...args,Buffer.from(JSON.stringify(changed)),changed.envelopeSha256).status,'HOLDOUT_REPLAY_MISMATCH');
+ });
+ it('rejects unsafe flags and duplicate rows in locally repinned holdout evidence',async()=>{
+  const {exportPhase79HoldoutEvidence}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const {inspectHoldoutEvidence}=await import('../../lib/holdoutEvidenceDashboard.js');
+  const f=await setup(),r=exportPhase79HoldoutEvidence(Buffer.from(JSON.stringify(f.plan)),hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv);assert.ok(r.evidence&&r.json);
+  const hash=async(x:unknown)=>hashPhase79Object(x);
+  await assert.rejects(inspectHoldoutEvidence(r.json,r.evidence.envelopeSha256,'b'.repeat(40),hash));
+  const unsafe={...r.evidence.report,executionAuthorized:true},duplicate={...r.evidence.report,rows:[r.evidence.report.rows[0],...r.evidence.report.rows.slice(0,7)]};
+  for(const report of [unsafe,duplicate]){
+   const manifest={...r.evidence.manifest,reportSha256:hashPhase79Object(report)},envelopeSha256=hashPhase79Object({manifest,report});
+   await assert.rejects(inspectHoldoutEvidence(JSON.stringify({manifest,report,envelopeSha256}),envelopeSha256,revision,hash));
+  }
+ });
+ it('fails closed on oversized or malformed holdout plan files and invalid envelope pins',async()=>{
+  const {exportPhase79HoldoutEvidence,verifyPhase79HoldoutEvidence,PHASE79_HOLDOUT_PLAN_MAX_BYTES}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const f=await setup(),args=[hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv] as const;
+  for(const plan of [Buffer.from('{'),Buffer.alloc(PHASE79_HOLDOUT_PLAN_MAX_BYTES+1),Buffer.from([0xff])])assert.equal(exportPhase79HoldoutEvidence(plan,...args).evidence,null);
+  assert.equal(verifyPhase79HoldoutEvidence(Buffer.from(JSON.stringify(f.plan)),...args,Buffer.from('{}'),'bad').status,'INVALID_EXTERNAL_PIN');
+ });
+
+});
