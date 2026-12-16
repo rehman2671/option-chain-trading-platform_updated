@@ -1,3 +1,4 @@
+import {summarizePaperReservations,type PaperReservationSnapshot,type PaperReservationRowInput} from '../lib/paperPortfolioReservations.js';
 import {summarizeHorizonRisk,type HorizonRiskRow,type HorizonRiskInput} from '../lib/positionalHorizonRisk.js';
 import React,{useEffect,useRef,useState} from 'react';
 import {apiFetch} from '../lib/api.js';
@@ -104,6 +105,17 @@ export function parsePositionalHorizonRisk(raw:unknown):HorizonRiskRow[]|null{
  if(!expected||expected.some((r,i)=>!object(h.rows[i])||Object.keys(h.rows[i]).length!==Object.keys(r).length||
   Object.entries(r).some(([k,v])=>h.rows[i][k]!==v)||r.remainingPremiumCostPaise!==exposure.byHorizon[i].remainingPremiumCostPaise||
   r.openScenarios!==exposure.byHorizon[i].openScenarios))return null;
+ return expected;
+}
+export function parsePositionalReservationSnapshot(raw:unknown):PaperReservationSnapshot|null{
+ const horizons=parsePositionalHorizonRisk(raw),queue=parsePositionalReviewQueue(raw);
+ if(!horizons||!queue||!object(raw)||!Array.isArray(raw.items)||!object(raw.reservationSnapshot))return null;
+ for(const item of raw.items){
+  const q=queue.items.find(x=>x.scenarioId===item.scenarioId);
+  if(!q||q.lifecycleStatus!==item.lifecycleStatus||q.remainingQuantity!==item.remainingQuantity)return null;
+ }
+ const expected=summarizePaperReservations(raw.items as PaperReservationRowInput[],queue.asOf);
+ if(!expected||JSON.stringify(expected)!==JSON.stringify(raw.reservationSnapshot))return null;
  return expected;
 }
 export function parsePositionalPaperReport(raw:unknown,id:string):Report|null{
@@ -224,6 +236,8 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
  const [exposure,setExposure]=useState<Exposure|null>(null);
  const [reviewQueue,setReviewQueue]=useState<ReviewQueue|null>(null);
  const [horizonRisk,setHorizonRisk]=useState<HorizonRiskRow[]|null>(null);
+ const [reservation,setReservation]=useState<PaperReservationSnapshot|null>(null);
+ useEffect(()=>{if(!reservation)return;const timer=setTimeout(()=>setReservation(null),60000);return ()=>clearTimeout(timer);},[reservation]);
  const pending=useRef<AbortController|null>(null);
  const mutation=useRef<AbortController|null>(null);
  const [busy,setBusy]=useState(false),[newId,setNewId]=useState(''),[createJson,setCreateJson]=useState(''),[eventJson,setEventJson]=useState(''),[fillAt,setFillAt]=useState(''),[fillId,setFillId]=useState('');
@@ -240,7 +254,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
  const request=async(id?:string)=>{
   if(mutation.current)return;
   resetReview();resetEvidence();setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
-  pending.current?.abort();const controller=new AbortController();pending.current=controller;setError('');setDetail(null);
+  pending.current?.abort();const controller=new AbortController();pending.current=controller;setError('');setDetail(null);setReservation(null);
   if(!id){setItems(null);setSelected('');setExposure(null);setReviewQueue(null);setHorizonRisk(null);}else setSelected(id);
   try{
    const res=await apiFetch('/api/auth/positional-paper'+(id?'/'+encodeURIComponent(id):''),{signal:controller.signal});
@@ -248,7 +262,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
    const raw:unknown=await res.json();
    if(controller.signal.aborted)return;
    if(id){const value=parsePositionalPaperReport(raw,id);if(!value)throw Error('invalid');setDetail(value);}
-   else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));setReviewQueue(parsePositionalReviewQueue(raw));setHorizonRisk(parsePositionalHorizonRisk(raw));}
+   else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));setReviewQueue(parsePositionalReviewQueue(raw));setHorizonRisk(parsePositionalHorizonRisk(raw));setReservation(parsePositionalReservationSnapshot(raw));}
   }catch{if(!controller.signal.aborted)setError('Hypothetical scenario evidence unavailable. No execution authority.');}
  };
  const mutate=async(action:'create'|'batch'|'simulate'|'withdraw'|'review'|'quote'|'recovery'|'reconcile')=>{
@@ -290,7 +304,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
     payload={expectedRevision:detail!.revision,expectedTailHash:detail!.tailHash,eventId:fillId.trim(),at:fillAt.trim()};
    }
   }catch{setError('Invalid paper-only input. Use the documented JSON schema and explicit event timestamps.');return;}
-  pending.current?.abort();setExposure(null);setReviewQueue(null);setHorizonRisk(null);
+  pending.current?.abort();setExposure(null);setReviewQueue(null);setHorizonRisk(null);setReservation(null);
   const controller=new AbortController();mutation.current=controller;setBusy(true);setError('');setNotice('');
   try{
    const suffix=action==='batch'||action==='withdraw'||action==='review'||action==='quote'||action==='recovery'||action==='reconcile'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
@@ -334,6 +348,13 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
     {reviewQueue.items.map(r=><tr key={r.scenarioId}><td><button type="button" disabled={busy} onClick={()=>void request(r.scenarioId)} className="underline">{r.scenarioId}</button></td><td>{r.horizon} / {r.expiry}</td><td>{r.remainingQuantity}</td><td className={['HOLD','CLOSED'].includes(r.priority)?'text-slate-300':'text-amber-300'}>{r.priority.replaceAll('_',' ')}<div className="text-slate-400">{r.lifecycleStatus.replaceAll('_',' ')}</div></td><td>{r.declaredSessionsRemaining??'Unknown'}</td></tr>)}
     </tbody></table></div></>:<p role="status" className="text-amber-300">Complete review queue unavailable or stale. Refresh to obtain a new snapshot.</p>}
   </div>}
+  {items!==null&&<section className="border border-slate-700 rounded p-3 space-y-2 text-xs">
+   <h3 className="font-semibold text-slate-100">Conservative hypothetical capital reservations</h3>
+   <p className="text-amber-300">Read-only owner journal calculation. Pending reconciliation retains original debit; no simulated proceeds credited. No real capital reserved or released.</p>
+   {reservation?<><p>Snapshot: {reservation.asOf} · reserved debit ₹{(reservation.reservedDebitPaise/100).toLocaleString('en-IN')} · unreconciled debit ₹{(reservation.unreconciledDebitPaise/100).toLocaleString('en-IN')}</p>
+    <p>{reservation.reservedStressLossPaise===null?'Stress incomplete ('+reservation.unknownStressCount+' unknown scenarios); sizing blocked':'Known journal stress ₹'+(reservation.reservedStressLossPaise/100).toLocaleString('en-IN')}</p>
+    <div className="overflow-x-auto"><table className="w-full text-left"><thead><tr><th>Horizon</th><th>Reserved debit</th><th>Unreconciled debit</th><th>Stress</th></tr></thead><tbody>{reservation.byHorizon.map(r=><tr key={r.horizon}><td>{r.horizon}</td><td>₹{(r.reservedDebitPaise/100).toLocaleString('en-IN')}</td><td>₹{(r.unreconciledDebitPaise/100).toLocaleString('en-IN')}</td><td>{r.reservedStressLossPaise===null?'Unknown':'₹'+(r.reservedStressLossPaise/100).toLocaleString('en-IN')}</td></tr>)}</tbody></table></div></>:<p role="status" className="text-amber-300">Reservation snapshot unavailable or older than 60 seconds since refresh. Refresh before reviewing sizing.</p>}
+  </section>}
   {items?.length===0&&<p className="text-xs text-slate-400">No stored scenarios. Create a hypothetical scenario below.</p>}
   {items?.map(x=><div key={x.scenarioId} className="flex items-center justify-between gap-2 border-b border-slate-800 py-2 text-xs"><span>{x.scenarioId} · {x.horizon||'Unknown'} {x.optionType||''} · revision {x.revision??'—'}</span><button type="button" disabled={busy||x.status!=='STORED_SIMULATION'} className="border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void request(x.scenarioId)}>Review</button></div>)}
   <details className="border border-slate-700 rounded p-3 text-xs space-y-2"><summary>Create hypothetical scenario</summary>
@@ -341,7 +362,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
    {entryMode==='structured'?null:entryMode==='manual'?<p>Supply horizon, optionType, maxPaidDebitPaise, policy, sessions and opening (at, instrumentKey, expiry, lotSize, quantity, entryAsk, initialStop).</p>:<p>Supply SIMULATED_ADAPTIVE_REPLAY source, instrument, horizon, decisionAt, candles, chainObservedAt, chainAvailableAt, brokerContracts, chainByExpiry, nextQuote, lots, maxPaidDebitPaise, initialStopPercent, policy and sessions. Entry is derived only from the supplied causal fixture. No live market source authenticated.</p>}
    <p>No calendar or quotes are generated automatically.</p>
    <input aria-label="Scenario ID" value={newId} maxLength={128} disabled={busy} onChange={e=>setNewId(e.target.value)} placeholder="Scenario ID" className="w-full bg-slate-950 border rounded p-2"/>
-   {entryMode==='structured'?<StructuredPositionalOpening draft={openingDraft} onChange={setOpeningDraft} busy={busy}/>:<textarea aria-label="Scenario JSON" value={createJson} maxLength={entryMode==='adaptive'?524288:262144} disabled={busy} onChange={e=>setCreateJson(e.target.value)} rows={5} placeholder="Paste explicit hypothetical scenario JSON" className="w-full bg-slate-950 border rounded p-2 font-mono"/>}
+   {entryMode==='structured'?<StructuredPositionalOpening draft={openingDraft} onChange={setOpeningDraft} busy={busy} reservation={reservation}/>:<textarea aria-label="Scenario JSON" value={createJson} maxLength={entryMode==='adaptive'?524288:262144} disabled={busy} onChange={e=>setCreateJson(e.target.value)} rows={5} placeholder="Paste explicit hypothetical scenario JSON" className="w-full bg-slate-950 border rounded p-2 font-mono"/>}
    <button type="button" disabled={busy||!identifier(newId.trim())||(entryMode==='structured'?!buildStructuredOpening(openingDraft).ok:!createJson)} onClick={()=>void mutate('create')} className="border rounded p-2 disabled:opacity-50">Create simulated scenario</button>
   </details>
   {detail&&<div className="border border-slate-700 rounded p-3 text-xs space-y-2"><p className="font-semibold">{selected}: {detail.status}</p><p>Remaining simulated units: {detail.paperRemainingQuantity} · pending review units: {detail.openExitRequestQuantity}</p><p>Stressed scenario loss: {detail.simulatedStressedLossINR===null?'Unavailable':'₹'+detail.simulatedStressedLossINR.toLocaleString('en-IN')}</p>{detail.reasons.map(reason=><p key={reason} className="text-amber-300">{reason}</p>)}
