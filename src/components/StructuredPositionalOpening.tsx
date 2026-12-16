@@ -1,4 +1,5 @@
 import React from 'react';
+import {PaperRiskBudgetPreview} from './PaperRiskBudgetPreview.js';
 
 const id=(s:string)=>/^[A-Za-z0-9:_-]{1,128}$/.test(s);
 const civil=(s:string)=>/^\d{4}-\d\d-\d\d$/.test(s)&&Number.isFinite(Date.parse(s+'T00:00:00Z'))&&new Date(s+'T00:00:00Z').toISOString().slice(0,10)===s;
@@ -61,6 +62,11 @@ const fields=[['at','Opening timestamp'],['instrumentKey','Fixture instrument ke
 const sessionFields=[['sessionDate','IST session date'],['openAt','Open timestamp'],['closeAt','Close timestamp'],['sourceRecordId','Fixture source ID']] as const;
 export function StructuredPositionalOpening({draft,onChange,busy}:{draft:OpeningDraft;onChange:(d:OpeningDraft)=>void;busy:boolean}){
  const validation=buildStructuredOpening(draft);
+ const riskInputs=validation.ok?(()=>{
+  const p=validation.payload,entryDay=day(clock(p.opening.at)),next=p.sessions.find(s=>s.sessionDate>entryDay&&s.sessionDate<=p.opening.expiry);
+  return next?{entryAskPaise:Math.ceil(p.opening.entryAsk*100),maximumPositionDebitPaise:p.maxPaidDebitPaise,lotSize:p.opening.lotSize,requestedLots:p.opening.quantity/p.opening.lotSize,
+   gapHaircutBps:Math.ceil(p.policy.overnightGapStressPercent*100),calendarGapDays:(Date.parse(next.sessionDate+'T00:00:00Z')-Date.parse(entryDay+'T00:00:00Z'))/86400000}:null;
+ })():null;
  return <div className="space-y-3">
   <p>Explicit hypothetical opening. No contract, price, risk policy or session calendar is supplied automatically. All timestamps require a timezone; dates are IST.</p>
   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -74,6 +80,7 @@ export function StructuredPositionalOpening({draft,onChange,busy}:{draft:Opening
   <p>Enter ordered session rows including the opening and expiry sessions. This is not an authenticated exchange calendar.</p>
   {draft.sessions.map((s,i)=><div key={i} className="border border-slate-700 rounded p-2 space-y-1"><div className="flex justify-between"><span>Session {i+1}</span><button type="button" disabled={busy||draft.sessions.length===1} onClick={()=>onChange({...draft,sessions:draft.sessions.filter((_,j)=>i!==j)})} className="underline disabled:opacity-50">Remove</button></div><div className="grid grid-cols-1 sm:grid-cols-2 gap-2">{sessionFields.map(([k,label])=><label key={k}>{label}<input aria-label={label+' '+(i+1)} className={css} disabled={busy} maxLength={k==='sourceRecordId'?128:40} value={s[k]} onChange={e=>onChange({...draft,sessions:draft.sessions.map((r,j)=>i===j?{...r,[k]:e.target.value}:r)})}/></label>)}</div></div>)}
   <button type="button" disabled={busy||draft.sessions.length>=120} className="border rounded px-2 py-1 disabled:opacity-50" onClick={()=>onChange({...draft,sessions:[...draft.sessions,blankSession()]})}>Add declared session</button>
+  {riskInputs&&<PaperRiskBudgetPreview fixed={riskInputs} busy={busy}/>}
   {validation.ok?<p role="status" className="text-slate-300">Simulated opening: {validation.payload.opening.quantity} units · {validation.daysToExpiry} calendar days · conservative debit ₹{(validation.debitPaise/100).toLocaleString('en-IN')} (fees excluded).</p>:<p role="status" className="text-amber-300">{'reason' in validation?validation.reason:'Opening validation unavailable.'}</p>}
  </div>;
 }
