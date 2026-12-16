@@ -2018,4 +2018,21 @@ describe('separate later-dataset frozen holdout evaluation',()=>{
   assert.equal(run('0'.repeat(64),p,hashPhase79Object(p)).status,'HOLDOUT_REPLAY_OR_PIN_MISMATCH');
  });
 
+ it('binds risk review to recomputed evidence and never activates a synthetic candidate',async()=>{
+  const {exportPhase79HoldoutEvidence}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const {evaluatePhase79PaperRiskReview}=await import('../../server/engine/ema15m/phase79PaperRiskReview.js');
+  const f=await setup(84,230),plan=Buffer.from(JSON.stringify(f.plan)),pin=hashPhase79Object(f.plan);
+  const h=exportPhase79HoldoutEvidence(plan,pin,f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv);assert.ok(h.evidence);
+  const p={minimumHoldoutPairs:1,minimumHoldoutDecisionDates:1};
+  const args=[plan,pin,h.evidence.envelopeSha256,f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv,p,hashPhase79Object(p)] as const;
+  const request={horizon:'1W' as const,side:'CE' as const,candidateId:'late',budget:{
+   capitalPaise:5000000,reservedDebitPaise:0,horizonReservedDebitPaise:0,maximumTotalDebitPaise:4000000,maximumHorizonDebitPaise:2000000,maximumPositionDebitPaise:1000000,
+   maximumStressLossPaise:1000000,reservedStressLossPaise:0,entryAskPaise:10000,referenceBidPaise:9000,lotSize:50,entryDepthUnits:100,exitDepthUnits:100,gapHaircutBps:1000,calendarGapDays:2,requestedLots:1}};
+  // Prior fixture lacks consolidated calibration readiness, so a frozen risk request cannot establish eligibility.
+  const result=evaluatePhase79PaperRiskReview(request,hashPhase79Object(request),...args);
+  assert.equal(result.status,'FROZEN_CANDIDATE_MISMATCH');assert.equal(result.paperEligible,false);assert.equal(result.executionAuthorized,false);
+  assert.equal(evaluatePhase79PaperRiskReview({...request,budget:{...request.budget,requestedLots:2}},hashPhase79Object(request),...args).status,'RISK_REQUEST_PIN_INVALID');
+  assert.equal(evaluatePhase79PaperRiskReview(request,hashPhase79Object(request),plan,pin,'0'.repeat(64),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv,p,hashPhase79Object(p)).status,'LINKED_EVIDENCE_REVIEW_UNAVAILABLE');
+ });
+
 });
