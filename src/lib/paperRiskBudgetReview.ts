@@ -31,12 +31,13 @@ export function reviewPaperRiskBudget(i:PaperRiskBudgetInput){
  const unitLimit=1000000n/lot;
  const limits={capital:availableCapital/debitPerLot,totalDebit:availableTotal/debitPerLot,horizonDebit:availableHorizon/debitPerLot,positionDebit:BigInt(i.maximumPositionDebitPaise)/debitPerLot,
   stress:stressPerLot===0n?unitLimit:availableStress/stressPerLot,entryDepth:BigInt(i.entryDepthUnits)/lot,exitDepth:BigInt(i.exitDepthUnits)/lot,unitLimit};
- const maximumLots=min(...Object.values(limits)),requested=BigInt(i.requestedLots);
+ const existingExceeded=i.reservedDebitPaise>i.maximumTotalDebitPaise||i.horizonReservedDebitPaise>i.maximumHorizonDebitPaise||i.reservedStressLossPaise>i.maximumStressLossPaise;
+ const maximumLots=existingExceeded?0n:min(...Object.values(limits)),requested=BigInt(i.requestedLots);
  const reasons=Object.entries(limits).filter(([,v])=>v<requested).map(([k])=>k.toUpperCase()+'_LIMIT');
- if(i.reservedDebitPaise>i.maximumTotalDebitPaise||i.horizonReservedDebitPaise>i.maximumHorizonDebitPaise||i.reservedStressLossPaise>i.maximumStressLossPaise)reasons.push('EXISTING_BUDGET_EXCEEDED');
+ if(existingExceeded)reasons.push('EXISTING_BUDGET_EXCEEDED');
  return {status:reasons.length?'RISK_BUDGET_LIMIT_EXCEEDED' as const:'DESCRIPTIVE_RISK_BUDGET_WITHIN_LIMITS' as const,reasons,
   sizing:{maximumLots:Number(maximumLots),maximumQuantity:Number(maximumLots*lot),requestedLots:i.requestedLots,
    debitPerLotPaise:Number(debitPerLot),stressPerLotPaise:Number(stressPerLot),stressedBidPaise:Number(stressedBid),
    requestedDebitPaise:Number(requested*debitPerLot),requestedStressPaise:Number(requested*stressPerLot),
-   limitingFactors:Object.entries(limits).filter(([,v])=>v===maximumLots).map(([k])=>k)},...flags};
+   limitingFactors:existingExceeded?['existingBudget']:Object.entries(limits).filter(([,v])=>v===maximumLots).map(([k])=>k)},...flags};
 }
