@@ -1101,6 +1101,8 @@ test('admission checks horizon, position and full loss caps independently of mod
  try{
   const p={...admissionPolicyFixture,maximumHorizonDebitPaise:1500000,maximumFullPremiumLossPaise:2000000};
   ok(configurePositionalPaperAdmission(db,principal,p,now));
+  const larger=input();larger.opening.quantity=195;larger.maxPaidDebitPaise=2000000;
+  assert.equal(createPositionalPaperScenario(db,principal,'oversized',larger,now).status,'CONFLICT');
   ok(create(db));
   assert.equal(createPositionalPaperScenario(db,principal,'same-horizon',input(),now).status,'CONFLICT');
   assert.equal(createPositionalPaperScenario(db,principal,'other-horizon',input('2026-12-09','2W'),now).status,'CONFLICT');
@@ -1120,4 +1122,19 @@ test('admission transaction rolls back policy tampering on insert and fails clos
   db.exec("DROP TRIGGER damage_admission; UPDATE positional_paper_admission_v1 SET policy_hash='bad'");
   assert.equal(create(db).status,'UNAVAILABLE');
  }finally{db.close();}
+});
+
+test('competing writer cannot reserve while an immediate admission transaction holds the lock',async()=>{
+ const {configurePositionalPaperAdmission}=await import('../engine/ema15m/durablePositionalPaperScenario.js');
+ const dir=mkdtempSync(join(tmpdir(),'paper-admission-lock-')),path=join(dir,'db.sqlite');
+ const db=new Database(path),second=new Database(path,{timeout:0});
+ try{
+  init(db);ok(configurePositionalPaperAdmission(db,principal,{...admissionPolicyFixture,maximumTotalDebitPaise:1300000,maximumHorizonDebitPaise:1300000,maximumPositionDebitPaise:1300000},now));
+  db.transaction(()=>{
+   ok(createPositionalPaperScenario(db,principal,'first',input(),now));
+   assert.equal(createPositionalPaperScenario(second,principal,'competing',input(),now).status,'UNAVAILABLE');
+  }).immediate();
+  assert.equal(createPositionalPaperScenario(second,principal,'competing',input(),now).status,'CONFLICT');
+  assert.equal(db.prepare('SELECT COUNT(*) FROM positional_paper_scenario_v1').pluck().get(),1);
+ }finally{second.close();db.close();rmSync(dir,{recursive:true,force:true});}
 });
