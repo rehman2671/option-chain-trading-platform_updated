@@ -1058,3 +1058,66 @@ test('pure reservation review retains closed pending debit, recognizes clean sim
  const cleared=summarizePaperReservations([b],asOf);assert.ok(cleared);assert.equal(cleared.reservedDebitPaise,0);assert.equal(cleared.reservedStressLossPaise,0);assert.equal(cleared.capitalReleaseAuthorized,false);
  assert.equal(summarizePaperReservations([a,a],asOf),null);assert.equal(reservationSizingInputs(null,'1W'),null);
 });
+
+
+const admissionPolicyFixture={capitalPaise:3000000,maximumTotalDebitPaise:2600000,maximumHorizonDebitPaise:2600000,maximumPositionDebitPaise:1400000,maximumFullPremiumLossPaise:2600000};
+test('opt-in admission uses latest owner reservation under independent database connections and survives restart',async()=>{
+ const {configurePositionalPaperAdmission}=await import('../engine/ema15m/durablePositionalPaperScenario.js');
+ const dir=mkdtempSync(join(tmpdir(),'paper-admission-')),path=join(dir,'db.sqlite');
+ const db=new Database(path),second=new Database(path);
+ try{
+  init(db);
+  ok(configurePositionalPaperAdmission(db,principal,admissionPolicyFixture,now));
+  const before=listPositionalPaperScenarios(second,principal,now);assert.equal(before.status,'OK');
+  if(before.status!=='OK')throw Error('snapshot missing');assert.equal(before.reservationSnapshot?.reservedDebitPaise,0);
+  ok(createPositionalPaperScenario(db,principal,'first',input(),now));
+  ok(createPositionalPaperScenario(second,principal,'second',input(),now));
+  assert.equal(createPositionalPaperScenario(db,principal,'third',input(),now).status,'CONFLICT');
+  assert.equal(createPositionalPaperScenario(second,principal,'third',input(),now).status,'CONFLICT');
+  const after=listPositionalPaperScenarios(second,principal,now);assert.equal(after.status,'OK');
+  if(after.status!=='OK')throw Error('snapshot missing');
+  assert.equal(after.items.length,2);assert.equal(after.reservationSnapshot?.reservedDebitPaise,2600000);
+  assert.equal(after.reservationSnapshot?.reservedStressLossPaise,null);
+  assert.deepEqual(after.admissionPolicy?.policy,admissionPolicyFixture);
+  ok(createPositionalPaperScenario(second,other,'independent',input(),now));
+ }finally{second.close();db.close();rmSync(dir,{recursive:true,force:true});}
+});
+test('admission policy cannot be replaced, and rejects invalid ceilings or existing overexposure',async()=>{
+ const {configurePositionalPaperAdmission}=await import('../engine/ema15m/durablePositionalPaperScenario.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  ok(create(db));
+  assert.equal(configurePositionalPaperAdmission(db,principal,{...admissionPolicyFixture,maximumTotalDebitPaise:4000000},now).status,'INVALID');
+  assert.equal(configurePositionalPaperAdmission(db,principal,{...admissionPolicyFixture,maximumFullPremiumLossPaise:1200000},now).status,'CONFLICT');
+  ok(configurePositionalPaperAdmission(db,principal,admissionPolicyFixture,now));
+  assert.equal(configurePositionalPaperAdmission(db,principal,{...admissionPolicyFixture,capitalPaise:9000000},now).status,'CONFLICT');
+  db.prepare("UPDATE users SET session_version=3 WHERE id='owner-b'").run();
+  assert.equal(configurePositionalPaperAdmission(db,other,admissionPolicyFixture,now).status,'DENIED');
+ }finally{db.close();}
+});
+test('admission checks horizon, position and full loss caps independently of modeled stress',async()=>{
+ const {configurePositionalPaperAdmission}=await import('../engine/ema15m/durablePositionalPaperScenario.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  const p={...admissionPolicyFixture,maximumHorizonDebitPaise:1500000,maximumFullPremiumLossPaise:2000000};
+  ok(configurePositionalPaperAdmission(db,principal,p,now));
+  ok(create(db));
+  assert.equal(createPositionalPaperScenario(db,principal,'same-horizon',input(),now).status,'CONFLICT');
+  assert.equal(createPositionalPaperScenario(db,principal,'other-horizon',input('2026-12-09','2W'),now).status,'CONFLICT');
+  const raw=listPositionalPaperScenarios(db,principal,now);assert.equal(raw.status,'OK');
+  if(raw.status!=='OK')throw Error('snapshot missing');assert.equal(raw.items.length,1);
+ }finally{db.close();}
+});
+test('admission transaction rolls back policy tampering on insert and fails closed on corrupt stored policy',async()=>{
+ const {configurePositionalPaperAdmission}=await import('../engine/ema15m/durablePositionalPaperScenario.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  ok(configurePositionalPaperAdmission(db,principal,admissionPolicyFixture,now));
+  db.exec("CREATE TRIGGER damage_admission AFTER INSERT ON positional_paper_scenario_v1 BEGIN DELETE FROM positional_paper_admission_v1 WHERE owner_id=NEW.owner_id; END");
+  assert.equal(create(db).status,'UNAVAILABLE');
+  assert.equal(db.prepare('SELECT COUNT(*) FROM positional_paper_scenario_v1').pluck().get(),0);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM positional_paper_admission_v1').pluck().get(),1);
+  db.exec("DROP TRIGGER damage_admission; UPDATE positional_paper_admission_v1 SET policy_hash='bad'");
+  assert.equal(create(db).status,'UNAVAILABLE');
+ }finally{db.close();}
+});
