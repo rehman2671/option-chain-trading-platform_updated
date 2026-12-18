@@ -1,3 +1,4 @@
+import {PaperCapitalAdmissionPanel,parseStoredAdmissionPolicy,type StoredAdmissionPolicy} from './PaperCapitalAdmissionPanel.js';
 import {summarizePaperReservations,type PaperReservationSnapshot,type PaperReservationRowInput} from '../lib/paperPortfolioReservations.js';
 import {summarizeHorizonRisk,type HorizonRiskRow,type HorizonRiskInput} from '../lib/positionalHorizonRisk.js';
 import React,{useEffect,useRef,useState} from 'react';
@@ -237,6 +238,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
  const [reviewQueue,setReviewQueue]=useState<ReviewQueue|null>(null);
  const [horizonRisk,setHorizonRisk]=useState<HorizonRiskRow[]|null>(null);
  const [reservation,setReservation]=useState<PaperReservationSnapshot|null>(null);
+ const [admission,setAdmission]=useState<StoredAdmissionPolicy|null|undefined>(undefined);
  useEffect(()=>{if(!reservation)return;const timer=setTimeout(()=>setReservation(null),60000);return ()=>clearTimeout(timer);},[reservation]);
  const pending=useRef<AbortController|null>(null);
  const mutation=useRef<AbortController|null>(null);
@@ -254,7 +256,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
  const request=async(id?:string)=>{
   if(mutation.current)return;
   resetReview();resetEvidence();setEventJson('');setFillAt('');setFillId('');setWithdrawId('');setWithdrawAt('');setWithdrawReason('OPERATOR_WITHDRAWN');
-  pending.current?.abort();const controller=new AbortController();pending.current=controller;setError('');setDetail(null);setReservation(null);
+  pending.current?.abort();const controller=new AbortController();pending.current=controller;setError('');setDetail(null);setReservation(null);setAdmission(undefined);
   if(!id){setItems(null);setSelected('');setExposure(null);setReviewQueue(null);setHorizonRisk(null);}else setSelected(id);
   try{
    const res=await apiFetch('/api/auth/positional-paper'+(id?'/'+encodeURIComponent(id):''),{signal:controller.signal});
@@ -262,7 +264,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
    const raw:unknown=await res.json();
    if(controller.signal.aborted)return;
    if(id){const value=parsePositionalPaperReport(raw,id);if(!value)throw Error('invalid');setDetail(value);}
-   else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));setReviewQueue(parsePositionalReviewQueue(raw));setHorizonRisk(parsePositionalHorizonRisk(raw));setReservation(parsePositionalReservationSnapshot(raw));}
+   else{const value=parsePositionalPaperList(raw);if(!value)throw Error('invalid');setItems(value);setExposure(parsePositionalExposure(raw));setReviewQueue(parsePositionalReviewQueue(raw));setHorizonRisk(parsePositionalHorizonRisk(raw));setReservation(parsePositionalReservationSnapshot(raw));setAdmission(parseStoredAdmissionPolicy(raw));}
   }catch{if(!controller.signal.aborted)setError('Hypothetical scenario evidence unavailable. No execution authority.');}
  };
  const mutate=async(action:'create'|'batch'|'simulate'|'withdraw'|'review'|'quote'|'recovery'|'reconcile')=>{
@@ -304,7 +306,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
     payload={expectedRevision:detail!.revision,expectedTailHash:detail!.tailHash,eventId:fillId.trim(),at:fillAt.trim()};
    }
   }catch{setError('Invalid paper-only input. Use the documented JSON schema and explicit event timestamps.');return;}
-  pending.current?.abort();setExposure(null);setReviewQueue(null);setHorizonRisk(null);setReservation(null);
+  pending.current?.abort();setExposure(null);setReviewQueue(null);setHorizonRisk(null);setReservation(null);setAdmission(undefined);
   const controller=new AbortController();mutation.current=controller;setBusy(true);setError('');setNotice('');
   try{
    const suffix=action==='batch'||action==='withdraw'||action==='review'||action==='quote'||action==='recovery'||action==='reconcile'?'/event-batch':action==='simulate'?'/simulate-exit':entryMode==='adaptive'?'/from-signal':'';
@@ -355,6 +357,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
     <p>{reservation.reservedStressLossPaise===null?'Stress incomplete ('+reservation.unknownStressCount+' unknown scenarios); sizing blocked':'Known journal stress ₹'+(reservation.reservedStressLossPaise/100).toLocaleString('en-IN')}</p>
     <div className="overflow-x-auto"><table className="w-full text-left"><thead><tr><th>Horizon</th><th>Reserved debit</th><th>Unreconciled debit</th><th>Stress</th></tr></thead><tbody>{reservation.byHorizon.map(r=><tr key={r.horizon}><td>{r.horizon}</td><td>₹{(r.reservedDebitPaise/100).toLocaleString('en-IN')}</td><td>₹{(r.unreconciledDebitPaise/100).toLocaleString('en-IN')}</td><td>{r.reservedStressLossPaise===null?'Unknown':'₹'+(r.reservedStressLossPaise/100).toLocaleString('en-IN')}</td></tr>)}</tbody></table></div></>:<p role="status" className="text-amber-300">Reservation snapshot unavailable or older than 60 seconds since refresh. Refresh before reviewing sizing.</p>}
   </section>}
+  <PaperCapitalAdmissionPanel stored={admission} busy={busy} onRefresh={()=>void request()}/>
   {items?.length===0&&<p className="text-xs text-slate-400">No stored scenarios. Create a hypothetical scenario below.</p>}
   {items?.map(x=><div key={x.scenarioId} className="flex items-center justify-between gap-2 border-b border-slate-800 py-2 text-xs"><span>{x.scenarioId} · {x.horizon||'Unknown'} {x.optionType||''} · revision {x.revision??'—'}</span><button type="button" disabled={busy||x.status!=='STORED_SIMULATION'} className="border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void request(x.scenarioId)}>Review</button></div>)}
   <details className="border border-slate-700 rounded p-3 text-xs space-y-2"><summary>Create hypothetical scenario</summary>

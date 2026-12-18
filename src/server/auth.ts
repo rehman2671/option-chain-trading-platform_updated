@@ -3,7 +3,7 @@ import {reviewNativePaperRisk} from './engine/ema15m/nativePaperRiskReview.js';
 import {getNativePaperObservationWorker} from './engine/ema15m/nativePaperObservationWorker.js';
 import {captureNativePaperObservation,readNativePaperObservations,type NativePaperQuoteProvider} from './engine/ema15m/nativePaperObservationArchive.js';
 import {createAdaptivePaperSignalEntry,readAdaptivePaperSignalEntry} from './engine/ema15m/adaptivePaperSignalEntry.js';
-import {createPositionalPaperScenario,appendPositionalPaperScenario,appendPositionalPaperBatch,simulatePendingPositionalExit,reviewStoredPositionalPremiumRisk,readPositionalPaperScenario,listPositionalPaperScenarios} from './engine/ema15m/durablePositionalPaperScenario.js';
+import {configurePositionalPaperAdmission,createPositionalPaperScenario,appendPositionalPaperScenario,appendPositionalPaperBatch,simulatePendingPositionalExit,reviewStoredPositionalPremiumRisk,readPositionalPaperScenario,listPositionalPaperScenarios} from './engine/ema15m/durablePositionalPaperScenario.js';
 import { Request, Response, NextFunction, Router } from 'express';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
@@ -727,6 +727,15 @@ function positionalPaperRoute(req:Request,res:Response,action:'list'|'create'|'a
   return res.status(result.status==='OK'?(action==='create'?201:200):result.status==='DENIED'?403:result.status==='INVALID'?400:result.status==='CONFLICT'?409:503).json(result);
  }catch{return res.status(503).json({error:'Offline scenario storage unavailable',orderAuthorized:false,liveExecutionAuthorized:false});}
 }
+authRouter.post('/positional-paper-admission-policy',paperScenarioLimiter,(req,res)=>{
+ res.setHeader('Cache-Control','no-store');
+ const session=getVerifiedSessionPrincipal(req);
+ if(!session)return res.status(401).json({error:'Authentication required.'});
+ try{
+  const result=configurePositionalPaperAdmission(dbEngine.getRawDatabase(),{userId:session.user.id,sessionVersion:session.sessionVersion},req.body);
+  return res.status(result.status==='OK'?201:result.status==='DENIED'?403:result.status==='INVALID'?400:result.status==='CONFLICT'?409:503).json(result);
+ }catch{return res.status(503).json({error:'Offline admission policy unavailable',orderAuthorized:false,liveExecutionAuthorized:false});}
+});
 authRouter.get('/positional-paper',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'list'));
 authRouter.get('/positional-paper/:scenarioId',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'read'));
 authRouter.post('/positional-paper/:scenarioId',paperScenarioLimiter,(req,res)=>positionalPaperRoute(req,res,'create'));
