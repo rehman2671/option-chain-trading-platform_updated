@@ -1,3 +1,4 @@
+import {summarizePaperReservations,type PaperReservationRowInput} from '../../../lib/paperPortfolioReservations.js';
 import {summarizeHorizonRisk,type HorizonRiskInput} from '../../../lib/positionalHorizonRisk.js';
 import {reviewPositionalExpiry} from './positionalExpiryReview.js';
 import {reviewOvernightStress} from './positionalOvernightStress.js';
@@ -306,7 +307,8 @@ export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrin
   const horizonRows=invalidCount||exposure.status!=='HYPOTHETICAL_COMPLETE'?null:summarizeHorizonRisk(horizonInputs);
   const horizonRisk={source:'DECLARED_OFFLINE_SCENARIO_REPLAY' as const,asOf:new Date(now).toISOString(),status:horizonRows?'HYPOTHETICAL_COMPLETE' as const:'UNAVAILABLE' as const,
     rows:horizonRows,sharedCapitalLedger:false as const,calendarAuthenticated:false as const,orderAuthorized:false as const,optimalHorizon:null,empiricalProfitabilityProven:false as const};
-  return {...AUTH,status:'OK' as const,items,exposure,reviewQueue,horizonRisk};
+  const reservationSnapshot=horizonRows?summarizePaperReservations(items as PaperReservationRowInput[],new Date(now).toISOString()):null;
+  return {...AUTH,status:'OK' as const,items,exposure,reviewQueue,horizonRisk,reservationSnapshot};
  })();}catch{return fail('UNAVAILABLE','SCENARIO_LIST_UNAVAILABLE');}
 }
 

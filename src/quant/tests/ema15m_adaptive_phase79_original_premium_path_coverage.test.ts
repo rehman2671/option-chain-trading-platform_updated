@@ -1970,4 +1970,69 @@ describe('separate later-dataset frozen holdout evaluation',()=>{
   assert.equal(verifyPhase79HoldoutEvidence(Buffer.from(JSON.stringify(f.plan)),...args,Buffer.from('{}'),'bad').status,'INVALID_EXTERNAL_PIN');
  });
 
+ it('reviews linked replay evidence without allowing paper activation when calibration readiness is absent',async()=>{
+  const {exportPhase79HoldoutEvidence}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const {evaluatePhase79PaperEvidenceReview}=await import('../../server/engine/ema15m/phase79PaperEvidenceReview.js');
+  const f=await setup(84,230),plan=Buffer.from(JSON.stringify(f.plan)),pin=hashPhase79Object(f.plan);
+  const h=exportPhase79HoldoutEvidence(plan,pin,f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv);assert.ok(h.evidence);
+  const p={minimumHoldoutPairs:1,minimumHoldoutDecisionDates:1};
+  const r=evaluatePhase79PaperEvidenceReview(plan,pin,h.evidence.envelopeSha256,f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv,p,hashPhase79Object(p));
+  assert.equal(r.status,'DESCRIPTIVE_PAPER_EVIDENCE_REVIEW_REPORTED');assert.ok(r.report);assert.equal(r.report.rows.length,8);
+  assert.equal(r.report.descriptiveMinimaMetCohorts,0);assert.equal(r.report.paperEligibleCohorts,0);
+  assert.ok(r.report.rows.every(c=>c.reasons.includes('CALIBRATION_MINIMA_NOT_MET')&&c.paperEligible===false));
+  assert.equal(r.paperOrderAuthorized,false);assert.equal(r.paperStrategyActivationAuthorized,false);assert.equal(r.liveExecutionAuthorized,false);
+ });
+ it('distinguishes synthetic descriptive passes from external review without promoting either',async()=>{
+  const {evaluatePhase79SeparateHoldout}=await import('../../server/engine/ema15m/phase79SeparateHoldout.js');
+  const {describePaperEvidenceReview}=await import('../../server/engine/ema15m/phase79PaperEvidenceReview.js');
+  const f=await setup(84,230),h=evaluatePhase79SeparateHoldout(f.plan,hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv);assert.ok(h.report);
+  const c=h.report.rows.map(r=>({horizon:r.horizon,side:r.side,trainingCandidateId:r.frozenCandidateId,status:'DESCRIPTIVE_RESEARCH_MINIMA_MET' as const}));
+  const p={minimumHoldoutPairs:1,minimumHoldoutDecisionDates:1};
+  // Isolated projection test: these are synthetic readiness rows, not an authenticated external dataset.
+  for(const [kind,status] of [['SYNTHETIC_FIXTURE','SYNTHETIC_OR_UNKNOWN_NOT_ELIGIBLE'],['UNVERIFIED_EXTERNAL_SOURCE_CANDIDATE','EXTERNAL_REVIEW_REQUIRED']] as const){
+   const r=describePaperEvidenceReview(c,h.report.rows,kind,p);
+   assert.equal(r.descriptiveMinimaMetCohorts,8);assert.equal(r.paperEligibleCohorts,0);assert.ok(r.rows.every(x=>x.status===status&&x.paperEligible===false));
+   assert.equal(r.actualUntouchedOosVerified,false);assert.equal(r.executionAuthorized,false);
+  }
+ });
+ it('retains candidate mismatch, duplicate cohorts, negative outcomes and insufficient sample reasons',async()=>{
+  const {evaluatePhase79SeparateHoldout}=await import('../../server/engine/ema15m/phase79SeparateHoldout.js');
+  const {describePaperEvidenceReview}=await import('../../server/engine/ema15m/phase79PaperEvidenceReview.js');
+  const f=await setup(),h=evaluatePhase79SeparateHoldout(f.plan,hashPhase79Object(f.plan),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv);assert.ok(h.report);
+  const c=h.report.rows.map(r=>({horizon:r.horizon,side:r.side,trainingCandidateId:'early',status:'DESCRIPTIVE_RESEARCH_MINIMA_MET' as const}));
+  const r=describePaperEvidenceReview([...c,c[0]],h.report.rows,'SYNTHETIC_FIXTURE',{minimumHoldoutPairs:2,minimumHoldoutDecisionDates:2});
+  assert.equal(r.descriptiveMinimaMetCohorts,0);assert.equal(r.paperEligibleCohorts,0);
+  assert.ok(r.rows[0].reasons.includes('MISSING_OR_DUPLICATE_COHORT'));
+  assert.ok(r.rows[1].reasons.includes('FROZEN_CANDIDATE_NOT_MATCHED'));
+  assert.ok(r.rows[1].reasons.includes('HOLDOUT_NOT_POSITIVE_OR_INCOMPLETE'));
+  assert.ok(r.rows[1].reasons.includes('HOLDOUT_SAMPLE_OR_OUTCOME_MINIMA_NOT_MET'));
+ });
+ it('rejects changed review thresholds, invalid minima and wrong holdout envelope pins',async()=>{
+  const {exportPhase79HoldoutEvidence}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const {evaluatePhase79PaperEvidenceReview}=await import('../../server/engine/ema15m/phase79PaperEvidenceReview.js');
+  const f=await setup(),plan=Buffer.from(JSON.stringify(f.plan)),pin=hashPhase79Object(f.plan),p={minimumHoldoutPairs:1,minimumHoldoutDecisionDates:1};
+  const h=exportPhase79HoldoutEvidence(plan,pin,f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv);assert.ok(h.evidence);
+  const run=(envelope:string,policy:typeof p,reviewPin:string)=>evaluatePhase79PaperEvidenceReview(plan,pin,envelope,f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv,policy,reviewPin);
+  assert.equal(run(h.evidence.envelopeSha256,{...p,minimumHoldoutPairs:2},hashPhase79Object(p)).status,'REVIEW_PIN_INVALID');
+  const bad={...p,minimumHoldoutPairs:0};assert.equal(run(h.evidence.envelopeSha256,bad,hashPhase79Object(bad)).status,'REVIEW_PIN_INVALID');
+  assert.equal(run('0'.repeat(64),p,hashPhase79Object(p)).status,'HOLDOUT_REPLAY_OR_PIN_MISMATCH');
+ });
+
+ it('binds risk review to recomputed evidence and never activates a synthetic candidate',async()=>{
+  const {exportPhase79HoldoutEvidence}=await import('../../server/engine/ema15m/phase79HoldoutEvidenceExport.js');
+  const {evaluatePhase79PaperRiskReview}=await import('../../server/engine/ema15m/phase79PaperRiskReview.js');
+  const f=await setup(84,230),plan=Buffer.from(JSON.stringify(f.plan)),pin=hashPhase79Object(f.plan);
+  const h=exportPhase79HoldoutEvidence(plan,pin,f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv);assert.ok(h.evidence);
+  const p={minimumHoldoutPairs:1,minimumHoldoutDecisionDates:1};
+  const args=[plan,pin,h.evidence.envelopeSha256,f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv,p,hashPhase79Object(p)] as const;
+  const request={horizon:'1W' as const,side:'CE' as const,candidateId:'late',budget:{
+   capitalPaise:5000000,reservedDebitPaise:0,horizonReservedDebitPaise:0,maximumTotalDebitPaise:4000000,maximumHorizonDebitPaise:2000000,maximumPositionDebitPaise:1000000,
+   maximumStressLossPaise:1000000,reservedStressLossPaise:0,entryAskPaise:10000,referenceBidPaise:9000,lotSize:50,entryDepthUnits:100,exitDepthUnits:100,gapHaircutBps:1000,calendarGapDays:2,requestedLots:1}};
+  // Prior fixture lacks consolidated calibration readiness, so a frozen risk request cannot establish eligibility.
+  const result=evaluatePhase79PaperRiskReview(request,hashPhase79Object(request),...args);
+  assert.equal(result.status,'FROZEN_CANDIDATE_MISMATCH');assert.equal(result.paperEligible,false);assert.equal(result.executionAuthorized,false);
+  assert.equal(evaluatePhase79PaperRiskReview({...request,budget:{...request.budget,requestedLots:2}},hashPhase79Object(request),...args).status,'RISK_REQUEST_PIN_INVALID');
+  assert.equal(evaluatePhase79PaperRiskReview(request,hashPhase79Object(request),plan,pin,'0'.repeat(64),f.priorBytes,f.priorCsv,f.nextBytes,f.nextCsv,p,hashPhase79Object(p)).status,'LINKED_EVIDENCE_REVIEW_UNAVAILABLE');
+ });
+
 });

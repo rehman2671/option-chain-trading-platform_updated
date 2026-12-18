@@ -1003,3 +1003,58 @@ test('horizon risk aggregates only known stress, withholds complete totals and c
  assert.equal(summarizeHorizonRisk([{...a,stressedLossPaise:650001}]),null);
  assert.equal(summarizeHorizonRisk([])?.[0].residualDebitShareBps,null);
 });
+
+
+test('owner reservation snapshot excludes other owners and blocks unknown stress',async()=>{
+ const {parsePositionalReservationSnapshot}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const {reservationSizingInputs}=await import('../../lib/paperPortfolioReservations.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  ok(create(db));ok(createPositionalPaperScenario(db,principal,'second',input('2026-12-09','2W'),now));
+  ok(createPositionalPaperScenario(db,other,'other-scenario',input(),now));
+  const raw=listPositionalPaperScenarios(db,principal,now),r=parsePositionalReservationSnapshot(raw);
+  assert.ok(r);assert.equal(r.scenarioCount,2);assert.equal(r.reservedDebitPaise,2600000);
+  assert.equal(r.unknownStressCount,2);assert.equal(r.reservedStressLossPaise,null);
+  assert.deepEqual(reservationSizingInputs(r,'1W'),{reservedDebitPaise:2600000,horizonReservedDebitPaise:1300000,reservedStressLossPaise:null});
+  assert.equal(r.actualCapitalReserved,false);assert.equal(r.capitalReleaseAuthorized,false);
+  assert.equal(parsePositionalReservationSnapshot(listPositionalPaperScenarios(db,other,now))?.reservedDebitPaise,1300000);
+  db.prepare("UPDATE users SET session_version=3 WHERE id='owner-a'").run();
+  assert.equal(parsePositionalReservationSnapshot(listPositionalPaperScenarios(db,principal,now)),null);
+ }finally{db.close();}
+});
+test('unreconciled partial fill retains original debit without crediting simulated proceeds',async()=>{
+ const {parsePositionalReservationSnapshot}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  let r=ok(create(db));
+  r=ok(appendPositionalPaperBatch(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,events:[
+   {eventId:'broker',event:snapshot(r.simulatedScope,10)},
+   {eventId:'quote',event:quote(11)},
+   {eventId:'request',event:{kind:'OPERATOR_EXIT_REVIEW_REQUESTED',at:at(12),requestId:'exit-a',quantity:65,reason:'MANUAL_REVIEW'}}]},now));
+  r=ok(append(db,r,'post',quote(13,105)));
+  r=ok(simulatePendingPositionalExit(db,principal,id,{expectedRevision:r.revision,expectedTailHash:r.tailHash,eventId:'fill',at:at(13)},now));
+  const p=parsePositionalReservationSnapshot(listPositionalPaperScenarios(db,principal,now));
+  assert.ok(p);assert.equal(r.simulatedCashFlow.remainingPremiumCostPaise,650000);
+  assert.equal(p.reservedDebitPaise,1300000);assert.equal(p.unreconciledDebitPaise,650000);assert.equal(p.reservedStressLossPaise,null);
+ }finally{db.close();}
+});
+test('reservation browser parser rejects changed totals, authority flags and corrupt journals',async()=>{
+ const {parsePositionalReservationSnapshot}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  ok(create(db));const raw=listPositionalPaperScenarios(db,principal,now);assert.equal(raw.status,'OK');if(raw.status!=='OK')throw Error('list unavailable');
+  assert.ok(raw.reservationSnapshot);
+  assert.equal(parsePositionalReservationSnapshot({...raw,reservationSnapshot:{...raw.reservationSnapshot,reservedDebitPaise:0}}),null);
+  assert.equal(parsePositionalReservationSnapshot({...raw,reservationSnapshot:{...raw.reservationSnapshot,actualCapitalReserved:true}}),null);
+  db.prepare("UPDATE positional_paper_scenario_v1 SET tail_hash='bad' WHERE owner_id=? AND scenario_id=?").run(principal.userId,id);
+  assert.equal(parsePositionalReservationSnapshot(listPositionalPaperScenarios(db,principal,now)),null);
+ }finally{db.close();}
+});
+test('pure reservation review retains closed pending debit, recognizes clean simulated clearance and blocks duplicate rows',async()=>{
+ const {summarizePaperReservations,reservationSizingInputs}=await import('../../lib/paperPortfolioReservations.js');
+ const asOf=new Date(now).toISOString(),a={scenarioId:'a',horizon:'1W',revision:1,tailHash:'a'.repeat(64),lifecycleStatus:'PAPER_CLOSED_PENDING_RECONCILIATION',remainingQuantity:0,simulatedCashFlow:{assumedOpeningDebitPaise:1300000,remainingPremiumCostPaise:0},horizonRiskInput:{stressedLossPaise:null,priority:'CLOSED_REVIEW'}};
+ const b={...a,scenarioId:'b',lifecycleStatus:'PAPER_CLOSED_RECONCILED',horizonRiskInput:{stressedLossPaise:null,priority:'CLOSED'}};
+ const r=summarizePaperReservations([a,b],asOf);assert.ok(r);assert.equal(r.reservedDebitPaise,1300000);assert.equal(r.unreconciledDebitPaise,1300000);assert.equal(r.reservedStressLossPaise,null);
+ const cleared=summarizePaperReservations([b],asOf);assert.ok(cleared);assert.equal(cleared.reservedDebitPaise,0);assert.equal(cleared.reservedStressLossPaise,0);assert.equal(cleared.capitalReleaseAuthorized,false);
+ assert.equal(summarizePaperReservations([a,a],asOf),null);assert.equal(reservationSizingInputs(null,'1W'),null);
+});
