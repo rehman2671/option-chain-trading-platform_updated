@@ -1,7 +1,7 @@
 import React,{useEffect,useState} from 'react';
 import {apiFetch} from '../lib/api.js';
 type Incident={id:number;opened_at:number;last_seen_at:number;resolved_at:number|null;acknowledged_at:number|null;reason_json:string};
-export function parseIncidentHistory(raw:unknown):{items:Incident[];workerConfigured:boolean}|null{
+export function parseIncidentHistory(raw:unknown):{items:Incident[];workerConfigured:boolean;notifications:{incident_id:number;event_kind:string;created_at:number}[];health:{observed_at:number;outcome:string}|null}|null{
  if(!raw||typeof raw!=='object')return null;
  const r=raw as Record<string,unknown>;
  if(r.status!=='OK'||r.orderAuthorized!==false||r.liveExecutionAuthorized!==false||typeof r.workerConfigured!=='boolean'||!Array.isArray(r.items)||r.items.length>100)return null;
@@ -11,7 +11,10 @@ export function parseIncidentHistory(raw:unknown):{items:Incident[];workerConfig
   if(!i||!positive(i.id)||ids.has(i.id)||!positive(i.opened_at)||!positive(i.last_seen_at)||i.last_seen_at<i.opened_at||!(i.resolved_at===null||positive(i.resolved_at)&&i.resolved_at===i.last_seen_at)||!(i.acknowledged_at===null||positive(i.acknowledged_at)&&i.acknowledged_at>=i.opened_at)||typeof i.reason_json!=='string'||i.reason_json.length>262144)return null;
   ids.add(i.id);
  }
- return {items:r.items,workerConfigured:r.workerConfigured};
+ const notifications=r.notifications,health=r.health;
+ if(!Array.isArray(notifications)||notifications.length>100||notifications.some(n=>!n||!positive(n.incident_id)||!positive(n.created_at)||!['OPENED','RESOLVED'].includes(n.event_kind)))return null;
+ if(health!==null&&(!health||typeof health!=='object'||!positive((health as any).observed_at)||!['OPENED','ONGOING','RESOLVED','CLEAR','UNAVAILABLE'].includes((health as any).outcome)))return null;
+ return {items:r.items,workerConfigured:r.workerConfigured,notifications,health:health as {observed_at:number;outcome:string}|null};
 }
 export function PaperIncidentHistoryPanel({ownerId}:{key?:string;ownerId:string}){
  const [data,setData]=useState<ReturnType<typeof parseIncidentHistory>>(null);
@@ -39,6 +42,8 @@ export function PaperIncidentHistoryPanel({ownerId}:{key?:string;ownerId:string}
  {message&&<p role="status">{message}</p>}
  {!data?<p>History unavailable or loading.</p>:<>
  <p>Worker configuration: {data.workerConfigured?'enabled (runtime health unverified)':'disabled'}</p>
+ <p>Last worker observation: {data.health?new Date(data.health.observed_at).toISOString()+' · '+data.health.outcome:'Not recorded'}. This is historical evidence, not a liveness guarantee.</p>
+ <details><summary>Local notification events ({data.notifications.length})</summary>{data.notifications.map(n=><p key={n.incident_id+':'+n.event_kind}>Incident {n.incident_id} · {n.event_kind} · {new Date(n.created_at).toISOString()}</p>)}</details>
  {data.items.length===0&&<p>No recorded incidents.</p>}
  {data.items.map(i=><div key={i.id} className="border rounded p-2"><p>Incident {i.id} · {i.resolved_at===null?'OPEN':'RESOLVED'} · {i.acknowledged_at===null?'Unacknowledged':'Acknowledged'}</p><p>Opened {new Date(i.opened_at).toISOString()} · Last observed {new Date(i.last_seen_at).toISOString()}</p><details><summary>Last breach evidence</summary><pre className="whitespace-pre-wrap break-all">{i.reason_json}</pre></details>{i.resolved_at===null&&i.acknowledged_at===null&&<button type="button" disabled={!!selected} onClick={()=>setSelected(i)}>Acknowledge incident</button>}</div>)}
  </>}
