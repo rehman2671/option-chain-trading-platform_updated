@@ -41,3 +41,7 @@ Descendant of #261: fixes TS2322 JSX key prop compatibility found in invariant a
 
 ## Local incident notification outbox and observation health (staged)
 Descendant of #263. Atomic OPENED/RESOLVED outbox events keyed by incident and event kind, owner-scoped latest 100 event history, per-owner last worker observation and outcome, dashboard validation and display. Extended lifecycle regression assertions for duplicate prevention. Historical incidents are not backfilled. No external dispatch, delivery retry, or liveness guarantee; those remain pending. Fresh CI required; P01 12/50 accepted, 38 partial. No live authority changes.
+
+
+## Local notification delivery and retry (staged)
+#264 passed 5/5 CI and merged at cae2864cbb746bcc0ff1e34c818d4f83a9fcfdb5. Adds atomic local inbox delivery, bounded 20-event batches, active owner filtering, unique delivery identity, rollback-safe retry with 30-second exponential backoff and five-attempt ceiling, owner inbox display and observation age at render. One regression case authored; fresh CI pending. No external transport, manual dead-letter recovery, independent heartbeat guarantee or live execution. P01 remains 12/50 accepted, 38 partial.
