@@ -1,3 +1,4 @@
+import {describePaperPortfolioBreach} from '../../../lib/paperPortfolioBreach.js';
 import {validPaperAdmissionPolicy,checkPaperCapitalAdmission,type PaperAdmissionPolicy} from '../../../lib/paperCapitalAdmission.js';
 import {summarizePaperReservations,type PaperReservationRowInput} from '../../../lib/paperPortfolioReservations.js';
 import {summarizeHorizonRisk,type HorizonRiskInput} from '../../../lib/positionalHorizonRisk.js';
@@ -340,7 +341,8 @@ export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrin
   const horizonRisk={source:'DECLARED_OFFLINE_SCENARIO_REPLAY' as const,asOf:new Date(now).toISOString(),status:horizonRows?'HYPOTHETICAL_COMPLETE' as const:'UNAVAILABLE' as const,
     rows:horizonRows,sharedCapitalLedger:false as const,calendarAuthenticated:false as const,orderAuthorized:false as const,optimalHorizon:null,empiricalProfitabilityProven:false as const};
   const reservationSnapshot=horizonRows?summarizePaperReservations(items as PaperReservationRowInput[],new Date(now).toISOString()):null;
-  return {...AUTH,status:'OK' as const,items,exposure,reviewQueue,horizonRisk,reservationSnapshot,admissionPolicy:admissionPolicy(db,p.userId)};
+  const storedAdmission=admissionPolicy(db,p.userId);
+  return {...AUTH,status:'OK' as const,items,exposure,reviewQueue,horizonRisk,reservationSnapshot,admissionPolicy:storedAdmission,portfolioBreach:describePaperPortfolioBreach(reservationSnapshot,storedAdmission)};
  })();}catch{return fail('UNAVAILABLE','SCENARIO_LIST_UNAVAILABLE');}
 }
 

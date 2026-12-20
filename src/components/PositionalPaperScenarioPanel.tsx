@@ -1,3 +1,4 @@
+import {PaperPortfolioBreachPanel,parsePortfolioBreach} from './PaperPortfolioBreachPanel.js';
 import {PaperCapitalAdmissionPanel,parseStoredAdmissionPolicy,type StoredAdmissionPolicy} from './PaperCapitalAdmissionPanel.js';
 import {summarizePaperReservations,type PaperReservationSnapshot,type PaperReservationRowInput} from '../lib/paperPortfolioReservations.js';
 import {summarizeHorizonRisk,type HorizonRiskRow,type HorizonRiskInput} from '../lib/positionalHorizonRisk.js';
@@ -358,6 +359,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
     <div className="overflow-x-auto"><table className="w-full text-left"><thead><tr><th>Horizon</th><th>Reserved debit</th><th>Unreconciled debit</th><th>Stress</th></tr></thead><tbody>{reservation.byHorizon.map(r=><tr key={r.horizon}><td>{r.horizon}</td><td>₹{(r.reservedDebitPaise/100).toLocaleString('en-IN')}</td><td>₹{(r.unreconciledDebitPaise/100).toLocaleString('en-IN')}</td><td>{r.reservedStressLossPaise===null?'Unknown':'₹'+(r.reservedStressLossPaise/100).toLocaleString('en-IN')}</td></tr>)}</tbody></table></div></>:<p role="status" className="text-amber-300">Reservation snapshot unavailable or older than 60 seconds since refresh. Refresh before reviewing sizing.</p>}
   </section>}
   <PaperCapitalAdmissionPanel stored={admission} busy={busy} onRefresh={()=>void request()}/>
+  <PaperPortfolioBreachPanel key={ownerId} ownerId={ownerId} busy={busy} parse={parseOwnerPortfolioBreach} onReview={id=>void request(id)}/>
   {items?.length===0&&<p className="text-xs text-slate-400">No stored scenarios. Create a hypothetical scenario below.</p>}
   {items?.map(x=><div key={x.scenarioId} className="flex items-center justify-between gap-2 border-b border-slate-800 py-2 text-xs"><span>{x.scenarioId} · {x.horizon||'Unknown'} {x.optionType||''} · revision {x.revision??'—'}</span><button type="button" disabled={busy||x.status!=='STORED_SIMULATION'} className="border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void request(x.scenarioId)}>Review</button></div>)}
   <details className="border border-slate-700 rounded p-3 text-xs space-y-2"><summary>Create hypothetical scenario</summary>
@@ -426,3 +428,5 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
   </div>}
  </section>;
 }
+
+function parseOwnerPortfolioBreach(raw:unknown){return parsePortfolioBreach(raw,parsePositionalReservationSnapshot(raw));}
