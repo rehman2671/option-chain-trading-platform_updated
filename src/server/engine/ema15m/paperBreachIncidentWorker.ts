@@ -10,7 +10,8 @@ export function initPaperBreachIncidents(db:Database.Database){
  CREATE TABLE IF NOT EXISTS paper_breach_outbox_v1(incident_id INTEGER NOT NULL,owner_id TEXT NOT NULL,event_kind TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(incident_id,event_kind));
  CREATE TABLE IF NOT EXISTS paper_breach_health_v1(owner_id TEXT PRIMARY KEY,observed_at INTEGER NOT NULL,outcome TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS paper_breach_delivery_v1(incident_id INTEGER NOT NULL,event_kind TEXT NOT NULL,owner_id TEXT NOT NULL,attempts INTEGER NOT NULL,next_at INTEGER NOT NULL,delivered_at INTEGER,PRIMARY KEY(incident_id,event_kind));
- CREATE TABLE IF NOT EXISTS paper_breach_inbox_v1(incident_id INTEGER NOT NULL,event_kind TEXT NOT NULL,owner_id TEXT NOT NULL,received_at INTEGER NOT NULL,PRIMARY KEY(incident_id,event_kind));`);
+ CREATE TABLE IF NOT EXISTS paper_breach_inbox_v1(incident_id INTEGER NOT NULL,event_kind TEXT NOT NULL,owner_id TEXT NOT NULL,received_at INTEGER NOT NULL,PRIMARY KEY(incident_id,event_kind));
+ CREATE TABLE IF NOT EXISTS paper_breach_retry_audit_v1(incident_id INTEGER NOT NULL,event_kind TEXT NOT NULL,owner_id TEXT NOT NULL,retried_at INTEGER NOT NULL,PRIMARY KEY(incident_id,event_kind));`);
 }
 export function observePaperBreach(db:Database.Database,ownerId:string,now=Date.now()){
  try{return db.transaction(()=>{
@@ -65,8 +66,9 @@ export function readPaperIncidents(db:Database.Database,p:Principal){
   const items=db.prepare('SELECT i.id,i.opened_at,i.last_seen_at,i.resolved_at,i.reason_json,a.acknowledged_at FROM paper_breach_incident_v1 i LEFT JOIN paper_breach_ack_v1 a ON a.incident_id=i.id AND a.owner_id=i.owner_id WHERE i.owner_id=? ORDER BY (i.resolved_at IS NULL) DESC,i.id DESC LIMIT 100').all(p.userId);
   const notifications=db.prepare('SELECT incident_id,event_kind,created_at FROM paper_breach_outbox_v1 WHERE owner_id=? ORDER BY created_at DESC,incident_id DESC LIMIT 100').all(p.userId);
   const inbox=db.prepare('SELECT incident_id,event_kind,received_at FROM paper_breach_inbox_v1 WHERE owner_id=? ORDER BY received_at DESC,incident_id DESC LIMIT 100').all(p.userId);
+  const exhausted=db.prepare('SELECT d.incident_id,d.event_kind,d.next_at,d.attempts,CASE WHEN a.incident_id IS NULL THEN 1 ELSE 0 END AS retry_available FROM paper_breach_delivery_v1 d LEFT JOIN paper_breach_retry_audit_v1 a ON a.incident_id=d.incident_id AND a.event_kind=d.event_kind WHERE d.owner_id=? AND d.delivered_at IS NULL AND d.attempts>=5 ORDER BY d.next_at DESC LIMIT 100').all(p.userId);
   const health=db.prepare('SELECT observed_at,outcome FROM paper_breach_health_v1 WHERE owner_id=?').get(p.userId)??null;
-  return {...flags,status:'OK' as const,items,notifications,inbox,health,workerConfigured:process.env.PAPER_BREACH_WORKER_ENABLED==='true'&&process.env.PAPER_STAGING_MODE!=='1'&&process.env.PAPER_RC_LOCKED!=='1'};
+  return {...flags,status:'OK' as const,items,notifications,inbox,exhausted,health,workerConfigured:process.env.PAPER_BREACH_WORKER_ENABLED==='true'&&process.env.PAPER_STAGING_MODE!=='1'&&process.env.PAPER_RC_LOCKED!=='1'};
  })();}catch{return {...flags,status:'UNAVAILABLE' as const};}
 }
 export function acknowledgePaperIncident(db:Database.Database,p:Principal,id:number,expectedLastSeen:number,now=Date.now()){
@@ -106,4 +108,19 @@ export function deliverPaperInboxBatch(db:Database.Database,now=Date.now()){
   }
  }
  return delivered;
+}
+
+/** One explicit recovery cycle per exhausted local event; never sends external messages. */
+export function retryExhaustedPaperDelivery(db:Database.Database,p:Principal,id:number,kind:string,expectedNextAt:number,now=Date.now()){
+ if(![id,expectedNextAt,now].every(x=>Number.isSafeInteger(x)&&x>0)||!['OPENED','RESOLVED'].includes(kind))return {...flags,status:'INVALID' as const};
+ try{initPaperBreachIncidents(db);return db.transaction(()=>{
+  if(!authorized(db,p))return {...flags,status:'DENIED' as const};
+  const row=db.prepare('SELECT d.attempts,d.next_at,d.delivered_at FROM paper_breach_delivery_v1 d JOIN paper_breach_outbox_v1 o ON o.incident_id=d.incident_id AND o.event_kind=d.event_kind AND o.owner_id=d.owner_id WHERE d.incident_id=? AND d.event_kind=? AND d.owner_id=?').get(id,kind,p.userId) as {attempts:number;next_at:number;delivered_at:number|null}|undefined;
+  if(!row||row.attempts!==5||row.delivered_at!==null||row.next_at!==expectedNextAt)return {...flags,status:'CONFLICT' as const};
+  if(db.prepare('SELECT 1 FROM paper_breach_inbox_v1 WHERE incident_id=? AND event_kind=?').get(id,kind))return {...flags,status:'CONFLICT' as const};
+  const inserted=db.prepare('INSERT OR IGNORE INTO paper_breach_retry_audit_v1 VALUES(?,?,?,?)').run(id,kind,p.userId,now);
+  if(inserted.changes!==1)return {...flags,status:'CONFLICT' as const};
+  db.prepare('UPDATE paper_breach_delivery_v1 SET attempts=0,next_at=? WHERE incident_id=? AND event_kind=? AND owner_id=?').run(now,id,kind,p.userId);
+  return {...flags,status:'OK' as const};
+ }).immediate();}catch{return {...flags,status:'UNAVAILABLE' as const};}
 }
