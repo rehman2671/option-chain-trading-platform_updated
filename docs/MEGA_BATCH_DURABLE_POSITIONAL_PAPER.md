@@ -45,3 +45,7 @@ Descendant of #263. Atomic OPENED/RESOLVED outbox events keyed by incident and e
 
 ## Local notification delivery and retry (staged)
 #264 passed 5/5 CI and merged at cae2864cbb746bcc0ff1e34c818d4f83a9fcfdb5. Adds atomic local inbox delivery, bounded 20-event batches, active owner filtering, unique delivery identity, rollback-safe retry with 30-second exponential backoff and five-attempt ceiling, owner inbox display and observation age at render. One regression case authored; fresh CI pending. No external transport, manual dead-letter recovery, independent heartbeat guarantee or live execution. P01 remains 12/50 accepted, 38 partial.
+
+
+## Exhausted local notification recovery (staged)
+Descendant of #265. Owner-scoped exhausted delivery history, authenticated stale-safe retry endpoint, one additional five-attempt cycle per event enforced by persistent unique audit, dashboard controls and regression case. No external delivery or independent worker heartbeat added. Fresh CI required; P01 remains 12/50 accepted, 38 partial. No live authority changes.
