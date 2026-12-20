@@ -1194,3 +1194,23 @@ test('background incident observation deduplicates and never clears on unavailab
   assert.equal(observePaperBreach(db,principal.userId,now+3),'RESOLVED');
  }finally{db.close();}
 });
+
+test('incident history is owner scoped and acknowledgment is stale-safe, idempotent and non-resolving',async()=>{
+ const {initPaperBreachIncidents,readPaperIncidents,acknowledgePaperIncident}=await import('../engine/ema15m/paperBreachIncidentWorker.js');
+ const {parseIncidentHistory}=await import('../../components/PaperIncidentHistoryPanel.js');
+ const db=new Database(':memory:');init(db);initPaperBreachIncidents(db);
+ try{
+  db.prepare('INSERT INTO paper_breach_incident_v1(owner_id,opened_at,last_seen_at,reason_json) VALUES(?,?,?,?)').run(principal.userId,now,now,'[]');
+  assert.equal(parseIncidentHistory(readPaperIncidents(db,other))?.items.length,0);
+  assert.equal(acknowledgePaperIncident(db,other,1,now,now+1).status,'CONFLICT');
+  assert.equal(acknowledgePaperIncident(db,principal,1,now-1,now+1).status,'CONFLICT');
+  assert.equal(acknowledgePaperIncident(db,principal,1,now,now+1).status,'OK');
+  assert.equal(acknowledgePaperIncident(db,principal,1,now,now+2).status,'OK');
+  const r=parseIncidentHistory(readPaperIncidents(db,principal));
+  assert.equal(r?.items[0].acknowledged_at,now+1);
+  assert.equal(r?.items[0].resolved_at,null);
+  assert.equal(parseIncidentHistory({...readPaperIncidents(db,principal),orderAuthorized:true}),null);
+  db.prepare('UPDATE paper_breach_incident_v1 SET resolved_at=?,last_seen_at=?').run(now+3,now+3);
+  assert.equal(acknowledgePaperIncident(db,principal,1,now+3,now+4).status,'CONFLICT');
+ }finally{db.close();}
+});
