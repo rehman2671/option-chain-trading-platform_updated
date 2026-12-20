@@ -98,3 +98,7 @@ Descendant of #261: fixes TS2322 JSX key prop compatibility found in invariant a
 
 ## Owner incident history and acknowledgment (staged)
 #262 passed all five CI jobs and merged at a4e95c8d6b4acc0e1c9b1d33d244b8f8d8029228. Adds authenticated owner-scoped latest 100 incident history (open first), persistent create-once acknowledgment, expected last-seen conflict protection, independent resolution, dashboard refresh and explicit acknowledgment. Worker configuration shown separately from unverified runtime health. One authored regression case; fresh CI required. No notification delivery, retention cleanup, broker orders or capital release. P01 remains 12/50 accepted, 38 partial.
+
+
+## Local incident notification outbox and observation health (staged)
+Descendant of #263. Atomic OPENED/RESOLVED outbox events keyed by incident and event kind, owner-scoped latest 100 event history, per-owner last worker observation and outcome, dashboard validation and display. Extended lifecycle regression assertions for duplicate prevention. Historical incidents are not backfilled. No external dispatch, delivery retry, or liveness guarantee; those remain pending. Fresh CI required; P01 12/50 accepted, 38 partial. No live authority changes.
