@@ -1,3 +1,4 @@
+import {PaperIncidentHistoryPanel} from './PaperIncidentHistoryPanel.js';
 import {PaperPortfolioBreachPanel,parsePortfolioBreach} from './PaperPortfolioBreachPanel.js';
 import {PaperCapitalAdmissionPanel,parseStoredAdmissionPolicy,type StoredAdmissionPolicy} from './PaperCapitalAdmissionPanel.js';
 import {summarizePaperReservations,type PaperReservationSnapshot,type PaperReservationRowInput} from '../lib/paperPortfolioReservations.js';
@@ -360,6 +361,7 @@ const OwnerPositionalPaperScenarioPanel:React.FC<{ownerId:string}>=({ownerId})=>
   </section>}
   <PaperCapitalAdmissionPanel stored={admission} busy={busy} onRefresh={()=>void request()}/>
   <PaperPortfolioBreachPanel key={ownerId} ownerId={ownerId} busy={busy} parse={parseOwnerPortfolioBreach} onReview={id=>void request(id)}/>
+  <PaperIncidentHistoryPanel key={ownerId} ownerId={ownerId}/>
   {items?.length===0&&<p className="text-xs text-slate-400">No stored scenarios. Create a hypothetical scenario below.</p>}
   {items?.map(x=><div key={x.scenarioId} className="flex items-center justify-between gap-2 border-b border-slate-800 py-2 text-xs"><span>{x.scenarioId} · {x.horizon||'Unknown'} {x.optionType||''} · revision {x.revision??'—'}</span><button type="button" disabled={busy||x.status!=='STORED_SIMULATION'} className="border rounded px-2 py-1 disabled:opacity-50" onClick={()=>void request(x.scenarioId)}>Review</button></div>)}
   <details className="border border-slate-700 rounded p-3 text-xs space-y-2"><summary>Create hypothetical scenario</summary>
