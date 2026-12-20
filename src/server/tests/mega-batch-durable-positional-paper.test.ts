@@ -1138,3 +1138,35 @@ test('competing writer cannot reserve while an immediate admission transaction h
   assert.equal(db.prepare('SELECT COUNT(*) FROM positional_paper_scenario_v1').pluck().get(),1);
  }finally{second.close();db.close();rmSync(dir,{recursive:true,force:true});}
 });
+
+test('portfolio breach report distinguishes unavailable and unconfigured evidence and rejects tampering',async()=>{
+ const {parsePortfolioBreach}=await import('../../components/PaperPortfolioBreachPanel.js');
+ const {parsePositionalReservationSnapshot}=await import('../../components/PositionalPaperScenarioPanel.js');
+ const {configurePositionalPaperAdmission}=await import('../engine/ema15m/durablePositionalPaperScenario.js');
+ const db=new Database(':memory:');init(db);
+ try{
+  const raw=listPositionalPaperScenarios(db,principal,now);
+  assert.equal(parsePortfolioBreach(raw,parsePositionalReservationSnapshot(raw))?.status,'POLICY_NOT_CONFIGURED');
+  ok(configurePositionalPaperAdmission(db,principal,admissionPolicyFixture,now));ok(create(db));
+  const r=listPositionalPaperScenarios(db,principal,now);if(r.status!=='OK')throw Error('list unavailable');
+  const snapshot=parsePositionalReservationSnapshot(r),report=parsePortfolioBreach(r,snapshot);
+  assert.equal(report?.status,'WITHIN_HARD_LIMITS');
+  assert.equal(parsePortfolioBreach({...r,portfolioBreach:{...r.portfolioBreach,orderAuthorized:true}},snapshot),null);
+  assert.equal(parsePortfolioBreach(r,null),null);
+  assert.equal(report?.automaticExitAuthorized,false);
+ }finally{db.close();}
+});
+test('breach diagnostics identify exact excess and revision-bound recovery without authorizing exits',async()=>{
+ const {describePaperPortfolioBreach}=await import('../../lib/paperPortfolioBreach.js');
+ const {summarizePaperReservations}=await import('../../lib/paperPortfolioReservations.js');
+ const row={scenarioId:'a',horizon:'1W',revision:2,tailHash:'a'.repeat(64),lifecycleStatus:'PAPER_CLOSED_PENDING_RECONCILIATION',remainingQuantity:0,simulatedCashFlow:{assumedOpeningDebitPaise:1300000,remainingPremiumCostPaise:0},horizonRiskInput:{stressedLossPaise:null,priority:'CLOSED_REVIEW'}};
+ const snapshot=summarizePaperReservations([row],new Date(now).toISOString());
+ const stored={policy:{capitalPaise:1200000,maximumTotalDebitPaise:1200000,maximumHorizonDebitPaise:1100000,maximumPositionDebitPaise:1000000,maximumFullPremiumLossPaise:900000},policyHash:'b'.repeat(64)};
+ const r=describePaperPortfolioBreach(snapshot,stored);
+ assert.equal(r.status,'BUDGET_BREACHED');if(!('breaches' in r))throw Error('missing breach');
+ assert.equal(r.breaches.length,5);assert.equal(r.breaches.find(x=>x.kind==='FULL_PREMIUM_LOSS')?.excessPaise,400000);
+ assert.equal(r.recovery[0].revision,2);assert.equal(r.recovery[0].tailHash,row.tailHash);assert.equal(r.unknownStressCount,1);
+ assert.equal(r.newOpeningBlockedByCurrentLimits,true);assert.equal(r.capitalReleaseAuthorized,false);
+ const cleared=summarizePaperReservations([{...row,lifecycleStatus:'PAPER_CLOSED_RECONCILED',horizonRiskInput:{stressedLossPaise:null,priority:'CLOSED'}}],new Date(now).toISOString());
+ assert.equal(describePaperPortfolioBreach(cleared,stored).status,'WITHIN_HARD_LIMITS');
+});
