@@ -5,7 +5,8 @@ export function initPaperBreachIncidents(db:Database.Database){
  db.exec(`CREATE TABLE IF NOT EXISTS paper_breach_incident_v1(
  id INTEGER PRIMARY KEY,owner_id TEXT NOT NULL,opened_at INTEGER NOT NULL,last_seen_at INTEGER NOT NULL,
  resolved_at INTEGER,reason_json TEXT NOT NULL);
- CREATE UNIQUE INDEX IF NOT EXISTS paper_breach_one_open_v1 ON paper_breach_incident_v1(owner_id) WHERE resolved_at IS NULL;`);
+ CREATE UNIQUE INDEX IF NOT EXISTS paper_breach_one_open_v1 ON paper_breach_incident_v1(owner_id) WHERE resolved_at IS NULL;
+ CREATE TABLE IF NOT EXISTS paper_breach_ack_v1(incident_id INTEGER PRIMARY KEY,owner_id TEXT NOT NULL,acknowledged_at INTEGER NOT NULL);`);
 }
 export function observePaperBreach(db:Database.Database,ownerId:string,now=Date.now()){
  try{return db.transaction(()=>{
@@ -40,4 +41,28 @@ export function installPaperBreachWorker(db:Database.Database,enabled:()=>boolea
  };
  const timer=setInterval(tick,30000);timer.unref();
  return ()=>clearInterval(timer);
+}
+
+type Principal={userId:string;sessionVersion:number};
+const flags={orderAuthorized:false as const,liveExecutionAuthorized:false as const};
+function authorized(db:Database.Database,p:Principal){
+ const u=db.prepare('SELECT session_version FROM users WHERE id=? AND is_active=1').get(p.userId) as {session_version:number}|undefined;
+ return !!u&&u.session_version===p.sessionVersion;
+}
+export function readPaperIncidents(db:Database.Database,p:Principal){
+ try{initPaperBreachIncidents(db);return db.transaction(()=>{
+  if(!authorized(db,p))return {...flags,status:'DENIED' as const};
+  const items=db.prepare('SELECT i.id,i.opened_at,i.last_seen_at,i.resolved_at,i.reason_json,a.acknowledged_at FROM paper_breach_incident_v1 i LEFT JOIN paper_breach_ack_v1 a ON a.incident_id=i.id AND a.owner_id=i.owner_id WHERE i.owner_id=? ORDER BY (i.resolved_at IS NULL) DESC,i.id DESC LIMIT 100').all(p.userId);
+  return {...flags,status:'OK' as const,items,workerConfigured:process.env.PAPER_BREACH_WORKER_ENABLED==='true'&&process.env.PAPER_STAGING_MODE!=='1'&&process.env.PAPER_RC_LOCKED!=='1'};
+ })();}catch{return {...flags,status:'UNAVAILABLE' as const};}
+}
+export function acknowledgePaperIncident(db:Database.Database,p:Principal,id:number,expectedLastSeen:number,now=Date.now()){
+ if(![id,expectedLastSeen,now].every(x=>Number.isSafeInteger(x)&&x>0)||now<expectedLastSeen)return {...flags,status:'INVALID' as const};
+ try{initPaperBreachIncidents(db);return db.transaction(()=>{
+  if(!authorized(db,p))return {...flags,status:'DENIED' as const};
+  const row=db.prepare('SELECT last_seen_at,resolved_at FROM paper_breach_incident_v1 WHERE id=? AND owner_id=?').get(id,p.userId) as {last_seen_at:number;resolved_at:number|null}|undefined;
+  if(!row||row.resolved_at!==null||row.last_seen_at!==expectedLastSeen)return {...flags,status:'CONFLICT' as const};
+  db.prepare('INSERT OR IGNORE INTO paper_breach_ack_v1(incident_id,owner_id,acknowledged_at) VALUES(?,?,?)').run(id,p.userId,now);
+  return {...flags,status:'OK' as const};
+ }).immediate();}catch{return {...flags,status:'UNAVAILABLE' as const};}
 }
