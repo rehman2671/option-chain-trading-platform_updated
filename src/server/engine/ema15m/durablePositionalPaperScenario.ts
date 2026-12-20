@@ -1,3 +1,4 @@
+import {validPaperAdmissionPolicy,checkPaperCapitalAdmission,type PaperAdmissionPolicy} from '../../../lib/paperCapitalAdmission.js';
 import {summarizePaperReservations,type PaperReservationRowInput} from '../../../lib/paperPortfolioReservations.js';
 import {summarizeHorizonRisk,type HorizonRiskInput} from '../../../lib/positionalHorizonRisk.js';
 import {reviewPositionalExpiry} from './positionalExpiryReview.js';
@@ -91,7 +92,31 @@ function active(db:Database.Database,p:VerifiedPrincipal){
 export function initDurablePositionalPaperScenario(db:Database.Database){
  db.exec(`CREATE TABLE IF NOT EXISTS positional_paper_scenario_v1(
  owner_id TEXT NOT NULL,scenario_id TEXT NOT NULL,revision INTEGER NOT NULL,
- tail_hash TEXT NOT NULL,payload_json TEXT NOT NULL,PRIMARY KEY(owner_id,scenario_id))`);
+ tail_hash TEXT NOT NULL,payload_json TEXT NOT NULL,PRIMARY KEY(owner_id,scenario_id));
+ CREATE TABLE IF NOT EXISTS positional_paper_admission_v1(owner_id TEXT PRIMARY KEY,policy_json TEXT NOT NULL,policy_hash TEXT NOT NULL)`);
+}
+function admissionPolicy(db:Database.Database,owner:string){
+ const row=db.prepare('SELECT policy_json,policy_hash FROM positional_paper_admission_v1 WHERE owner_id=?').get(owner) as {policy_json:string;policy_hash:string}|undefined;
+ if(!row)return null;
+ if(typeof row.policy_json!=='string'||row.policy_json.length>1024||sha(row.policy_json)!==row.policy_hash)throw Error('ADMISSION_POLICY_INVALID');
+ const policy:unknown=JSON.parse(row.policy_json);if(!validPaperAdmissionPolicy(policy))throw Error('ADMISSION_POLICY_INVALID');
+ return {policy,policyHash:row.policy_hash};
+}
+/** Opt-in, create-only hypothetical policy; cannot be weakened or removed via the API. */
+export function configurePositionalPaperAdmission(db:Database.Database,p:VerifiedPrincipal,input:unknown,now=Date.now()){
+ if(!Number.isSafeInteger(now)||now<=0||!validPaperAdmissionPolicy(input))return fail('INVALID','INVALID_ADMISSION_POLICY');
+ try{return db.transaction(()=>{
+  if(!active(db,p))return fail('DENIED','SESSION_UNAVAILABLE');
+  if(admissionPolicy(db,p.userId))return fail('CONFLICT','ADMISSION_POLICY_ALREADY_CONFIGURED');
+  const before=siblingScenarioFingerprint(db,p.userId,'');
+  const list=listPositionalPaperScenarios(db,p,now);
+  if(list.status!=='OK'||!list.reservationSnapshot)return fail('UNAVAILABLE','ADMISSION_EVIDENCE_UNAVAILABLE');
+  if(!checkPaperCapitalAdmission(input,list.reservationSnapshot,'1W',0).allowed)return fail('CONFLICT','EXISTING_EXPOSURE_EXCEEDS_POLICY');
+  const json=JSON.stringify(input),hash=sha(json);
+  const w=db.prepare('INSERT INTO positional_paper_admission_v1 VALUES(?,?,?)').run(p.userId,json,hash);
+  if(w.changes!==1||!active(db,p)||admissionPolicy(db,p.userId)?.policyHash!==hash||siblingScenarioFingerprint(db,p.userId,'')!==before)throw Error('ADMISSION_POLICY_WRITE_UNCONFIRMED');
+  return {...AUTH,status:'OK' as const,policy:input,policyHash:hash};
+ }).immediate();}catch{return fail('UNAVAILABLE','ADMISSION_POLICY_WRITE_UNAVAILABLE');}
 }
 const find=(db:Database.Database,owner:string,scenarioId:string)=>db.prepare('SELECT revision,tail_hash,payload_json FROM positional_paper_scenario_v1 WHERE owner_id=? AND scenario_id=?').get(owner,scenarioId) as Row|undefined;
 /** Bound owner-only sibling snapshot; do not expose or modify sibling rows.
@@ -178,11 +203,18 @@ export function createPositionalPaperScenario(db:Database.Database,p:VerifiedPri
   const s:Scenario={horizon:input.horizon,optionType:input.optionType,maxPaidDebitPaise:input.maxPaidDebitPaise,policy:input.policy,sessions:input.sessions,
    journal:appendAdaptivePositionalPaperEvent(emptyAdaptivePositionalPaperJournal(),'OPEN',open)};
   const v=check(s,p.userId,scenarioId,now);if(!v)return fail('INVALID','HORIZON_BUDGET_CALENDAR_OR_OPEN_INVALID');
+  const admission=admissionPolicy(db,p.userId);
+  if(admission){
+   const list=listPositionalPaperScenarios(db,p,now);
+   if(list.status!=='OK'||!list.reservationSnapshot)return fail('UNAVAILABLE','ADMISSION_EVIDENCE_UNAVAILABLE');
+   const result=checkPaperCapitalAdmission(admission.policy,list.reservationSnapshot,s.horizon,v.debit);
+   if(!result.allowed)return fail('CONFLICT','PAPER_CAPITAL_ADMISSION_LIMIT');
+  }
   const payload=JSON.stringify(s);if(payload.length>262144)return fail('INVALID','SCENARIO_TOO_LARGE');
   const w=db.prepare('INSERT INTO positional_paper_scenario_v1 VALUES(?,?,?,?,?)').run(p.userId,scenarioId,v.revision,v.tail,payload);
   const saved=find(db,p.userId,scenarioId);
   if(w.changes!==1||saved?.payload_json!==payload||saved.revision!==v.revision||saved.tail_hash!==v.tail||
-    !active(db,p)||siblingScenarioFingerprint(db,p.userId,scenarioId)!==siblingBefore)throw Error('WRITE_UNCONFIRMED');
+    !active(db,p)||siblingScenarioFingerprint(db,p.userId,scenarioId)!==siblingBefore||admissionPolicy(db,p.userId)?.policyHash!==admission?.policyHash)throw Error('WRITE_UNCONFIRMED');
   return view(s,p.userId,scenarioId,now,open.at);
  }).immediate();}catch{return fail('UNAVAILABLE','SCENARIO_WRITE_UNAVAILABLE');}
 }
@@ -308,7 +340,7 @@ export function listPositionalPaperScenarios(db:Database.Database,p:VerifiedPrin
   const horizonRisk={source:'DECLARED_OFFLINE_SCENARIO_REPLAY' as const,asOf:new Date(now).toISOString(),status:horizonRows?'HYPOTHETICAL_COMPLETE' as const:'UNAVAILABLE' as const,
     rows:horizonRows,sharedCapitalLedger:false as const,calendarAuthenticated:false as const,orderAuthorized:false as const,optimalHorizon:null,empiricalProfitabilityProven:false as const};
   const reservationSnapshot=horizonRows?summarizePaperReservations(items as PaperReservationRowInput[],new Date(now).toISOString()):null;
-  return {...AUTH,status:'OK' as const,items,exposure,reviewQueue,horizonRisk,reservationSnapshot};
+  return {...AUTH,status:'OK' as const,items,exposure,reviewQueue,horizonRisk,reservationSnapshot,admissionPolicy:admissionPolicy(db,p.userId)};
  })();}catch{return fail('UNAVAILABLE','SCENARIO_LIST_UNAVAILABLE');}
 }
 
