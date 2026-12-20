@@ -1170,3 +1170,27 @@ test('breach diagnostics identify exact excess and revision-bound recovery witho
  const cleared=summarizePaperReservations([{...row,lifecycleStatus:'PAPER_CLOSED_RECONCILED',horizonRiskInput:{stressedLossPaise:null,priority:'CLOSED'}}],new Date(now).toISOString());
  assert.equal(describePaperPortfolioBreach(cleared,stored).status,'WITHIN_HARD_LIMITS');
 });
+
+test('background incident observation deduplicates and never clears on unavailable evidence',async()=>{
+ const {initPaperBreachIncidents,observePaperBreach}=await import('../engine/ema15m/paperBreachIncidentWorker.js');
+ const {configurePositionalPaperAdmission}=await import('../engine/ema15m/durablePositionalPaperScenario.js');
+ const {createHash}=await import('node:crypto');
+ const db=new Database(':memory:');init(db);initPaperBreachIncidents(db);
+ try{
+  ok(configurePositionalPaperAdmission(db,principal,admissionPolicyFixture,now));ok(create(db));
+  assert.equal(observePaperBreach(db,principal.userId,now),'CLEAR');
+  // Inject a lower integrity-consistent policy solely to exercise post-admission breach observation.
+  const json=JSON.stringify({...admissionPolicyFixture,maximumFullPremiumLossPaise:1000000});
+  db.prepare('UPDATE positional_paper_admission_v1 SET policy_json=?,policy_hash=? WHERE owner_id=?').run(json,createHash('sha256').update(json).digest('hex'),principal.userId);
+  assert.equal(observePaperBreach(db,principal.userId,now),'OPENED');
+  assert.equal(observePaperBreach(db,principal.userId,now+1),'ONGOING');
+  assert.equal(db.prepare('SELECT COUNT(*) FROM paper_breach_incident_v1').pluck().get(),1);
+  assert.equal(observePaperBreach(db,other.userId,now+1),'UNAVAILABLE');
+  db.prepare('UPDATE positional_paper_admission_v1 SET policy_hash=?').run('bad');
+  assert.equal(observePaperBreach(db,principal.userId,now+2),'UNAVAILABLE');
+  assert.equal(db.prepare('SELECT resolved_at FROM paper_breach_incident_v1').pluck().get(),null);
+  const restored=JSON.stringify(admissionPolicyFixture);
+  db.prepare('UPDATE positional_paper_admission_v1 SET policy_json=?,policy_hash=?').run(restored,createHash('sha256').update(restored).digest('hex'));
+  assert.equal(observePaperBreach(db,principal.userId,now+3),'RESOLVED');
+ }finally{db.close();}
+});
