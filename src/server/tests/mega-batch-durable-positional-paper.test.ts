@@ -1236,3 +1236,21 @@ test('local inbox delivery retries rolled back writes and deduplicates successfu
   assert.equal(parseIncidentHistory(readPaperIncidents(db,other))?.inbox.length,0);
  }finally{db.close();}
 });
+
+test('exhausted local delivery recovery is owner scoped, stale safe and limited to one cycle',async()=>{
+ const {initPaperBreachIncidents,retryExhaustedPaperDelivery,deliverPaperInboxBatch,readPaperIncidents}=await import('../engine/ema15m/paperBreachIncidentWorker.js');
+ const db=new Database(':memory:');init(db);initPaperBreachIncidents(db);
+ try{
+  db.prepare("INSERT INTO paper_breach_outbox_v1 VALUES(?,?,'OPENED',?)").run(1,principal.userId,now);
+  db.prepare("INSERT INTO paper_breach_delivery_v1 VALUES(1,'OPENED',?,5,?,NULL)").run(principal.userId,now);
+  assert.equal(deliverPaperInboxBatch(db,now),0);
+  assert.equal(retryExhaustedPaperDelivery(db,other,1,'OPENED',now,now).status,'CONFLICT');
+  assert.equal(retryExhaustedPaperDelivery(db,principal,1,'OPENED',now-1,now).status,'CONFLICT');
+  assert.equal(retryExhaustedPaperDelivery(db,principal,1,'OPENED',now,now).status,'OK');
+  assert.equal(retryExhaustedPaperDelivery(db,principal,1,'OPENED',now,now).status,'CONFLICT');
+  db.prepare('UPDATE paper_breach_delivery_v1 SET attempts=5').run();
+  assert.equal(retryExhaustedPaperDelivery(db,principal,1,'OPENED',now,now).status,'CONFLICT');
+  const r=readPaperIncidents(db,principal);assert.equal(r.status,'OK');
+  if(r.status==='OK')assert.equal(r.exhausted.length,1);
+ }finally{db.close();}
+});
