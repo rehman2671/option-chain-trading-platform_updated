@@ -1218,3 +1218,21 @@ test('incident history is owner scoped and acknowledgment is stale-safe, idempot
   assert.equal(acknowledgePaperIncident(db,principal,1,now+3,now+4).status,'CONFLICT');
  }finally{db.close();}
 });
+
+test('local inbox delivery retries rolled back writes and deduplicates successful events',async()=>{
+ const {initPaperBreachIncidents,deliverPaperInboxBatch,readPaperIncidents}=await import('../engine/ema15m/paperBreachIncidentWorker.js');
+ const {parseIncidentHistory}=await import('../../components/PaperIncidentHistoryPanel.js');
+ const db=new Database(':memory:');init(db);initPaperBreachIncidents(db);
+ try{
+  db.prepare("INSERT INTO paper_breach_outbox_v1 VALUES(?,?,'OPENED',?)").run(1,principal.userId,now);
+  db.exec("CREATE TRIGGER fail_inbox BEFORE INSERT ON paper_breach_inbox_v1 BEGIN SELECT RAISE(ABORT,'fixture'); END");
+  assert.equal(deliverPaperInboxBatch(db,now),0);
+  assert.equal(db.prepare('SELECT attempts FROM paper_breach_delivery_v1').pluck().get(),1);
+  db.exec('DROP TRIGGER fail_inbox');
+  assert.equal(deliverPaperInboxBatch(db,now+29999),0);
+  assert.equal(deliverPaperInboxBatch(db,now+30000),1);
+  assert.equal(deliverPaperInboxBatch(db,now+60000),0);
+  assert.equal(parseIncidentHistory(readPaperIncidents(db,principal))?.inbox.length,1);
+  assert.equal(parseIncidentHistory(readPaperIncidents(db,other))?.inbox.length,0);
+ }finally{db.close();}
+});
