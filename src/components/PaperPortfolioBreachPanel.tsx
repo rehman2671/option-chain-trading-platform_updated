@@ -9,7 +9,7 @@ export function parsePortfolioBreach(raw:unknown,snapshot:PaperReservationSnapsh
  const expected=describePaperPortfolioBreach(snapshot,stored);
  return JSON.stringify(expected)===JSON.stringify((raw as {portfolioBreach?:unknown}).portfolioBreach)?expected:null;
 }
-export function PaperPortfolioBreachPanel({ownerId,parse,busy,onReview}:{ownerId:string;parse:(raw:unknown)=>PaperPortfolioBreachReport|null;busy:boolean;onReview:(id:string)=>void}){
+export function PaperPortfolioBreachPanel({ownerId,parse,busy,onReview}:{key?:string;ownerId:string;parse:(raw:unknown)=>PaperPortfolioBreachReport|null;busy:boolean;onReview:(id:string)=>void}){
  const [report,setReport]=useState<PaperPortfolioBreachReport|null>(null);
  const [enabled,setEnabled]=useState(true);
  useEffect(()=>{
