@@ -1,4 +1,4 @@
-import {readPaperIncidents,acknowledgePaperIncident} from './engine/ema15m/paperBreachIncidentWorker.js';
+import {readPaperIncidents,acknowledgePaperIncident,retryExhaustedPaperDelivery} from './engine/ema15m/paperBreachIncidentWorker.js';
 import {readOwnerRecoverySnapshot} from './release/ownerRecoverySnapshot.js';
 import {reviewNativePaperRisk} from './engine/ema15m/nativePaperRiskReview.js';
 import {getNativePaperObservationWorker} from './engine/ema15m/nativePaperObservationWorker.js';
@@ -736,6 +736,13 @@ authRouter.post('/positional-paper-admission-policy',paperScenarioLimiter,(req,r
   const result=configurePositionalPaperAdmission(dbEngine.getRawDatabase(),{userId:session.user.id,sessionVersion:session.sessionVersion},req.body);
   return res.status(result.status==='OK'?201:result.status==='DENIED'?403:result.status==='INVALID'?400:result.status==='CONFLICT'?409:503).json(result);
  }catch{return res.status(503).json({error:'Offline admission policy unavailable',orderAuthorized:false,liveExecutionAuthorized:false});}
+});
+authRouter.post('/paper-breach-delivery/:id/retry',paperScenarioLimiter,(req,res)=>{
+ res.setHeader('Cache-Control','no-store');
+ const session=getVerifiedSessionPrincipal(req);
+ if(!session)return res.status(401).json({error:'Authentication required.'});
+ const r=retryExhaustedPaperDelivery(dbEngine.getRawDatabase(),{userId:session.user.id,sessionVersion:session.sessionVersion},Number(req.params.id),req.body?.eventKind,req.body?.expectedNextAt);
+ return res.status(r.status==='OK'?200:r.status==='DENIED'?403:r.status==='INVALID'?400:r.status==='CONFLICT'?409:503).json(r);
 });
 authRouter.get('/paper-breach-incidents',paperScenarioLimiter,(req,res)=>{
  res.setHeader('Cache-Control','no-store');
