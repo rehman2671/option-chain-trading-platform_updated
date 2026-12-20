@@ -5,7 +5,10 @@ export function initPaperBreachIncidents(db:Database.Database){
  db.exec(`CREATE TABLE IF NOT EXISTS paper_breach_incident_v1(
  id INTEGER PRIMARY KEY,owner_id TEXT NOT NULL,opened_at INTEGER NOT NULL,last_seen_at INTEGER NOT NULL,
  resolved_at INTEGER,reason_json TEXT NOT NULL);
- CREATE UNIQUE INDEX IF NOT EXISTS paper_breach_one_open_v1 ON paper_breach_incident_v1(owner_id) WHERE resolved_at IS NULL;`);
+ CREATE UNIQUE INDEX IF NOT EXISTS paper_breach_one_open_v1 ON paper_breach_incident_v1(owner_id) WHERE resolved_at IS NULL;
+ CREATE TABLE IF NOT EXISTS paper_breach_ack_v1(incident_id INTEGER PRIMARY KEY,owner_id TEXT NOT NULL,acknowledged_at INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS paper_breach_outbox_v1(incident_id INTEGER NOT NULL,owner_id TEXT NOT NULL,event_kind TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(incident_id,event_kind));
+ CREATE TABLE IF NOT EXISTS paper_breach_health_v1(owner_id TEXT PRIMARY KEY,observed_at INTEGER NOT NULL,outcome TEXT NOT NULL);`);
 }
 export function observePaperBreach(db:Database.Database,ownerId:string,now=Date.now()){
  try{return db.transaction(()=>{
@@ -20,10 +23,13 @@ export function observePaperBreach(db:Database.Database,ownerId:string,now=Date.
   if(report.status==='BUDGET_BREACHED'){
    const reasons=JSON.stringify(report.breaches);
    if(open)db.prepare('UPDATE paper_breach_incident_v1 SET last_seen_at=?,reason_json=? WHERE id=?').run(now,reasons,open.id);
-   else db.prepare('INSERT INTO paper_breach_incident_v1(owner_id,opened_at,last_seen_at,reason_json) VALUES(?,?,?,?)').run(ownerId,now,now,reasons);
+   else {
+    const inserted=db.prepare('INSERT INTO paper_breach_incident_v1(owner_id,opened_at,last_seen_at,reason_json) VALUES(?,?,?,?)').run(ownerId,now,now,reasons);
+    db.prepare("INSERT INTO paper_breach_outbox_v1 VALUES(?,?,'OPENED',?)").run(inserted.lastInsertRowid,ownerId,now);
+   }
    return open?'ONGOING':'OPENED';
   }
-  if(open){db.prepare('UPDATE paper_breach_incident_v1 SET resolved_at=?,last_seen_at=? WHERE id=?').run(now,now,open.id);return 'RESOLVED';}
+  if(open){db.prepare('UPDATE paper_breach_incident_v1 SET resolved_at=?,last_seen_at=? WHERE id=?').run(now,now,open.id);db.prepare("INSERT INTO paper_breach_outbox_v1 VALUES(?,?,'RESOLVED',?)").run(open.id,ownerId,now);return 'RESOLVED';}
   return 'CLEAR';
  }).immediate();}catch{return 'UNAVAILABLE';}
 }
@@ -34,10 +40,38 @@ export function installPaperBreachWorker(db:Database.Database,enabled:()=>boolea
   if(!enabled())return;
   try{
    const owners=db.prepare('SELECT a.owner_id FROM positional_paper_admission_v1 a JOIN users u ON u.id=a.owner_id WHERE u.is_active=1 AND a.owner_id>? ORDER BY a.owner_id LIMIT 20').all(cursor) as {owner_id:string}[];
-   for(const owner of owners){observePaperBreach(db,owner.owner_id);cursor=owner.owner_id;}
+   for(const owner of owners){const at=Date.now(),outcome=observePaperBreach(db,owner.owner_id,at);
+    db.prepare('INSERT INTO paper_breach_health_v1 VALUES(?,?,?) ON CONFLICT(owner_id) DO UPDATE SET observed_at=excluded.observed_at,outcome=excluded.outcome WHERE excluded.observed_at>=observed_at').run(owner.owner_id,at,outcome);
+    cursor=owner.owner_id;}
    if(owners.length<20)cursor='';
   }catch{/* retry on next bounded tick */}
  };
  const timer=setInterval(tick,30000);timer.unref();
  return ()=>clearInterval(timer);
+}
+
+type Principal={userId:string;sessionVersion:number};
+const flags={orderAuthorized:false as const,liveExecutionAuthorized:false as const};
+function authorized(db:Database.Database,p:Principal){
+ const u=db.prepare('SELECT session_version FROM users WHERE id=? AND is_active=1').get(p.userId) as {session_version:number}|undefined;
+ return !!u&&u.session_version===p.sessionVersion;
+}
+export function readPaperIncidents(db:Database.Database,p:Principal){
+ try{initPaperBreachIncidents(db);return db.transaction(()=>{
+  if(!authorized(db,p))return {...flags,status:'DENIED' as const};
+  const items=db.prepare('SELECT i.id,i.opened_at,i.last_seen_at,i.resolved_at,i.reason_json,a.acknowledged_at FROM paper_breach_incident_v1 i LEFT JOIN paper_breach_ack_v1 a ON a.incident_id=i.id AND a.owner_id=i.owner_id WHERE i.owner_id=? ORDER BY (i.resolved_at IS NULL) DESC,i.id DESC LIMIT 100').all(p.userId);
+  const notifications=db.prepare('SELECT incident_id,event_kind,created_at FROM paper_breach_outbox_v1 WHERE owner_id=? ORDER BY created_at DESC,incident_id DESC LIMIT 100').all(p.userId);
+  const health=db.prepare('SELECT observed_at,outcome FROM paper_breach_health_v1 WHERE owner_id=?').get(p.userId)??null;
+  return {...flags,status:'OK' as const,items,notifications,health,workerConfigured:process.env.PAPER_BREACH_WORKER_ENABLED==='true'&&process.env.PAPER_STAGING_MODE!=='1'&&process.env.PAPER_RC_LOCKED!=='1'};
+ })();}catch{return {...flags,status:'UNAVAILABLE' as const};}
+}
+export function acknowledgePaperIncident(db:Database.Database,p:Principal,id:number,expectedLastSeen:number,now=Date.now()){
+ if(![id,expectedLastSeen,now].every(x=>Number.isSafeInteger(x)&&x>0)||now<expectedLastSeen)return {...flags,status:'INVALID' as const};
+ try{initPaperBreachIncidents(db);return db.transaction(()=>{
+  if(!authorized(db,p))return {...flags,status:'DENIED' as const};
+  const row=db.prepare('SELECT last_seen_at,resolved_at FROM paper_breach_incident_v1 WHERE id=? AND owner_id=?').get(id,p.userId) as {last_seen_at:number;resolved_at:number|null}|undefined;
+  if(!row||row.resolved_at!==null||row.last_seen_at!==expectedLastSeen)return {...flags,status:'CONFLICT' as const};
+  db.prepare('INSERT OR IGNORE INTO paper_breach_ack_v1(incident_id,owner_id,acknowledged_at) VALUES(?,?,?)').run(id,p.userId,now);
+  return {...flags,status:'OK' as const};
+ }).immediate();}catch{return {...flags,status:'UNAVAILABLE' as const};}
 }
