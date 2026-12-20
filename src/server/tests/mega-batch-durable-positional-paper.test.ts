@@ -1184,6 +1184,7 @@ test('background incident observation deduplicates and never clears on unavailab
   db.prepare('UPDATE positional_paper_admission_v1 SET policy_json=?,policy_hash=? WHERE owner_id=?').run(json,createHash('sha256').update(json).digest('hex'),principal.userId);
   assert.equal(observePaperBreach(db,principal.userId,now),'OPENED');
   assert.equal(observePaperBreach(db,principal.userId,now+1),'ONGOING');
+  assert.equal(db.prepare('SELECT COUNT(*) FROM paper_breach_outbox_v1').pluck().get(),1);
   assert.equal(db.prepare('SELECT COUNT(*) FROM paper_breach_incident_v1').pluck().get(),1);
   assert.equal(observePaperBreach(db,other.userId,now+1),'UNAVAILABLE');
   db.prepare('UPDATE positional_paper_admission_v1 SET policy_hash=?').run('bad');
@@ -1192,6 +1193,9 @@ test('background incident observation deduplicates and never clears on unavailab
   const restored=JSON.stringify(admissionPolicyFixture);
   db.prepare('UPDATE positional_paper_admission_v1 SET policy_json=?,policy_hash=?').run(restored,createHash('sha256').update(restored).digest('hex'));
   assert.equal(observePaperBreach(db,principal.userId,now+3),'RESOLVED');
+  assert.equal(db.prepare('SELECT COUNT(*) FROM paper_breach_outbox_v1').pluck().get(),2);
+  assert.equal(observePaperBreach(db,principal.userId,now+4),'CLEAR');
+  assert.equal(db.prepare('SELECT COUNT(*) FROM paper_breach_outbox_v1').pluck().get(),2);
  }finally{db.close();}
 });
 
