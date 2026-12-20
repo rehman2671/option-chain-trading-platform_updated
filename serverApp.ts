@@ -1,3 +1,4 @@
+import {installPaperBreachWorker} from './src/server/engine/ema15m/paperBreachIncidentWorker.js';
 /**
  * Option Chain Trading Platform - Full Stack Express Server
  * Serves deterministic option math engine, margin/basket execution API,
@@ -3326,6 +3327,10 @@ async function startServer() {
       }catch{console.warn('[NATIVE PAPER OBSERVATIONS] Worker unavailable.');}
     }
 
+    if(!paperStaging&&process.env.PAPER_BREACH_WORKER_ENABLED==='true'&&process.env.PAPER_RC_LOCKED!=='1'){
+      try{installPaperBreachWorker(dbEngine.getRawDatabase(),()=>process.env.PAPER_BREACH_WORKER_ENABLED==='true'&&process.env.PAPER_STAGING_MODE!=='1'&&process.env.PAPER_RC_LOCKED!=='1');}
+      catch{console.warn('[PAPER BREACH] Worker unavailable.');}
+    }
     // Initialize background engines asynchronously without blocking port 3000 startup probe
     globalEma15mEngine.initialize().catch(err => {
       console.warn('[EMA 15M ENGINE] Async initialization note:', err.message);
